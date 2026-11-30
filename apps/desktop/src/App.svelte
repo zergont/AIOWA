@@ -1312,7 +1312,8 @@
   // --- подсказки поиска (п. 9 обкатки) ----------------------------------------------------
   // Под строкой поиска: раздел «От» — частые корреспонденты из базы (сразу, без сети), затем кэш
   // справочника и FindPeople с паузой; недавние запросы (localStorage); «Искать … во всей почте».
-  // Выбор человека ставит «от:адрес» — точное условие по адресу, не поиск по словам.
+  // Выбор человека ставит «от:адрес» — точное условие по адресу, не поиск по словам. В папке своих
+  // писем («Отправленные», «Черновики», «Исходящие») — «кому:адрес» (п. 47): там ищут адресата.
   // Недавние запросы — личные данные ящика (адреса, имена), а профиль WebView2 у всех учётных записей
   // один: ключ свой у каждого ящика (сервер и имя), ключи других ящиков и общий ключ прежних версий
   // при старте убираются, «Забыть учётную запись» стирает и свой.
@@ -1330,6 +1331,8 @@
   let suggestSeq = 0;
   let suggestTimer: ReturnType<typeof setTimeout> | undefined;
   const suggestPeople = $derived(mergePeople(localPeople, dirPeople));
+  /** Открыта папка своих писем: человек в подсказках — адресат, а не отправитель. */
+  const suggestTo = $derived(["sentitems", "drafts", "outbox"].includes(selectedFolder?.distinguished ?? ""));
   const suggestVisible = $derived(suggestOpen && section === "mail" && (suggestPeople.length > 0 || suggestLoading || query.trim() !== "" || recentQueries.length > 0));
 
   /** Недавние запросы ящика `a` (после account_info); чужие и общий ключ прежних версий убираются. */
@@ -2211,7 +2214,7 @@
         <button type="button" class="search-clear" onmousedown={(e) => e.preventDefault()} onclick={clearSearch} aria-label="Очистить поиск" title={hint("Очистить поиск", "search-clear")}><svg width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" /></svg></button>
       {/if}
       {#if suggestVisible}
-        <SearchSuggest {query} people={suggestPeople} recent={recentQueries} loading={suggestLoading} onfrom={pickFrom} onto={pickTo} oncard={suggestCard} onrecent={pickRecent} onall={searchAll} />
+        <SearchSuggest {query} people={suggestPeople} recent={recentQueries} loading={suggestLoading} primary={suggestTo ? "to" : "from"} onfrom={pickFrom} onto={pickTo} oncard={suggestCard} onrecent={pickRecent} onall={searchAll} />
       {/if}
     </div>
     <div class="top-right">

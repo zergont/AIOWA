@@ -6,6 +6,8 @@
   /**
    * Выпадающие подсказки под строкой поиска, как в OWA (п. 9 обкатки): раздел «От» с людьми
    * (частые корреспонденты из базы, затем справочник), недавние запросы и «Искать … во всей почте».
+   * В папках своих писем («Отправленные», «Черновики», «Исходящие») раздел называется «Кому», и
+   * нажатие на человека ищет письма ему (п. 47): там ищут, кому писали, а не от кого пришло.
    * Нажатия внутри панели не уводят фокус из поля (pointerdown без действия по умолчанию).
    */
   interface Props {
@@ -13,16 +15,19 @@
     people: SuggestPerson[];
     recent: string[];
     loading: boolean;
+    /** Что ставит нажатие на человека: письма от него или письма ему. Второе — кнопкой рядом. */
+    primary?: "from" | "to";
     onfrom: (p: SuggestPerson) => void;
     onto: (p: SuggestPerson) => void;
     oncard: (p: SuggestPerson, anchor: HTMLElement) => void;
     onrecent: (q: string) => void;
     onall: () => void;
   }
-  let { query, people, recent, loading, onfrom, onto, oncard, onrecent, onall }: Props = $props();
+  let { query, people, recent, loading, primary = "from", onfrom, onto, oncard, onrecent, onall }: Props = $props();
 
   const text = $derived(query.trim());
   const showRecent = $derived(!text && recent.length > 0);
+  const toFirst = $derived(primary === "to");
   // Фото людей из кэша бэкенда (без сети), когда список меняется.
   $effect(() => {
     void primePhotos(people.map((p) => p.email));
@@ -31,10 +36,10 @@
 
 <div class="panel" role="listbox" aria-label="Подсказки поиска" tabindex="-1" onpointerdown={(e) => e.preventDefault()}>
   {#if people.length}
-    <div class="sect caption">От</div>
+    <div class="sect caption">{toFirst ? "Кому" : "От"}</div>
     {#each people as p (p.email.toLowerCase())}
       <div class="row" role="option" aria-selected="false">
-        <button type="button" class="pick" onclick={() => onfrom(p)} title="Письма от {p.email}">
+        <button type="button" class="pick" onclick={() => (toFirst ? onto(p) : onfrom(p))} title={toFirst ? `Письма, где ${p.email} среди получателей` : `Письма от ${p.email}`}>
           <Avatar name={p.name} email={p.email} size={28} />
           <span class="who">
             <span class="name">{p.name || p.email}</span>
@@ -42,14 +47,14 @@
             {#if p.title}<span class="title caption">{p.title}</span>{/if}
           </span>
         </button>
-        <button type="button" class="act" onclick={() => onto(p)} title="Письма, где этот адрес среди получателей">кому</button>
+        <button type="button" class="act" onclick={() => (toFirst ? onfrom(p) : onto(p))} title={toFirst ? "Письма от этого адреса" : "Письма, где этот адрес среди получателей"}>{toFirst ? "от" : "кому"}</button>
         <button type="button" class="act" onclick={(e) => oncard(p, e.currentTarget)} title="Карточка контакта" aria-haspopup="dialog">
           <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 8a3 3 0 1 0 0-6 3 3 0 0 0 0 6Zm-5 6a5 5 0 0 1 10 0" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" /></svg>
         </button>
       </div>
     {/each}
   {:else if loading && text}
-    <div class="sect caption">От · ищу в справочнике…</div>
+    <div class="sect caption">{toFirst ? "Кому" : "От"} · ищу в справочнике…</div>
   {/if}
   {#if showRecent}
     <div class="sect caption">Недавние запросы</div>
