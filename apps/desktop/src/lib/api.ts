@@ -544,15 +544,24 @@ export interface LocalDraft {
    * в окне письмо ещё не открывали (в теле один его текст); `mcp:<клиент>` — оно же после открытия.
    */
   origin?: string;
+  /** Когда письмо записано впервые; у записей окна поля нет. */
+  created_ms?: number;
   updated_ms: number;
 }
 
 const AGENT_NEW = "mcp-new:";
+/** Сколько раз окно пересобирает редактор, если агент правит письмо в тот самый миг, когда его открывают. */
+const CLAIM_TRIES = 3;
 
 /** Имя агента, подготовившего письмо через MCP-сервер; null — письмо своё. */
 export function draftAgent(d: { origin?: string | null } | null | undefined): string | null {
   const m = /^mcp(?:-new)?:(.*)$/.exec(d?.origin ?? "");
   return m ? m[1].trim() || "без имени" : null;
+}
+
+/** Письмо агента, которое в окне ещё не открывали, агент после подготовки поправил (update_draft). */
+export function draftAgentEdited(d: LocalDraft | null | undefined): boolean {
+  return !!d?.origin?.startsWith(AGENT_NEW) && d.created_ms != null && d.updated_ms > d.created_ms;
 }
 
 /** Отказ команд композера (compose_send, compose_save_draft, compose_autosave): текст и подсказки окну. */
@@ -1254,6 +1263,12 @@ export const api = {
   composeLocalList: () => invoke<LocalDraft[]>("compose_local_list"),
   /** Один локальный черновик; null — его уже нет. */
   composeLocalGet: (draftId: string) => invoke<LocalDraft | null>("compose_local_get", { draftId }),
+  /**
+   * Письмо агента открывается в редакторе: `draft` — каким его увидит автор (с подписью, отметка
+   * `mcp:…`), `seenMs` — `updated_ms` прочитанного. null — записано, письмо теперь авторское и агент
+   * его больше не правит; иначе агент успел его поправить — вернулось то, что лежит в базе.
+   */
+  composeLocalClaim: (draft: LocalDraft, seenMs: number) => invoke<LocalDraft | null>("compose_local_claim", { draft, seenMs }),
   /** Файловые вложения черновика на сервере (окно черновика показывает уже приложенные файлы). */
   composeDraftAttachments: (draftServerId: string) => invoke<DraftAttachment[]>("compose_draft_attachments", { draftServerId }),
   /** Подсказки адресатов по началу адреса или слову имени. */
@@ -1643,9 +1658,10 @@ export function onLocalDraftsChanged(cb: () => void): Promise<UnlistenFn> {
 
 /**
  * Заготовка композера из локального черновика: по виду письма (оригинал удалён — как новое письмо),
- * поверх — сохранённые текст, тема и получатели.
+ * поверх — сохранённые текст, тема и получатели. Письмо агента при первом открытии окно забирает
+ * себе (compose_local_claim): с этого момента агент его не правит.
  */
-export async function contextFromLocal(d: LocalDraft): Promise<ComposeContext> {
+export async function contextFromLocal(d: LocalDraft, attempt = 1): Promise<ComposeContext> {
   let ctx: ComposeContext;
   try {
     ctx = await api.composeContext(d.kind, d.reference_item_pk);
@@ -1657,12 +1673,19 @@ export async function contextFromLocal(d: LocalDraft): Promise<ComposeContext> {
     if (d.draft_server_id && d.kind !== "new") ctx = { ...ctx, kind: d.kind, reference_item_pk: d.reference_item_pk };
   }
   // Письмо агента открывается впервые: в базе один его текст. Подпись добавляется здесь, как у
-  // своего письма, а отметка меняется: следующее сохранение запишет тело уже целиком.
+  // своего письма, отметка меняется, и письмо сразу пишется в базу таким, каким его увидит автор.
+  // Запись — с проверкой, что агент не поправил письмо после того, как окно его прочитало: тогда
+  // редактор собирается заново из свежего, а не открывается со старым текстом.
   if (d.origin?.startsWith(AGENT_NEW)) {
     const s = ctx.signature.auto_add ? ctx.signature.html.trim() : "";
     const text = d.body_html.trim() || "<div><br></div>";
     const body = s ? `${text}<div><br></div><div><br></div>${s}` : text;
     const opened: LocalDraft = { ...d, origin: `mcp:${d.origin.slice(AGENT_NEW.length)}`, body_html: body, to: d.to.length ? d.to : ctx.to, cc: d.cc.length ? d.cc : ctx.cc, subject: d.subject || ctx.subject };
+    const newer = await api.composeLocalClaim(opened, d.updated_ms);
+    if (newer) {
+      if (attempt >= CLAIM_TRIES) throw new Error("Агент правит это письмо прямо сейчас — открой его ещё раз");
+      return contextFromLocal(newer, attempt + 1);
+    }
     return { ...ctx, to: opened.to, cc: opened.cc, bcc: opened.bcc, subject: opened.subject, body_html: body, importance: opened.importance ?? "Normal", restore: opened };
   }
   return { ...ctx, to: d.to, cc: d.cc, bcc: d.bcc, subject: d.subject, body_html: d.body_html, importance: d.importance ?? "Normal", restore: d };

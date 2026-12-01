@@ -932,6 +932,7 @@ pub fn run() {
             compose::compose_local_drop,
             compose::compose_local_list,
             compose::compose_local_get,
+            compose::compose_local_claim,
             ai::ai_settings,
             ai::ai_settings_set,
             ai::ai_profile_save,

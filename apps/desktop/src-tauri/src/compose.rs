@@ -231,6 +231,16 @@ impl ComposeKindDto {
     fn needs_reference(self) -> bool {
         !matches!(self, Self::New)
     }
+
+    /// Имя вида, как оно лежит в базе и уходит агенту.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::New => "new",
+            Self::Reply => "reply",
+            Self::ReplyAll => "reply_all",
+            Self::Forward => "forward",
+        }
+    }
 }
 
 /// Подпись для окна и настроек.
@@ -392,6 +402,9 @@ pub(crate) struct LocalDraftDto {
     /// `mcp:<клиент>` — агент через MCP-сервер.
     #[serde(default)]
     origin: String,
+    /// Когда письмо записано впервые: у письма агента позже `updated_ms` — значит, агент его правил.
+    #[serde(default)]
+    created_ms: i64,
     #[serde(default)]
     updated_ms: i64,
 }
@@ -401,13 +414,7 @@ impl LocalDraftDto {
         let json = |v: &dyn erased_ser::Ser| v.to_json();
         Ok(StoredDraft {
             draft_id: self.draft_id.trim().to_string(),
-            kind: match self.kind {
-                ComposeKindDto::New => "new",
-                ComposeKindDto::Reply => "reply",
-                ComposeKindDto::ReplyAll => "reply_all",
-                ComposeKindDto::Forward => "forward",
-            }
-            .to_string(),
+            kind: self.kind.name().to_string(),
             reference_item_pk: self.reference_item_pk,
             draft_server_id: self.draft_server_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from),
             subject: self.subject.clone(),
@@ -449,6 +456,7 @@ impl LocalDraftDto {
             importance: Importance::parse(&d.importance),
             removed_original: list(&d.removed_original_json),
             origin: d.origin,
+            created_ms: d.created_at,
             updated_ms: d.updated_at,
         }
     }
@@ -474,6 +482,7 @@ impl LocalDraftDto {
             removed_original: req.removed_original.clone(),
             // Отметку «от агента» запись без неё не стирает (`Store::local_draft_save`).
             origin: String::new(),
+            created_ms: 0,
             updated_ms: 0,
         }
     }
@@ -1497,6 +1506,12 @@ fn outcome_unknown(e: &aiowa_transport::TransportError) -> bool {
 // Агент ничего не отправляет и на сервер не пишет: его письмо ложится локальным черновиком с
 // отметкой `origin`, окно показывает его полосой «Черновик от агента» и открывает обычным
 // композером — с подписью и цитатой, как свой ответ. Отправляет письмо только автор.
+//
+// Пока автор письмо не открыл (`origin = mcp-new:…`), агент может его поправить (`update_draft`).
+// Открывая письмо, окно забирает его себе (`compose_local_claim`, отметка становится `mcp:…`), и с
+// этого момента оно авторское: агенту — отказ. И правка, и захват пишут через
+// `Store::agent_draft_swap` — запись с проверкой, что письмо не открыто и не менялось с момента
+// чтения, — поэтому правка агента не ложится под открытый редактор, а редактор её не затирает.
 
 /// Предел текста письма от агента, символов.
 const AGENT_BODY_CHARS: usize = 100_000;
@@ -1528,6 +1543,62 @@ pub(crate) struct AgentDraftSaved {
     pub files: Vec<(String, u64)>,
 }
 
+/// Правка письма агента (`update_draft`): меняется только заданное.
+#[derive(Debug, Default)]
+pub(crate) struct AgentDraftPatch {
+    /// Новые списки адресатов целиком.
+    pub to: Option<Vec<String>>,
+    pub cc: Option<Vec<String>>,
+    pub subject: Option<String>,
+    /// Новый текст письма целиком, без подписи и цитаты.
+    pub body: Option<String>,
+    /// Копии файлов, которые добавить (уже сняты).
+    pub add_files: Vec<PickedFile>,
+    /// Имена вложений письма, которые убрать.
+    pub remove_files: Vec<String>,
+}
+
+/// Почему письмо агента не исправлено.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AgentDraftRefusal {
+    /// Такого письма среди подготовленных агентами нет: автор его отправил, сохранил в «Черновики»
+    /// или удалил — либо номер не тот. Собственные письма автора отвечают так же.
+    Gone,
+    /// Автор открыл письмо в окне: теперь оно его.
+    Taken,
+    /// Правка не годится: текст для агента.
+    Invalid(String),
+    /// Не вышло записать.
+    Failed(String),
+}
+
+/// Исправленное письмо агента — для ответа инструмента.
+#[derive(Debug)]
+pub(crate) struct AgentDraftUpdated {
+    pub kind: ComposeKindDto,
+    pub saved: AgentDraftSaved,
+    /// Что изменено: имена параметров правки.
+    pub changed: Vec<&'static str>,
+}
+
+/// Письмо агента, которое ждёт автора, — для `list_drafts`.
+#[derive(Debug)]
+pub(crate) struct AgentDraftView {
+    pub draft_id: String,
+    pub kind: ComposeKindDto,
+    pub reference_item_pk: Option<i64>,
+    pub subject: String,
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub files: Vec<(String, u64)>,
+    /// Текст письма, как его дал агент: без подписи и цитаты.
+    pub body: String,
+    /// Какой клиент MCP подготовил письмо.
+    pub client: String,
+    pub created_ms: i64,
+    pub updated_ms: i64,
+}
+
 impl PickedFile {
     pub(crate) fn name(&self) -> &str {
         &self.name
@@ -1556,6 +1627,38 @@ pub(crate) fn parse_recipient(raw: &str) -> CmdResult<ComposeRecipientDto> {
 pub(crate) fn text_to_editor_html(text: &str) -> String {
     let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     text.trim().lines().map(|l| if l.trim().is_empty() { "<div><br></div>".to_string() } else { format!("<div>{}</div>", esc(l.trim_end())) }).collect()
+}
+
+/// Обратное к `text_to_editor_html`: блоки редактора → строки текста. Рассчитано на тело письма
+/// агента, которое в окне ещё не открывали: другой разметки в нём нет.
+pub(crate) fn editor_html_to_text(html: &str) -> String {
+    // `&amp;` — последним: иначе «&amp;lt;» превратилось бы в «<».
+    let unesc = |s: &str| s.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&");
+    let mut lines: Vec<String> = html
+        .split("</div>")
+        .map(|block| block.trim_start().strip_prefix("<div>").unwrap_or(block))
+        .map(|line| if line.trim() == "<br>" { String::new() } else { unesc(line) })
+        .collect();
+    // После последнего закрывающего тега остаётся пустой хвост.
+    if lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+/// Адресаты строками для ответа инструмента: «Имя <адрес>» или один адрес.
+fn shown_recipients(list: &[ComposeRecipientDto]) -> Vec<String> {
+    list.iter().map(|r| r.name.as_deref().map_or_else(|| r.email.clone(), |n| format!("{n} <{}>", r.email))).collect()
+}
+
+/// Адресаты из строк агента; пустые строки пропускаются.
+fn parse_recipients(list: &[String]) -> CmdResult<Vec<ComposeRecipientDto>> {
+    list.iter().filter(|s| !s.trim().is_empty()).map(|s| parse_recipient(s)).collect()
+}
+
+/// Тема от агента: без управляющих знаков, не длиннее предела Exchange.
+fn agent_subject(raw: &str) -> String {
+    raw.trim().chars().filter(|c| !c.is_control()).take(AGENT_SUBJECT_CHARS).collect()
 }
 
 /// Почему файл нельзя прикладывать по просьбе агента; `None` — можно. Страховка от подброшенного
@@ -1631,7 +1734,7 @@ pub(crate) fn save_agent_draft(store: &Store, account: AccountId, user: &str, d:
     if body.chars().count() > AGENT_BODY_CHARS {
         return Err(format!("Текст письма длиннее {AGENT_BODY_CHARS} символов"));
     }
-    let list = |v: &Option<Vec<String>>| -> CmdResult<Option<Vec<ComposeRecipientDto>>> { v.as_ref().map(|l| l.iter().filter(|s| !s.trim().is_empty()).map(|s| parse_recipient(s)).collect()).transpose() };
+    let list = |v: &Option<Vec<String>>| -> CmdResult<Option<Vec<ComposeRecipientDto>>> { v.as_deref().map(parse_recipients).transpose() };
     let (to_given, cc_given) = (list(&d.to)?, list(&d.cc)?);
     let (mut to, mut cc, mut subject) = (vec![], vec![], String::new());
     let reference = d.reference_item_pk.filter(|_| d.kind.needs_reference());
@@ -1653,11 +1756,10 @@ pub(crate) fn save_agent_draft(store: &Store, account: AccountId, user: &str, d:
     let mut seen = HashSet::new();
     to.retain(|r| seen.insert(r.email.to_lowercase()));
     cc.retain(|r| seen.insert(r.email.to_lowercase()));
-    if let Some(given) = d.subject.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        subject = given.chars().filter(|c| !c.is_control()).take(AGENT_SUBJECT_CHARS).collect();
+    if let Some(given) = d.subject.as_deref().map(agent_subject).filter(|s| !s.is_empty()) {
+        subject = given;
     }
-    let shown = |l: &[ComposeRecipientDto]| l.iter().map(|r| r.name.as_deref().map_or_else(|| r.email.clone(), |n| format!("{n} <{}>", r.email))).collect::<Vec<_>>();
-    let saved = AgentDraftSaved { draft_id: uuid::Uuid::new_v4().to_string(), subject: subject.clone(), to: shown(&to), cc: shown(&cc), files: d.files.iter().map(|f| (f.name.clone(), f.size)).collect() };
+    let saved = AgentDraftSaved { draft_id: uuid::Uuid::new_v4().to_string(), subject: subject.clone(), to: shown_recipients(&to), cc: shown_recipients(&cc), files: d.files.iter().map(|f| (f.name.clone(), f.size)).collect() };
     let dto = LocalDraftDto {
         draft_id: saved.draft_id.clone(),
         kind: d.kind,
@@ -1673,11 +1775,160 @@ pub(crate) fn save_agent_draft(store: &Store, account: AccountId, user: &str, d:
         importance: Importance::Normal,
         removed_original: vec![],
         origin: format!("{}{}", aiowa_store::ORIGIN_AGENT_NEW, d.client.trim()),
+        created_ms: 0,
         updated_ms: 0,
     };
     store.local_draft_save(account, &dto.to_row()?).map_err(err)?;
     info!(kind = ?d.kind, files = saved.files.len(), to = saved.to.len(), cc = saved.cc.len(), "письмо агента записано локальным черновиком");
     Ok(saved)
+}
+
+/// Письма агентов, которые автор ещё не открывал, свежие первыми, и сколько писем агентов автор
+/// уже забрал в редактор (они лежат локально, но агенту больше не даются).
+pub(crate) fn waiting_agent_drafts(store: &Store, account: AccountId) -> CmdResult<(Vec<AgentDraftView>, usize)> {
+    let (mut waiting, mut taken) = (vec![], 0usize);
+    for row in store.local_drafts(account).map_err(err)? {
+        if let Some(client) = row.origin.strip_prefix(aiowa_store::ORIGIN_AGENT_NEW).map(String::from) {
+            let d = LocalDraftDto::from_row(row);
+            waiting.push(AgentDraftView {
+                draft_id: d.draft_id,
+                kind: d.kind,
+                reference_item_pk: d.reference_item_pk,
+                subject: d.subject,
+                to: shown_recipients(&d.to),
+                cc: shown_recipients(&d.cc),
+                files: d.attachments.iter().map(|f| (f.name.clone(), f.size)).collect(),
+                body: editor_html_to_text(&d.body_html),
+                client,
+                created_ms: d.created_ms,
+                updated_ms: d.updated_ms,
+            });
+        } else if row.origin.starts_with("mcp:") {
+            taken += 1;
+        }
+    }
+    Ok((waiting, taken))
+}
+
+/// Сколько раз правка перечитывает письмо, если его в этот миг меняет кто-то ещё.
+const AGENT_SWAP_TRIES: usize = 3;
+
+/// Письмо агента, которое автор ещё не открывал, — строкой базы; иначе причина отказа. Ищется
+/// среди писем этой учётной записи; письмо автора (без отметки) — как будто его нет.
+fn waiting_agent_row(store: &Store, account: AccountId, draft_id: &str) -> Result<StoredDraft, AgentDraftRefusal> {
+    let rows = store.local_drafts(account).map_err(|e| AgentDraftRefusal::Failed(format!("Ошибка локальной базы: {e}")))?;
+    let row = rows.into_iter().find(|d| d.draft_id == draft_id).ok_or(AgentDraftRefusal::Gone)?;
+    if row.origin.starts_with(aiowa_store::ORIGIN_AGENT_NEW) {
+        Ok(row)
+    } else if row.origin.starts_with("mcp:") {
+        Err(AgentDraftRefusal::Taken)
+    } else {
+        Err(AgentDraftRefusal::Gone)
+    }
+}
+
+/// Можно ли сейчас править письмо агента: проверка до того, как копировать для него файлы.
+pub(crate) fn agent_draft_state(store: &Store, account: AccountId, draft_id: &str) -> Result<(), AgentDraftRefusal> {
+    waiting_agent_row(store, account, draft_id.trim()).map(|_| ())
+}
+
+/// Исправить письмо агента, которое автор ещё не открывал: меняется только заданное в `patch`.
+/// Адресаты заменяются списком целиком, текст — целиком; файлы добавляются и убираются по имени,
+/// всего их не больше `max_files`. Вид письма и исходное письмо не меняются. Копии убранных
+/// файлов удаляются с диска; копии добавленных при отказе убирает вызывающий.
+pub(crate) fn update_agent_draft(store: &Store, account: AccountId, draft_id: &str, patch: &AgentDraftPatch, max_files: usize) -> Result<AgentDraftUpdated, AgentDraftRefusal> {
+    use AgentDraftRefusal::{Failed, Invalid};
+    let draft_id = draft_id.trim();
+    let failed = |e: aiowa_store::StoreError| Failed(format!("Ошибка локальной базы: {e}"));
+    let (to_given, cc_given) = (patch.to.as_deref().map(parse_recipients).transpose().map_err(Invalid)?, patch.cc.as_deref().map(parse_recipients).transpose().map_err(Invalid)?);
+    let subject = match patch.subject.as_deref().map(agent_subject) {
+        Some(s) if s.is_empty() => return Err(Invalid("Тема пустая. Чтобы оставить прежнюю тему, не передавай subject".into())),
+        other => other,
+    };
+    let body = patch.body.as_deref().map(str::trim);
+    if body.is_some_and(|b| b.chars().count() > AGENT_BODY_CHARS) {
+        return Err(Invalid(format!("Текст письма длиннее {AGENT_BODY_CHARS} символов")));
+    }
+    let mut changed: Vec<&'static str> = vec![];
+    for (name, given) in [("to", to_given.is_some()), ("cc", cc_given.is_some()), ("subject", subject.is_some()), ("body", body.is_some()), ("attachments", !patch.add_files.is_empty() || !patch.remove_files.is_empty())] {
+        if given {
+            changed.push(name);
+        }
+    }
+    if changed.is_empty() {
+        return Err(Invalid("Не задано, что менять: to, cc, subject, body, add_files, add_attachment_ids или remove_attachments".into()));
+    }
+    for _ in 0..AGENT_SWAP_TRIES {
+        let row = waiting_agent_row(store, account, draft_id)?;
+        let seen = row.updated_at;
+        let mut d = LocalDraftDto::from_row(row);
+        if body.is_some_and(str::is_empty) && d.kind != ComposeKindDto::Forward {
+            return Err(Invalid("Нужен текст письма: параметр body не может быть пустым".into()));
+        }
+        if let Some(to) = &to_given {
+            d.to = to.clone();
+        }
+        if let Some(cc) = &cc_given {
+            d.cc = cc.clone();
+        }
+        // Без повторов: адрес из «Кому» в «Копии» не нужен.
+        let mut seen_emails = HashSet::new();
+        d.to.retain(|r| seen_emails.insert(r.email.to_lowercase()));
+        d.cc.retain(|r| seen_emails.insert(r.email.to_lowercase()));
+        if let Some(subject) = &subject {
+            d.subject = subject.clone();
+        }
+        if let Some(body) = body {
+            d.body_html = text_to_editor_html(body);
+        }
+        let mut removed: Vec<PickedFile> = vec![];
+        for name in patch.remove_files.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
+            let at = d.attachments.iter().position(|f| f.name == name).or_else(|| d.attachments.iter().position(|f| f.name.to_lowercase() == name.to_lowercase()));
+            let Some(at) = at else {
+                let have = d.attachments.iter().chain(&removed).map(|f| format!("«{}»", f.name)).collect::<Vec<_>>().join(", ");
+                let shown: String = name.chars().take(120).collect();
+                return Err(Invalid(if have.is_empty() { format!("Вложения «{shown}» в письме нет: у письма нет вложений") } else { format!("Вложения «{shown}» в письме нет. В письме: {have}") }));
+            };
+            removed.push(d.attachments.remove(at));
+        }
+        d.attachments.extend(patch.add_files.iter().cloned());
+        if d.attachments.len() > max_files {
+            return Err(Invalid(format!("К письму можно приложить не больше {max_files} файлов")));
+        }
+        check_sizes(&d.attachments.iter().map(|f| (f.name.clone(), f.size)).collect::<Vec<_>>()).map_err(Invalid)?;
+        let new_row = d.to_row().map_err(Failed)?;
+        if !store.agent_draft_swap(account, seen, &new_row).map_err(failed)? {
+            // Письмо в этот миг изменили, открыли или убрали: перечитать и решить заново.
+            continue;
+        }
+        forget_staged(store, &removed);
+        info!(kind = ?d.kind, changed = ?changed, files = d.attachments.len(), added = patch.add_files.len(), removed = removed.len(), "письмо агента исправлено");
+        let saved = AgentDraftSaved { draft_id: d.draft_id, subject: d.subject, to: shown_recipients(&d.to), cc: shown_recipients(&d.cc), files: d.attachments.iter().map(|f| (f.name.clone(), f.size)).collect() };
+        return Ok(AgentDraftUpdated { kind: d.kind, saved, changed });
+    }
+    Err(Failed("Письмо меняется прямо сейчас: повтори правку".into()))
+}
+
+/// Окно открывает письмо агента в редакторе и забирает его себе: `opened` — письмо, каким его
+/// увидит автор (с подписью, отметка `mcp:…`), `seen_ms` — время записи того, что окно прочитало.
+/// `None` — письмо записано и теперь авторское. Если агент успел его поправить (или оно уже
+/// открыто) — запись не делается, возвращается то, что лежит в базе: окно соберёт редактор заново.
+pub(crate) fn claim_agent_draft(store: &Store, account: AccountId, opened: &LocalDraftDto, seen_ms: i64) -> CmdResult<Option<LocalDraftDto>> {
+    let row = opened.to_row()?;
+    if !row.origin.starts_with("mcp:") {
+        return Err("Забрать в редактор можно только письмо агента".into());
+    }
+    if store.agent_draft_swap(account, seen_ms, &row).map_err(err)? {
+        info!("письмо агента открыто в окне: дальше его правит автор");
+        return Ok(None);
+    }
+    match store.local_drafts(account).map_err(err)?.into_iter().find(|d| d.draft_id == row.draft_id) {
+        Some(current) => {
+            debug!(waiting = current.origin.starts_with(aiowa_store::ORIGIN_AGENT_NEW), "письмо агента изменилось, пока окно его открывало: редактор соберётся заново");
+            Ok(Some(LocalDraftDto::from_row(current)))
+        }
+        None => Err("Письма уже нет: его удалили".into()),
+    }
 }
 
 // --- команды Tauri --------------------------------------------------------------------------
@@ -1961,6 +2212,13 @@ pub(crate) fn compose_local_save(draft: LocalDraftDto, state: State<'_, AppState
         return Err("Не указан идентификатор локального черновика".into());
     }
     state.store.local_draft_save(state.account, &row).map_err(err)
+}
+
+/// Письмо агента открывается в редакторе: записать его авторским, если агент не успел его
+/// поправить (`claim_agent_draft`); иначе вернуть свежее.
+#[tauri::command(async)]
+pub(crate) fn compose_local_claim(draft: LocalDraftDto, seen_ms: i64, state: State<'_, AppState>) -> CmdResult<Option<LocalDraftDto>> {
+    claim_agent_draft(&state.store, state.account, &draft, seen_ms)
 }
 
 /// Убрать локальный черновик: письмо отправлено, сохранено на сервере или отброшено.
@@ -2248,9 +2506,117 @@ pub(crate) fn attachment_dropped_read(path: String, state: State<'_, AppState>) 
     Ok(tauri::ipc::Response::new(bytes))
 }
 
+/// Для сквозных тестов сервера (`mcp.rs`): то, что делает окно с письмом агента.
+#[cfg(test)]
+pub(crate) mod tests_support {
+    use super::*;
+
+    /// Окно открыло письмо агента и забирает его в редактор с телом `body_html` (текст агента с
+    /// подписью). `None` — забрало; иначе время записи письма, которое оказалось в базе.
+    pub(crate) fn opened(store: &Store, account: AccountId, draft_id: &str, body_html: &str) -> Option<i64> {
+        let row = store.local_draft(draft_id).unwrap().expect("письмо в базе");
+        let seen = row.updated_at;
+        let mut d = LocalDraftDto::from_row(row);
+        d.origin = format!("mcp:{}", d.origin.strip_prefix(aiowa_store::ORIGIN_AGENT_NEW).expect("письмо агента ещё не открыто"));
+        d.body_html = body_html.to_string();
+        claim_agent_draft(store, account, &d, seen).unwrap().map(|fresh| fresh.updated_ms)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn agent_store(tag: &str) -> (Store, AccountId) {
+        let dir = std::env::temp_dir().join(format!("aiowa-agent-draft-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("mail.db")).unwrap();
+        let acc = store.account("h", "u").unwrap();
+        (store, acc)
+    }
+
+    fn agent_letter(files: Vec<PickedFile>) -> AgentDraft {
+        AgentDraft { kind: ComposeKindDto::New, reference_item_pk: None, to: Some(vec!["Анна <anna@y.ru>".into()]), cc: Some(vec!["ivan@x.ru".into()]), subject: Some("Сроки".into()), body: "Первый текст".into(), files, client: "Claude".into() }
+    }
+
+    #[test]
+    fn editor_blocks_go_back_to_agent_text() {
+        for text in ["Добрый день!\n\nСогласны: 2 < 3 & <b>жирно</b> &lt; &amp;.", "одна строка", "a\n\n\nb", ""] {
+            assert_eq!(editor_html_to_text(&text_to_editor_html(text)), text, "{text}");
+        }
+        assert_eq!(editor_html_to_text(&text_to_editor_html("  с краями  \r\n  отступ  \n")), "с краями\n  отступ");
+    }
+
+    #[test]
+    fn agent_fix_and_window_claim_do_not_overwrite_each_other() {
+        let (store, acc) = agent_store("claim");
+        let made = save_agent_draft(&store, acc, "u", agent_letter(vec![])).unwrap();
+        let id = made.draft_id.as_str();
+        let read = |store: &Store| LocalDraftDto::from_row(store.local_draft(id).unwrap().unwrap());
+        let opened = |d: &LocalDraftDto| LocalDraftDto { origin: "mcp:Claude".into(), body_html: format!("{}<div>подпись</div>", d.body_html), ..d.clone() };
+
+        // Окно прочитало письмо для редактора, а агент в этот миг его поправил: запись окна по
+        // устаревшему чтению не проходит, окну возвращается исправленное.
+        let stale = read(&store);
+        let fixed = update_agent_draft(&store, acc, id, &AgentDraftPatch { body: Some("Второй текст".into()), to: Some(vec!["ivan@x.ru".into()]), ..Default::default() }, 20).unwrap();
+        assert_eq!((fixed.changed.as_slice(), fixed.saved.to.as_slice(), fixed.saved.cc.is_empty()), (["to", "body"].as_slice(), ["ivan@x.ru".to_string()].as_slice(), true), "адрес перешёл из копии в «Кому»");
+        let fresh = claim_agent_draft(&store, acc, &opened(&stale), stale.updated_ms).unwrap().expect("окну возвращается свежее письмо");
+        assert_eq!((fresh.body_html.as_str(), fresh.origin.as_str()), ("<div>Второй текст</div>", "mcp-new:Claude"));
+        assert_eq!(read(&store).body_html, "<div>Второй текст</div>", "правка агента не затёрта");
+
+        // Со свежим чтением окно забирает письмо: отметка меняется, тело — с подписью.
+        assert!(claim_agent_draft(&store, acc, &opened(&fresh), fresh.updated_ms).unwrap().is_none());
+        let taken = read(&store);
+        assert_eq!((taken.origin.as_str(), taken.body_html.as_str(), taken.created_ms), ("mcp:Claude", "<div>Второй текст</div><div>подпись</div>", stale.created_ms));
+        // Теперь письмо авторское: агенту — отказ, письмо не меняется.
+        assert_eq!(update_agent_draft(&store, acc, id, &AgentDraftPatch { body: Some("Третий".into()), ..Default::default() }, 20).unwrap_err(), AgentDraftRefusal::Taken);
+        assert_eq!(agent_draft_state(&store, acc, id), Err(AgentDraftRefusal::Taken));
+        assert_eq!(read(&store).body_html, taken.body_html);
+        // Повторный захват (полоса перечитана с опозданием) отдаёт то, что в базе, и ничего не пишет.
+        assert_eq!(claim_agent_draft(&store, acc, &opened(&fresh), fresh.updated_ms).unwrap().map(|d| d.origin), Some("mcp:Claude".to_string()));
+        assert_eq!(read(&store).updated_ms, taken.updated_ms);
+        // Письма нет: правке — «нет такого», окну — ошибка. Неоткрытым письмо окно не записывает.
+        store.local_draft_drop(id).unwrap();
+        assert_eq!(agent_draft_state(&store, acc, id), Err(AgentDraftRefusal::Gone));
+        assert!(claim_agent_draft(&store, acc, &opened(&fresh), fresh.updated_ms).unwrap_err().contains("уже нет"));
+        assert!(claim_agent_draft(&store, acc, &fresh, fresh.updated_ms).unwrap_err().contains("только письмо агента"));
+    }
+
+    #[test]
+    fn agent_fix_respects_limits_and_keeps_forward_without_text() {
+        let (store, acc) = agent_store("limits");
+        let file = |n: usize| PickedFile { path: format!("C:/нет/{n}/файл{n}.txt"), name: format!("файл{n}.txt"), size: 10, cid: None };
+        let made = save_agent_draft(&store, acc, "u", agent_letter(vec![file(1), file(2)])).unwrap();
+        let id = made.draft_id.as_str();
+        let fix = |patch: AgentDraftPatch| update_agent_draft(&store, acc, id, &patch, 3);
+        let names = |u: &AgentDraftUpdated| u.saved.files.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>();
+
+        // Предел числа файлов и размеров — по итогу правки, а не по добавленному.
+        assert_eq!(fix(AgentDraftPatch { add_files: vec![file(3), file(4)], ..Default::default() }).unwrap_err(), AgentDraftRefusal::Invalid("К письму можно приложить не больше 3 файлов".into()));
+        let swapped = fix(AgentDraftPatch { add_files: vec![file(3), file(4)], remove_files: vec!["файл1.txt".into()], ..Default::default() }).unwrap();
+        assert_eq!((names(&swapped), swapped.changed.as_slice()), (vec!["файл2.txt".to_string(), "файл3.txt".to_string(), "файл4.txt".to_string()], ["attachments"].as_slice()));
+        let big = PickedFile { size: MAX_ATTACHMENT_BYTES + 1, ..file(5) };
+        assert!(matches!(fix(AgentDraftPatch { add_files: vec![big], remove_files: vec!["файл2.txt".into()], ..Default::default() }), Err(AgentDraftRefusal::Invalid(m)) if m.contains("больше лимита")));
+        assert!(matches!(fix(AgentDraftPatch { remove_files: vec!["файл1.txt".into()], ..Default::default() }), Err(AgentDraftRefusal::Invalid(m)) if m.contains("«файл2.txt», «файл3.txt», «файл4.txt»")), "убранного раньше файла в письме уже нет");
+        let long = "я".repeat(AGENT_BODY_CHARS + 1);
+        assert!(matches!(fix(AgentDraftPatch { body: Some(long), ..Default::default() }), Err(AgentDraftRefusal::Invalid(m)) if m.contains("длиннее")));
+        // Пустой список копии её убирает; тема режется до предела.
+        let cleared = fix(AgentDraftPatch { cc: Some(vec![]), subject: Some("т".repeat(300)), ..Default::default() }).unwrap();
+        assert_eq!((cleared.saved.cc.len(), cleared.saved.to.len(), cleared.saved.subject.chars().count()), (0, 1, AGENT_SUBJECT_CHARS));
+
+        // Новое письмо без текста не остаётся; пересылка — может.
+        assert!(matches!(fix(AgentDraftPatch { body: Some("  ".into()), ..Default::default() }), Err(AgentDraftRefusal::Invalid(m)) if m.contains("текст письма")));
+        let mut row = store.local_draft(id).unwrap().unwrap();
+        row.kind = "forward".into();
+        store.local_draft_save(acc, &row).unwrap();
+        let forward = fix(AgentDraftPatch { body: Some("  ".into()), ..Default::default() }).unwrap();
+        assert_eq!((forward.kind, store.local_draft(id).unwrap().unwrap().body_html.as_str()), (ComposeKindDto::Forward, ""));
+        // Что ждёт автора: одно письмо с текстом агента; открытых пока нет.
+        let (waiting, taken) = waiting_agent_drafts(&store, acc).unwrap();
+        assert_eq!((waiting.len(), taken, waiting[0].body.as_str(), waiting[0].client.as_str(), waiting[0].files.len()), (1, 0, "", "Claude", 3));
+        assert!(waiting[0].updated_ms > waiting[0].created_ms);
+    }
 
     #[test]
     fn agent_text_becomes_escaped_editor_blocks() {

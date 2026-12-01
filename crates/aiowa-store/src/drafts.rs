@@ -103,11 +103,33 @@ impl Store {
         })
     }
 
-    /// Сколько у учётной записи черновиков агента, ещё не открытых в окне, и когда записан
-    /// последний: окно по этой паре замечает письмо, которое другой процесс (MCP-сервер) положил
-    /// в базу, пока оно работает.
+    /// Сколько у учётной записи черновиков агента, ещё не открытых в окне, и когда последний из
+    /// них записан или исправлен: окно по этой паре замечает письмо, которое другой процесс
+    /// (MCP-сервер) положил в базу или поправил, пока оно работает.
     pub fn agent_drafts_stamp(&self, account: AccountId) -> Result<(i64, i64)> {
-        self.with_conn(|c| Ok(c.query_row("SELECT count(*), COALESCE(max(created_at), 0) FROM local_drafts WHERE account_id = ?1 AND substr(origin, 1, 8) = ?2", params![account.0, ORIGIN_AGENT_NEW], |r| Ok((r.get(0)?, r.get(1)?)))?))
+        self.with_conn(|c| Ok(c.query_row("SELECT count(*), COALESCE(max(updated_at), 0) FROM local_drafts WHERE account_id = ?1 AND substr(origin, 1, 8) = ?2", params![account.0, ORIGIN_AGENT_NEW], |r| Ok((r.get(0)?, r.get(1)?)))?))
+    }
+
+    /// Заменить письмо агента, которое в окне ещё не открывали, — если с момента чтения
+    /// (`seen_updated_at` — его `updated_at` тогда) оно не менялось и по-прежнему не открыто.
+    /// Так пишут оба, кто может тронуть такое письмо: агент, исправляя его (`origin` остаётся
+    /// `mcp-new:…`), и окно, забирая его в редактор (`origin` становится `mcp:…`). Проверка и
+    /// запись — одна команда SQL, поэтому второй из них получает `false` и перечитывает письмо:
+    /// правка агента не ложится под открытый редактор, а редактор не затирает правку. Письмо автора
+    /// и письмо, уже открытое в окне, этим путём не меняются. `created_at` прежний, `updated_at`
+    /// растёт всегда — и при двух записях за одну миллисекунду.
+    pub fn agent_draft_swap(&self, account: AccountId, seen_updated_at: i64, d: &LocalDraft) -> Result<bool> {
+        let now = now_ms();
+        self.with_conn(|c| {
+            let changed = c.execute(
+                "UPDATE local_drafts SET kind = ?4, reference_item_pk = ?5, draft_server_id = ?6, subject = ?7, to_json = ?8, cc_json = ?9, bcc_json = ?10, body_html = ?11,
+                   attachments_json = ?12, removed_json = ?13, importance = ?14, removed_original_json = ?15,
+                   origin = CASE WHEN ?16 = '' THEN origin ELSE ?16 END, updated_at = MAX(?17, updated_at + 1)
+                 WHERE account_id = ?1 AND draft_id = ?2 AND updated_at = ?3 AND substr(origin, 1, 8) = ?18",
+                params![account.0, d.draft_id, seen_updated_at, d.kind, d.reference_item_pk, d.draft_server_id, d.subject, d.to_json, d.cc_json, d.bcc_json, d.body_html, d.attachments_json, d.removed_json, d.importance, d.removed_original_json, d.origin, now, ORIGIN_AGENT_NEW],
+            )?;
+            Ok(changed > 0)
+        })
     }
 
     /// Черновики на сервере, на которые ссылаются локальные черновики учётной записи, кроме
@@ -173,6 +195,48 @@ mod tests {
         s.local_draft_save(acc, &LocalDraft { origin: "mcp:Claude Code".into(), ..draft("a1", "от агента, правка") }).unwrap();
         assert_eq!(s.local_draft("a1").unwrap().unwrap().origin, "mcp:Claude Code");
         assert_eq!(s.agent_drafts_stamp(acc).unwrap().0, 0);
+    }
+
+    #[test]
+    fn agent_draft_is_swapped_only_while_unopened_and_unchanged() {
+        let s = store("swap");
+        let acc = s.account("h", "u").unwrap();
+        let agent = LocalDraft { origin: format!("{ORIGIN_AGENT_NEW}Claude"), ..draft("a1", "от агента") };
+        s.local_draft_save(acc, &agent).unwrap();
+        let first = s.local_draft("a1").unwrap().unwrap();
+        let stamp = s.agent_drafts_stamp(acc).unwrap();
+        assert_eq!(stamp, (1, first.updated_at));
+
+        // Агент исправил письмо: отметка прежняя, время записи выросло, окно это заметит.
+        let fixed = LocalDraft { subject: "от агента, исправлено".into(), body_html: "<div>новый текст</div>".into(), ..first.clone() };
+        assert!(s.agent_draft_swap(acc, first.updated_at, &fixed).unwrap());
+        let second = s.local_draft("a1").unwrap().unwrap();
+        assert_eq!((second.subject.as_str(), second.body_html.as_str(), second.origin.as_str()), ("от агента, исправлено", "<div>новый текст</div>", "mcp-new:Claude"));
+        assert_eq!(second.created_at, first.created_at);
+        assert!(second.updated_at > first.updated_at, "время записи растёт и в ту же миллисекунду");
+        assert_ne!(s.agent_drafts_stamp(acc).unwrap(), stamp);
+
+        // Запись по устаревшему чтению не проходит: письмо остаётся таким, каким его записали последним.
+        assert!(!s.agent_draft_swap(acc, first.updated_at, &LocalDraft { subject: "по старому чтению".into(), ..first.clone() }).unwrap());
+        assert_eq!(s.local_draft("a1").unwrap().unwrap().subject, "от агента, исправлено");
+        // Чужая учётная запись письмо не меняет.
+        let other = s.account("h", "v").unwrap();
+        assert!(!s.agent_draft_swap(other, second.updated_at, &fixed).unwrap());
+
+        // Окно забрало письмо в редактор: отметка сменилась, агенту оно больше не даётся.
+        let opened = LocalDraft { origin: "mcp:Claude".into(), body_html: "<div>новый текст</div><div>подпись</div>".into(), ..second.clone() };
+        assert!(s.agent_draft_swap(acc, second.updated_at, &opened).unwrap());
+        let third = s.local_draft("a1").unwrap().unwrap();
+        assert_eq!((third.origin.as_str(), s.agent_drafts_stamp(acc).unwrap().0), ("mcp:Claude", 0));
+        assert!(!s.agent_draft_swap(acc, third.updated_at, &LocalDraft { subject: "после открытия".into(), ..third.clone() }).unwrap());
+        assert_eq!(s.local_draft("a1").unwrap().unwrap().subject, "от агента, исправлено");
+
+        // Письмо автора и письмо, которого нет, — тоже нет.
+        s.local_draft_save(acc, &draft("own", "своё")).unwrap();
+        let own = s.local_draft("own").unwrap().unwrap();
+        assert!(!s.agent_draft_swap(acc, own.updated_at, &LocalDraft { subject: "чужая правка".into(), ..own.clone() }).unwrap());
+        assert_eq!(s.local_draft("own").unwrap().unwrap().subject, "своё");
+        assert!(!s.agent_draft_swap(acc, 0, &draft("нет такого", "тема")).unwrap());
     }
 
     #[test]
