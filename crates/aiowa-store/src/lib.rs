@@ -327,7 +327,8 @@ pub enum AttachmentText {
 pub struct ConversationRow {
     pub conversation_pk: i64,
     pub topic: Option<String>,
-    /// Отправители писем беседы, свежие первыми, без повторов.
+    /// Отправители писем беседы, свежие первыми, без повторов; вне папок своих писем — без
+    /// владельца ящика (`ui::fill_participants`).
     pub participants: Vec<String>,
     /// Писем беседы в этой папке и непрочитанных среди них.
     pub item_count: i64,
@@ -1968,23 +1969,8 @@ impl Store {
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             ui::fill_previews(c, folder_pk, &mut rows)?;
-            let mut people = c.prepare_cached(
-                "SELECT COALESCE(from_name, from_email, CASE WHEN is_draft = 1 THEN display_to END) FROM items WHERE conversation_pk = ?1 AND deleted = 0
-                 ORDER BY COALESCE(received_at, sent_at) DESC LIMIT 50",
-            )?;
-            let mut out = Vec::with_capacity(rows.len());
-            for mut row in rows {
-                let names = people.query_map(params![row.conversation_pk], |r| r.get::<_, Option<String>>(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
-                let mut seen: Vec<String> = Vec::new();
-                for n in names.into_iter().flatten() {
-                    if !n.is_empty() && !seen.contains(&n) {
-                        seen.push(n);
-                    }
-                }
-                row.participants = seen;
-                out.push(row);
-            }
-            Ok(out)
+            ui::fill_participants(c, account, folder_pk, &[], 50, &mut rows)?;
+            Ok(rows)
         })
     }
 
@@ -3670,7 +3656,8 @@ mod tests {
         let c = &list[0];
         assert_eq!(c.topic.as_deref(), Some("Договор"));
         assert_eq!((c.item_count, c.unread_count, c.total_count), (2, 2, 3));
-        assert_eq!(c.participants, vec!["Василий Петров", "Анна"]);
+        assert_eq!(c.participants, vec!["Анна"], "владелец ящика (его письмо — в «Отправленных») в строку «Входящих» не входит");
+        assert_eq!(s.list_conversations(acc, sent, 10).unwrap()[0].participants, vec!["Василий Петров", "Анна"]);
         assert_eq!(c.last_received_at, Some("2026-10-02T10:00:00Z".parse().unwrap()));
         assert_eq!(list[1].topic.as_deref(), Some("Другое"));
         assert_eq!(s.list_conversations(acc, sent, 10).unwrap().len(), 1);

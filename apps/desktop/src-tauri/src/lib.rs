@@ -535,7 +535,9 @@ fn conversations(state: State<'_, AppState>, folder_pk: i64, after_ms: Option<i6
         (Some(last_received_at), Some(conversation_pk)) => Some(ConversationCursor { last_received_at, conversation_pk }),
         _ => None,
     };
-    let rows = state.store.conversations_page(state.account, folder_pk, cursor, limit.unwrap_or(100).clamp(1, 500)).map_err(err)?;
+    // Свои адреса — чтобы строка «Входящих» называла собеседников, а не владельца ящика (п. 49).
+    let own = compose::own_addresses_of(&state.store, state.account, &state.user).unwrap_or_default();
+    let rows = state.store.conversations_page_for(state.account, folder_pk, cursor, limit.unwrap_or(100).clamp(1, 500), &own).map_err(err)?;
     Ok(rows
         .into_iter()
         .map(|r| ConversationDto {

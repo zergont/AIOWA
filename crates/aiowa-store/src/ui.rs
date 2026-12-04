@@ -157,6 +157,45 @@ pub(crate) fn fill_previews(c: &Connection, folder_pk: i64, rows: &mut [Conversa
     Ok(())
 }
 
+/// Папки своих писем: в них строка беседы показывает и самого владельца ящика.
+const OWN_FOLDERS_SQL: &str = "SELECT folder_pk FROM folders WHERE account_id = ?1 AND distinguished IN ('sentitems', 'drafts', 'outbox')";
+
+/// Отправители писем беседы `?1` во всех папках, свежие первыми: имя, адрес в нижнем регистре, папка.
+const PEOPLE_SQL: &str = "SELECT COALESCE(from_name, from_email, CASE WHEN is_draft = 1 THEN display_to END), lower(COALESCE(from_email, '')), folder_pk
+ FROM items WHERE conversation_pk = ?1 AND deleted = 0 ORDER BY COALESCE(received_at, sent_at) DESC LIMIT ?2";
+
+/// Дописывает строкам бесед участников (первая строка списка): имена отправителей писем беседы во
+/// всех папках, свежие первыми, без повторов; на беседу читается не больше `per_row` писем.
+///
+/// В папке чужих писем владелец ящика в список не входит (п. 49): во «Входящих» ищут, от кого
+/// письмо, а после своего ответа первым вставало своё имя. Свой ответ там отмечен стрелкой. Своими
+/// считаются письма из «Отправленных», «Черновиков» и «Исходящих», письма с адреса из `own` и
+/// письма под тем же именем, что у своих в этой беседе. Если кроме владельца в беседе никого нет
+/// (письмо самому себе), остаётся он. В папках своих писем список прежний, с владельцем.
+pub(crate) fn fill_participants(c: &Connection, account: AccountId, folder_pk: i64, own: &[String], per_row: usize, rows: &mut [ConversationRow]) -> rusqlite::Result<()> {
+    let own_folders: Vec<i64> = c.prepare_cached(OWN_FOLDERS_SQL)?.query_map(params![account.0], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let keep_owner = own_folders.contains(&folder_pk);
+    let mut people = c.prepare_cached(PEOPLE_SQL)?;
+    for row in rows {
+        let senders: Vec<(String, String, i64)> = people
+            .query_map(params![row.conversation_pk, per_row as i64], |r| Ok((r.get::<_, Option<String>>(0)?.unwrap_or_default(), r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let is_own = |email: &str, folder: i64| own_folders.contains(&folder) || (!email.is_empty() && own.iter().any(|a| a == email));
+        let own_names: Vec<&str> = senders.iter().filter(|(_, email, folder)| is_own(email, *folder)).map(|(name, ..)| name.as_str()).collect();
+        let (mut all, mut others): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+        for (name, ..) in senders.iter().filter(|(name, ..)| !name.is_empty()) {
+            if !all.contains(name) {
+                all.push(name.clone());
+                if !own_names.contains(&name.as_str()) {
+                    others.push(name.clone());
+                }
+            }
+        }
+        row.participants = if keep_owner || others.is_empty() { all } else { others };
+    }
+    Ok(())
+}
+
 /// Дописывает заголовкам адреса `Reply-To` из `recipients` (kind 4) отдельным запросом на письмо:
 /// заголовков в беседе десятки, строк Reply-To почти никогда нет.
 fn fill_reply_to(c: &Connection, heads: &mut [MessageHead]) -> rusqlite::Result<()> {
@@ -172,6 +211,12 @@ fn fill_reply_to(c: &Connection, heads: &mut [MessageHead]) -> rusqlite::Result<
 impl Store {
     /// Страница бесед папки, свежие первыми; `after` — курсор предыдущей страницы.
     pub fn conversations_page(&self, account: AccountId, folder_pk: i64, after: Option<ConversationCursor>, limit: usize) -> Result<Vec<ConversationRow>> {
+        self.conversations_page_for(account, folder_pk, after, limit, &[])
+    }
+
+    /// То же, но со своими адресами владельца ящика (`own`, в нижнем регистре): по ним его письма
+    /// узнаются и вне «Отправленных» — см. `fill_participants`.
+    pub fn conversations_page_for(&self, account: AccountId, folder_pk: i64, after: Option<ConversationCursor>, limit: usize, own: &[String]) -> Result<Vec<ConversationRow>> {
         self.with_conn(|c| {
             let mut st = c.prepare_cached(&format!(
                 "SELECT c.conversation_pk, c.topic, cf.item_count, cf.unread_count, c.item_count, cf.last_received_at, c.has_attachments, {HAS_FLAGGED_SQL}
@@ -203,23 +248,8 @@ impl Store {
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             fill_previews(c, folder_pk, &mut rows)?;
-            let mut people = c.prepare_cached(
-                "SELECT COALESCE(from_name, from_email, CASE WHEN is_draft = 1 THEN display_to END) FROM items WHERE conversation_pk = ?1 AND deleted = 0
-                 ORDER BY COALESCE(received_at, sent_at) DESC LIMIT 30",
-            )?;
-            let mut out = Vec::with_capacity(rows.len());
-            for mut row in rows {
-                let names = people.query_map(params![row.conversation_pk], |r| r.get::<_, Option<String>>(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
-                let mut seen: Vec<String> = Vec::new();
-                for n in names.into_iter().flatten() {
-                    if !n.is_empty() && !seen.contains(&n) {
-                        seen.push(n);
-                    }
-                }
-                row.participants = seen;
-                out.push(row);
-            }
-            Ok(out)
+            fill_participants(c, account, folder_pk, own, 30, &mut rows)?;
+            Ok(rows)
         })
     }
 
@@ -379,6 +409,79 @@ mod tests {
         let b: i64 = s.debug_query("SELECT item_pk FROM items WHERE server_id = 'B'").unwrap()[1].parse().unwrap();
         s.mark_deleted_local(&[b]).unwrap();
         assert_eq!(s.conversations_page(acc, inbox, None, 10).unwrap()[0].preview.as_deref(), Some("Первое письмо"));
+    }
+
+    #[test]
+    fn inbox_rows_name_the_correspondents_not_the_owner() {
+        let s = tmp_store("participants");
+        let acc = s.account("h", "u").unwrap();
+        s.upsert_folders(acc, &[folder("Входящие", Some("inbox")), folder("Отправленные", Some("sentitems")), folder("Архив", None)]).unwrap();
+        let (inbox, _) = s.folder_by_distinguished(acc, "inbox").unwrap().unwrap();
+        let (sent, _) = s.folder_by_distinguished(acc, "sentitems").unwrap().unwrap();
+        let archive = s.resolve_folder(acc, "архив").unwrap().unwrap().folder_pk;
+        let from = |id: &str, at: &str, conv: &str, name: &str, email: &str| {
+            let mut m = meta(id, at, conv, None);
+            m.from = Some(Participant { name: Some(name.into()), email: Some(email.into()), routing_type: None });
+            ItemChange::Create(m)
+        };
+        // c1: письмо Анны, ответ Бориса и мой ответ последним (в «Отправленных»).
+        // c2: письмо самому себе. c3: в архиве письмо Веры и моё, перенесённое туда из «Отправленных».
+        s.apply_item_changes(acc, inbox, &[from("A", "2026-10-01T10:00:00Z", "c1", "Анна", "anna@y.ru"), from("B", "2026-10-02T10:00:00Z", "c1", "Борис", "boris@y.ru"), from("M", "2026-09-01T10:00:00Z", "c2", "Я Сам", "me@x.ru")]).unwrap();
+        s.apply_item_changes(acc, sent, &[from("S", "2026-10-03T10:00:00Z", "c1", "Я Сам", "me@x.ru")]).unwrap();
+        s.apply_item_changes(acc, archive, &[from("V", "2026-08-01T10:00:00Z", "c3", "Вера", "vera@y.ru"), from("W", "2026-08-02T10:00:00Z", "c3", "Я Сам", "ME@x.ru")]).unwrap();
+        let names = |folder: i64, own: &[String]| s.conversations_page_for(acc, folder, None, 10, own).unwrap().into_iter().map(|c| c.participants.join(", ")).collect::<Vec<_>>();
+
+        // «Входящие»: после своего ответа строка по-прежнему называет тех, кто писал; письмо себе — себя.
+        assert_eq!(names(inbox, &[]), ["Борис, Анна", "Я Сам"]);
+        assert_eq!(s.list_conversations(acc, inbox, 10).unwrap()[0].participants, ["Борис", "Анна"], "и в выдаче без курсора");
+        // «Отправленные» — папка своих писем: список прежний, владелец первым.
+        assert_eq!(names(sent, &[]), ["Я Сам, Борис, Анна"]);
+        // Своё письмо вне «Отправленных» узнаётся по адресу, без учёта регистра; без адреса — нет.
+        assert_eq!(names(archive, &["me@x.ru".to_string()]), ["Вера"]);
+        assert_eq!(names(archive, &[]), ["Я Сам, Вера"]);
+        // Удалили оба чужих письма беседы: во «Входящих» её больше нет, а в «Отправленных» остался владелец.
+        let gone: Vec<i64> = ["A", "B"].iter().map(|id| s.debug_query(&format!("SELECT item_pk FROM items WHERE server_id = '{id}'")).unwrap()[1].parse().unwrap()).collect();
+        s.mark_deleted_local(&gone).unwrap();
+        assert_eq!(names(sent, &[]), ["Я Сам"]);
+    }
+
+    /// Живая проверка на КОПИИ настоящей базы (п. 49): кого называют строки «Входящих». Без
+    /// переменных окружения тест ничего не делает. Печатаются только счётчики — ни имён, ни тем.
+    /// `AIOWA_LIVE_DB` — копия `mail.db` в каталоге `live-copy`, `AIOWA_LIVE_HOST` и
+    /// `AIOWA_LIVE_USER` — учётная запись.
+    #[test]
+    #[ignore = "живая проверка на копии базы, запускается вручную"]
+    fn live_copy_participants() {
+        let var = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+        let (Some(db), Some(host), Some(user)) = (var("AIOWA_LIVE_DB"), var("AIOWA_LIVE_HOST"), var("AIOWA_LIVE_USER")) else {
+            eprintln!("нужны AIOWA_LIVE_DB, AIOWA_LIVE_HOST и AIOWA_LIVE_USER");
+            return;
+        };
+        assert!(db.replace('\\', "/").contains("/live-copy/"), "только копия базы в каталоге live-copy");
+        let s = Store::open(&db).unwrap();
+        let acc = s.account(&host, &user).unwrap();
+        let own = s.own_addresses(acc).unwrap();
+        let (sent, _) = s.folder_by_distinguished(acc, "sentitems").unwrap().expect("в копии нет «Отправленных»");
+        // Имя владельца — то, с которого начинается больше всего строк «Отправленных» (там список прежний).
+        let mut first: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for c in s.conversations_page_for(acc, sent, None, 300, &own).unwrap() {
+            if let Some(name) = c.participants.first() {
+                *first.entry(name.clone()).or_default() += 1;
+            }
+        }
+        let owner = first.into_iter().max_by_key(|(_, n)| *n).map(|(name, _)| name).unwrap_or_default();
+        println!("своих адресов: {}, имя владельца найдено: {}", own.len(), !owner.is_empty());
+        for kind in ["inbox", "archive", "deleteditems"] {
+            let Some((folder, _)) = s.folder_by_distinguished(acc, kind).unwrap() else { continue };
+            let started = std::time::Instant::now();
+            let rows = s.conversations_page_for(acc, folder, None, 300, &own).unwrap();
+            let ms = started.elapsed().as_millis();
+            let answered = rows.iter().filter(|c| c.total_count > c.item_count).count();
+            let with_owner = rows.iter().filter(|c| c.participants.contains(&owner)).count();
+            let owner_alone = rows.iter().filter(|c| c.participants.len() == 1 && c.participants[0] == owner).count();
+            let empty = rows.iter().filter(|c| c.participants.is_empty()).count();
+            println!("{kind}: строк {}, из них с письмами в других папках {answered}; с именем владельца {with_owner}, из них только он {owner_alone}; без имён {empty}; {ms} мс", rows.len());
+        }
     }
 
     #[test]
