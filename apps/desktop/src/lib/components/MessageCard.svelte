@@ -128,6 +128,13 @@
   const inArchive = $derived(archiveFolderPk != null && message.folder_pk === archiveFolderPk);
   // В списке файлов всё, кроме инлайновых картинок: те уже стоят в теле письма.
   const files = $derived(message.attachments.filter((a) => !isInlinePicture(a)));
+  /**
+   * Скрепка у свёрнутого письма (п. 50 обкатки): в длинной беседе видно, в каком письме файлы. Список
+   * вложений известен после загрузки письма — тогда скрепка там же, где развёрнутая карточка покажет
+   * файлы; до загрузки — по признаку с сервера.
+   */
+  const hasFiles = $derived(files.length > 0 || (message.attachments.length === 0 && message.has_attachments));
+  const filesHint = $derived(files.length ? `Вложения (${files.length}):\n${files.map((a) => a.name ?? "вложение").join("\n")}` : "Есть вложения");
 
   /** Вложение тянут мышью — в письмо, которое пишется, оно встанет вложением (п. 43 обкатки). */
   function onFileDragStart(e: DragEvent, a: Attachment) {
@@ -651,6 +658,9 @@
       </div>
       <div class="when">
         <span class="date-row">
+          {#if !expanded && hasFiles}
+            <svg class="clip-mark" width="13" height="13" viewBox="0 0 16 16" role="img" aria-label="Есть вложения"><title>{filesHint}</title><path d={ICON.attach} fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" /></svg>
+          {/if}
           {#if message.is_flagged}
             <svg class="flag-mark" width="12" height="12" viewBox="0 0 16 16" role="img" aria-label="С флагом"><path d={ICON.flag} fill="currentColor" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" /></svg>
           {/if}
@@ -1086,6 +1096,10 @@
   }
   .flag-mark {
     color: var(--danger);
+    flex: none;
+  }
+  .clip-mark {
+    color: var(--fg-3);
     flex: none;
   }
   .unread-dot {
