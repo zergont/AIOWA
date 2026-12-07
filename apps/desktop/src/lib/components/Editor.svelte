@@ -1,7 +1,12 @@
 <script lang="ts">
   import { untrack } from "svelte";
+  import { api, type ComposeRecipient, type DirectoryPerson, type RecipientSuggestion } from "../api";
+  import { directoryLine, emailKey, personMatches, rememberKinds } from "../contact";
   import { escapeHtml, normalizeLink, sanitizeHtml } from "../html";
   import { hint } from "../hotkeys";
+  import { primePhotos } from "../photos.svelte";
+  import { placePopup, type Rect } from "../popover";
+  import Avatar from "./Avatar.svelte";
 
   interface Props {
     /** HTML редактора; двусторонняя привязка. */
@@ -16,8 +21,14 @@
      * обработчика картинки из буфера не вставляются.
      */
     onimages?: (files: File[], insert: (html: string) => void) => void;
+    /**
+     * Упоминания (п. 51 обкатки): «@» и начало имени в тексте открывают подсказку людей; выбранный
+     * встаёт в текст ссылкой «@Имя», а владелец редактора добавляет его в получатели. Без обработчика
+     * «@» — обычный знак (подпись, описание события).
+     */
+    onmention?: (person: ComposeRecipient) => void;
   }
-  let { value = $bindable(""), disabled = false, minHeight = 240, label = "Текст письма", onimages }: Props = $props();
+  let { value = $bindable(""), disabled = false, minHeight = 240, label = "Текст письма", onimages, onmention }: Props = $props();
 
   const uid = $props.id();
   let el = $state<HTMLDivElement | null>(null);
@@ -61,9 +72,13 @@
       ol: document.queryCommandState("insertOrderedList"),
     };
   }
+  function onSelection() {
+    refresh();
+    if (el && document.activeElement === el) updateMention();
+  }
   $effect(() => {
-    document.addEventListener("selectionchange", refresh);
-    return () => document.removeEventListener("selectionchange", refresh);
+    document.addEventListener("selectionchange", onSelection);
+    return () => document.removeEventListener("selectionchange", onSelection);
   });
 
   function exec(cmd: string, arg?: string) {
@@ -80,6 +95,7 @@
   }
 
   function onKey(e: KeyboardEvent) {
+    if (mentionKey(e)) return;
     if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
     const code = e.code;
     if (code === "KeyB") exec("bold");
@@ -190,6 +206,262 @@
       closeLink();
     }
   }
+
+  // --- упоминания: «@имя» (п. 51 обкатки) -----------------------------------------
+  // Как в OWA: «@» и начало имени открывают у каретки подсказку людей — сначала адреса из переписки,
+  // следом справочник организации. Выбранный встаёт в текст ссылкой «@Имя» на его адрес, а владелец
+  // редактора (`onmention`) добавляет его в получатели. Подсказка появляется с первой буквы после «@»
+  // и только когда есть кого показать: «@» в адресе почты или перед временем («в @ 15:00») — текст.
+
+  /** «@» с набранным именем у каретки: узел текста, место «@» и каретки в нём, имя и где это на экране. */
+  interface MentionCtx {
+    node: Text;
+    start: number;
+    end: number;
+    query: string;
+    rect: Rect;
+  }
+  interface MentionOption {
+    key: string;
+    name: string | null;
+    email: string;
+    /** Должность · отдел из справочника (если известны). */
+    line: string;
+  }
+
+  const MENTION_LIMIT = 6;
+  const MENTION_LOCAL_DELAY_MS = 120;
+  const MENTION_DIR_DELAY_MS = 300;
+  /** Справочник спрашивается с этой длины набранного (короче бэкенд отдаёт пусто). */
+  const MENTION_DIR_MIN = 2;
+  /** Имя после «@»: слово и, возможно, второе («Иван Пет»); третье слово — уже обычный текст. */
+  const MENTION_QUERY = /^[\p{L}\p{N}._-]{1,30}(?: [\p{L}\p{N}._-]{0,30})?$/u;
+  /** Знак перед «@», при котором это не упоминание: буква или цифра — значит, адрес почты. */
+  const MENTION_GLUED = /[\p{L}\p{N}._@-]/u;
+
+  // Узел DOM внутри: без прокси.
+  let mention = $state.raw<MentionCtx | null>(null);
+  let mLocal = $state<RecipientSuggestion[]>([]);
+  let mLocalFor = $state<string | null>(null);
+  let mDir = $state<DirectoryPerson[]>([]);
+  let mDirFor = $state<string | null>(null);
+  let mDirBusy = $state(false);
+  /** Подсвеченный вариант — по ключу: ответ справочника перестраивает список. */
+  let mActive = $state<string | null>(null);
+  let mPop = $state<HTMLDivElement | null>(null);
+  let mPos = $state({ left: 0, top: 0 });
+  /** «@», у которого подсказку закрыли клавишей Esc: пока каретка у него, она не открывается снова. */
+  let mDismissed: { node: Text; start: number } | null = null;
+  /** Номер последнего запроса подсказок: ответ устаревшего не показываем. */
+  let mRequest = 0;
+  let mLocalTimer: ReturnType<typeof setTimeout> | undefined;
+  let mDirTimer: ReturnType<typeof setTimeout> | undefined;
+
+  /** Ответ по этому самому имени — целиком; по прежнему — только то, что подходит к новому. */
+  const mOptions = $derived.by<MentionOption[]>(() => {
+    const q = mention?.query;
+    if (!q) return [];
+    const local = mLocalFor === q ? mLocal : mLocal.filter((s) => personMatches(s, q));
+    const dir = mDirFor === q ? mDir : mDir.filter((p) => personMatches(p, q));
+    const byEmail = new Map(dir.map((p) => [emailKey(p.email), p] as const));
+    const seen = new Set<string>();
+    const out: MentionOption[] = [];
+    for (const s of local) {
+      const k = emailKey(s.email);
+      if (!k || seen.has(k)) continue;
+      seen.add(k);
+      const d = byEmail.get(k);
+      out.push({ key: k, name: s.name?.trim() || d?.name?.trim() || null, email: s.email.trim(), line: directoryLine(d) });
+    }
+    for (const p of dir) {
+      const k = emailKey(p.email);
+      if (!k || seen.has(k)) continue;
+      seen.add(k);
+      out.push({ key: k, name: p.name?.trim() || null, email: (p.email ?? "").trim(), line: directoryLine(p) });
+    }
+    return out.slice(0, MENTION_LIMIT);
+  });
+  const mCur = $derived.by(() => {
+    if (!mOptions.length) return -1;
+    const i = mActive === null ? -1 : mOptions.findIndex((o) => o.key === mActive);
+    return i >= 0 ? i : 0;
+  });
+  const mOpen = $derived(mention !== null && !disabled && (mOptions.length > 0 || mDirBusy));
+  const mentionOn = $derived(mention !== null);
+
+  /** «@имя» прямо перед кареткой, если каретка стоит в тексте редактора и не внутри ссылки. */
+  function mentionAtCaret(): MentionCtx | null {
+    if (!el || !onmention || disabled) return null;
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0 || !sel.isCollapsed) return null;
+    const node = sel.anchorNode;
+    if (!(node instanceof Text) || !el.contains(node)) return null;
+    // В ссылке (и в готовом упоминании) «@» — часть её текста.
+    const link = node.parentElement?.closest("a");
+    if (link && el.contains(link)) return null;
+    const end = sel.anchorOffset;
+    const before = node.data.slice(0, end);
+    const start = before.lastIndexOf("@");
+    if (start < 0 || (start > 0 && MENTION_GLUED.test(before[start - 1]))) return null;
+    // Пробел в конце набранного редактор держит неразрывным, пока за ним нет буквы.
+    const query = before.slice(start + 1).replace(/ /g, " ");
+    if (!MENTION_QUERY.test(query)) return null;
+    const range = document.createRange();
+    range.setStart(node, start);
+    range.setEnd(node, end);
+    const r = range.getClientRects()[0] ?? range.getBoundingClientRect();
+    return { node, start, end, query, rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom } };
+  }
+
+  function closeMention() {
+    mRequest++;
+    clearTimeout(mLocalTimer);
+    clearTimeout(mDirTimer);
+    mention = null;
+    mLocal = [];
+    mLocalFor = null;
+    mDir = [];
+    mDirFor = null;
+    mDirBusy = false;
+    mActive = null;
+  }
+
+  /** Сверить подсказку с тем, что стоит у каретки: зовётся после ввода, сдвига каретки и прокрутки. */
+  function updateMention() {
+    const ctx = mentionAtCaret();
+    if (!ctx) {
+      mDismissed = null;
+      if (mention) closeMention();
+      return;
+    }
+    if (mDismissed && mDismissed.node === ctx.node && mDismissed.start === ctx.start) return;
+    mDismissed = null;
+    const changed = mention?.query !== ctx.query;
+    mention = ctx;
+    if (changed) searchMention(ctx.query);
+  }
+
+  function searchMention(q: string) {
+    const n = ++mRequest;
+    clearTimeout(mLocalTimer);
+    clearTimeout(mDirTimer);
+    mActive = null;
+    mLocalTimer = setTimeout(async () => {
+      let got: RecipientSuggestion[] = [];
+      try {
+        got = await api.recipientsSuggest(q, MENTION_LIMIT);
+      } catch {
+        // Подсказка — удобство, не действие: отказ бэкенда оставляет список без адресов из переписки.
+      }
+      if (n !== mRequest) return;
+      mLocal = got;
+      mLocalFor = q;
+      void primePhotos(got.map((s) => s.email));
+    }, MENTION_LOCAL_DELAY_MS);
+    if (q.length < MENTION_DIR_MIN) {
+      mDirBusy = false;
+      return;
+    }
+    mDirBusy = true;
+    mDirTimer = setTimeout(async () => {
+      const show = (people: DirectoryPerson[]) => {
+        rememberKinds(people);
+        mDir = people;
+        mDirFor = q;
+        void primePhotos(people.map((p) => p.email));
+      };
+      // Кэш справочника — сразу (без сети), ответ сервера — следом и важнее.
+      let answered = false;
+      void api
+        .directorySearch(q, MENTION_LIMIT, true)
+        .then((res) => {
+          if (n === mRequest && !answered) show(res?.people ?? []);
+        })
+        .catch(() => {});
+      try {
+        const res = await api.directorySearch(q, MENTION_LIMIT);
+        answered = true;
+        if (n === mRequest) show(res?.people ?? []);
+      } catch {
+        // Сервер не ответил: остаётся кэш справочника и адреса из переписки.
+      } finally {
+        if (n === mRequest) mDirBusy = false;
+      }
+    }, MENTION_DIR_DELAY_MS);
+  }
+
+  /** Поставить упоминание на место набранного «@имя» и сообщить владельцу, кого упомянули. */
+  function pickMention(o: MentionOption) {
+    const m = mention;
+    closeMention();
+    // Текст могли заменить снаружи, пока список был открыт: узла с «@» в редакторе уже нет.
+    if (!m || !el || disabled || !el.contains(m.node)) return;
+    el.focus();
+    const sel = window.getSelection();
+    if (!sel) return;
+    const range = document.createRange();
+    try {
+      range.setStart(m.node, m.start);
+      range.setEnd(m.node, Math.min(m.end, m.node.length));
+    } catch {
+      return;
+    }
+    sel.removeAllRanges();
+    sel.addRange(range);
+    // Пробел после ссылки — неразрывный: обычный в конце строки пропал бы, и набор продолжил бы ссылку.
+    document.execCommand("insertHTML", false, `<a href="mailto:${escapeHtml(o.email)}">@${escapeHtml(o.name || o.email)}</a>&nbsp;`);
+    onInput();
+    refresh();
+    onmention?.({ name: o.name, email: o.email });
+  }
+
+  /** Клавиши подсказки упоминаний; true — клавиша обработана здесь. */
+  function mentionKey(e: KeyboardEvent): boolean {
+    if (!mOpen || e.ctrlKey || e.metaKey || e.altKey) return false;
+    if (e.key === "Escape") {
+      if (mention) mDismissed = { node: mention.node, start: mention.start };
+      closeMention();
+    } else if (!mOptions.length) {
+      return false;
+    } else if (e.key === "ArrowDown") {
+      mActive = mOptions[(mCur + 1) % mOptions.length].key;
+    } else if (e.key === "ArrowUp") {
+      mActive = mOptions[(mCur - 1 + mOptions.length) % mOptions.length].key;
+    } else if ((e.key === "Enter" || e.key === "Tab") && !e.shiftKey) {
+      pickMention(mOptions[mCur]);
+    } else {
+      return false;
+    }
+    e.preventDefault();
+    // Esc не должен закрыть письмо, Enter — уйти выше.
+    e.stopPropagation();
+    return true;
+  }
+
+  // Положение списка — под набранным «@имя» (или над ним, если снизу не помещается).
+  $effect(() => {
+    const m = mention;
+    const pop = mPop;
+    void mOptions.length;
+    void mDirBusy;
+    if (!m || !pop) return;
+    mPos = placePopup(m.rect, pop.offsetWidth, pop.offsetHeight);
+  });
+  // Письмо прокрутили или окно изменило размер: набранное уехало, список едет за ним.
+  $effect(() => {
+    if (!mentionOn) return;
+    const again = () => updateMention();
+    window.addEventListener("scroll", again, true);
+    window.addEventListener("resize", again);
+    return () => {
+      window.removeEventListener("scroll", again, true);
+      window.removeEventListener("resize", again);
+    };
+  });
+  $effect(() => () => {
+    clearTimeout(mLocalTimer);
+    clearTimeout(mDirTimer);
+  });
 </script>
 
 <div class="editor" class:disabled>
@@ -233,12 +505,31 @@
     aria-disabled={disabled}
     tabindex={disabled ? -1 : 0}
     spellcheck="true"
+    aria-autocomplete={onmention ? "list" : undefined}
+    aria-controls={mOpen ? `${uid}-mentions` : undefined}
+    aria-activedescendant={mOpen && mCur >= 0 ? `${uid}-m${mCur}` : undefined}
     style="min-height: {minHeight}px"
-    oninput={onInput}
+    oninput={() => (onInput(), updateMention())}
     onkeydown={onKey}
     onpaste={onPaste}
     onfocus={refresh}
+    onblur={closeMention}
   ></div>
+  {#if mOpen}
+    <!-- Нажатие в списке не уводит фокус из текста: иначе пропала бы каретка, на место которой встаёт упоминание. -->
+    <div class="popup mention-pop" bind:this={mPop} id="{uid}-mentions" role="listbox" aria-label="Кого упомянуть" tabindex="-1" style="left: {mPos.left}px; top: {mPos.top}px" onmousedown={(e) => e.preventDefault()}>
+      {#each mOptions as o, i (o.key)}
+        <div class="m-opt" class:active={i === mCur} id="{uid}-m{i}" role="option" aria-selected={i === mCur} tabindex="-1" onmousedown={(e) => (e.preventDefault(), pickMention(o))} onpointermove={() => (mActive = o.key)}>
+          <Avatar name={o.name} email={o.email} size={28} />
+          <div class="m-who">
+            <div class="m-name">{o.name || o.email}</div>
+            {#if o.name || o.line}<div class="m-sub caption">{[o.name ? o.email : "", o.line].filter(Boolean).join(" · ")}</div>{/if}
+          </div>
+        </div>
+      {/each}
+      {#if mDirBusy}<div class="m-hint caption" role="status">Ищу в справочнике…</div>{/if}
+    </div>
+  {/if}
 </div>
 
 <style>
@@ -366,6 +657,40 @@
   }
   .btn.primary:hover {
     background: var(--accent-hover);
+  }
+
+  /* --- подсказка упоминаний: у каретки, положение задаёт сценарий --- */
+  .mention-pop {
+    width: 320px;
+    max-width: calc(100vw - 16px);
+    max-height: min(320px, 55vh);
+    overflow-y: auto;
+    padding: var(--space-1);
+  }
+  .m-opt {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    min-height: 40px;
+    padding: 4px var(--space-2);
+    border-radius: var(--radius-control);
+    min-width: 0;
+    cursor: default;
+  }
+  .m-opt.active {
+    background: var(--bg-selected);
+  }
+  .m-who {
+    min-width: 0;
+  }
+  .m-name,
+  .m-sub {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .m-hint {
+    padding: 4px var(--space-2);
   }
 
   /* Текст письма — светлая «бумага» в любой теме, как фрейм прочитанного письма. */

@@ -153,6 +153,13 @@
     // ушёл бы из композера, и клавиши окна сработали бы на беседу под ним.
     void tick().then(() => (target === "to" ? toField : target === "cc" ? ccField : bccField)?.focus());
   }
+
+  /** Упомянутый в тексте («@имя», п. 51 обкатки) встаёт в «Кому», если его ещё нет среди получателей. */
+  function mentioned(p: ComposeRecipient) {
+    const key = p.email.trim().toLowerCase();
+    if (!key || [...to, ...cc, ...bcc].some((r) => r.email.trim().toLowerCase() === key)) return;
+    to = mergeRecipients(to, [p]);
+  }
   let subject = $state(untrack(() => ctx.subject));
   /** Важность письма (п. 35 обкатки): уходит с письмом, пишется в черновик на сервере и в локальный. */
   let importance = $state<Importance>(untrack(() => ctx.importance ?? "Normal"));
@@ -1463,7 +1470,7 @@
   {/if}
 
   <div class="editor-wrap">
-    <Editor bind:this={editor} bind:value={body} disabled={busy != null} minHeight={editorMinHeight} onimages={pasteImages} />
+    <Editor bind:this={editor} bind:value={body} disabled={busy != null} minHeight={editorMinHeight} onimages={pasteImages} onmention={mentioned} />
   </div>
 
   <div class="foot caption" aria-live="polite">
