@@ -4,6 +4,7 @@
   import { directoryLine, emailKey, personMatches, rememberKinds } from "../contact";
   import { escapeHtml, normalizeLink, sanitizeHtml } from "../html";
   import { hint } from "../hotkeys";
+  import { otherLayout } from "../keylayout";
   import { primePhotos } from "../photos.svelte";
   import { placePopup, type Rect } from "../popover";
   import Avatar from "./Avatar.svelte";
@@ -212,6 +213,9 @@
   // следом справочник организации. Выбранный встаёт в текст ссылкой «@Имя» на его адрес, а владелец
   // редактора (`onmention`) добавляет его в получатели. Подсказка появляется с первой буквы после «@»
   // и только когда есть кого показать: «@» в адресе почты или перед временем («в @ 15:00») — текст.
+  // Другая раскладка (п. 52 обкатки): «@» ставят в латинской раскладке, вернуть русскую забывают, и
+  // «иван» выходит как «bdfy». Если по набранному никого нет, список показывает тех, кто находится по
+  // тем же клавишам в другой раскладке.
 
   /** «@» с набранным именем у каретки: узел текста, место «@» и каретки в нём, имя и где это на экране. */
   interface MentionCtx {
@@ -219,6 +223,10 @@
     start: number;
     end: number;
     query: string;
+    /** Набранное годится как имя само; false — в нём знаки, и смысл есть только у `alt` («;erjd»). */
+    plain: boolean;
+    /** Те же клавиши в другой раскладке, если из них выходит имя. */
+    alt: string | null;
     rect: Rect;
   }
   interface MentionOption {
@@ -245,6 +253,11 @@
   let mLocalFor = $state<string | null>(null);
   let mDir = $state<DirectoryPerson[]>([]);
   let mDirFor = $state<string | null>(null);
+  /** Найденное по тем же клавишам в другой раскладке: в списке, когда по набранному никого нет. */
+  let mAltLocal = $state<RecipientSuggestion[]>([]);
+  let mAltLocalFor = $state<string | null>(null);
+  let mAltDir = $state<DirectoryPerson[]>([]);
+  let mAltDirFor = $state<string | null>(null);
   let mDirBusy = $state(false);
   /** Подсвеченный вариант — по ключу: ответ справочника перестраивает список. */
   let mActive = $state<string | null>(null);
@@ -257,12 +270,13 @@
   let mLocalTimer: ReturnType<typeof setTimeout> | undefined;
   let mDirTimer: ReturnType<typeof setTimeout> | undefined;
 
-  /** Ответ по этому самому имени — целиком; по прежнему — только то, что подходит к новому. */
-  const mOptions = $derived.by<MentionOption[]>(() => {
-    const q = mention?.query;
-    if (!q) return [];
-    const local = mLocalFor === q ? mLocal : mLocal.filter((s) => personMatches(s, q));
-    const dir = mDirFor === q ? mDir : mDir.filter((p) => personMatches(p, q));
+  /**
+   * Список по имени `q`: переписка первой, следом справочник, без повторов. Ответ по этому самому
+   * имени — целиком; по прежнему — только то, что подходит к новому.
+   */
+  function mentionOptions(q: string, mail: RecipientSuggestion[], mailFor: string | null, people: DirectoryPerson[], peopleFor: string | null): MentionOption[] {
+    const local = mailFor === q ? mail : mail.filter((s) => personMatches(s, q));
+    const dir = peopleFor === q ? people : people.filter((p) => personMatches(p, q));
     const byEmail = new Map(dir.map((p) => [emailKey(p.email), p] as const));
     const seen = new Set<string>();
     const out: MentionOption[] = [];
@@ -280,6 +294,14 @@
       out.push({ key: k, name: p.name?.trim() || null, email: (p.email ?? "").trim(), line: directoryLine(p) });
     }
     return out.slice(0, MENTION_LIMIT);
+  }
+  /** По набранному как есть; никого — по тем же клавишам в другой раскладке. */
+  const mOptions = $derived.by<MentionOption[]>(() => {
+    const m = mention;
+    if (!m) return [];
+    const direct = m.plain ? mentionOptions(m.query, mLocal, mLocalFor, mDir, mDirFor) : [];
+    if (direct.length || m.alt === null) return direct;
+    return mentionOptions(m.alt, mAltLocal, mAltLocalFor, mAltDir, mAltDirFor);
   });
   const mCur = $derived.by(() => {
     if (!mOptions.length) return -1;
@@ -305,12 +327,16 @@
     if (start < 0 || (start > 0 && MENTION_GLUED.test(before[start - 1]))) return null;
     // Пробел в конце набранного редактор держит неразрывным, пока за ним нет буквы.
     const query = before.slice(start + 1).replace(/ /g, " ");
-    if (!MENTION_QUERY.test(query)) return null;
+    const plain = MENTION_QUERY.test(query);
+    // Имя должно выйти хотя бы в одной раскладке: «;erjd» само не имя, но по клавишам это «жуков».
+    let alt = otherLayout(query);
+    if (alt !== null && !MENTION_QUERY.test(alt)) alt = null;
+    if (!plain && alt === null) return null;
     const range = document.createRange();
     range.setStart(node, start);
     range.setEnd(node, end);
     const r = range.getClientRects()[0] ?? range.getBoundingClientRect();
-    return { node, start, end, query, rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom } };
+    return { node, start, end, query, plain, alt, rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom } };
   }
 
   function closeMention() {
@@ -322,6 +348,10 @@
     mLocalFor = null;
     mDir = [];
     mDirFor = null;
+    mAltLocal = [];
+    mAltLocalFor = null;
+    mAltDir = [];
+    mAltDirFor = null;
     mDirBusy = false;
     mActive = null;
   }
@@ -338,25 +368,28 @@
     mDismissed = null;
     const changed = mention?.query !== ctx.query;
     mention = ctx;
-    if (changed) searchMention(ctx.query);
+    if (changed) searchMention(ctx);
   }
 
-  function searchMention(q: string) {
+  function searchMention(ctx: MentionCtx) {
     const n = ++mRequest;
+    const { query: q, plain, alt } = ctx;
     clearTimeout(mLocalTimer);
     clearTimeout(mDirTimer);
     mActive = null;
     mLocalTimer = setTimeout(async () => {
-      let got: RecipientSuggestion[] = [];
-      try {
-        got = await api.recipientsSuggest(q, MENTION_LIMIT);
-      } catch {
-        // Подсказка — удобство, не действие: отказ бэкенда оставляет список без адресов из переписки.
-      }
+      // Подсказка — удобство, не действие: отказ бэкенда оставляет список без адресов из переписки.
+      const ask = (text: string) => api.recipientsSuggest(text, MENTION_LIMIT).catch(() => [] as RecipientSuggestion[]);
+      const got = plain ? await ask(q) : [];
       if (n !== mRequest) return;
       mLocal = got;
       mLocalFor = q;
-      void primePhotos(got.map((s) => s.email));
+      // По набранному в переписке никого: те же клавиши в другой раскладке.
+      const other = alt !== null && !got.length ? await ask(alt) : [];
+      if (n !== mRequest) return;
+      mAltLocal = other;
+      mAltLocalFor = alt;
+      void primePhotos([...got, ...other].map((s) => s.email));
     }, MENTION_LOCAL_DELAY_MS);
     if (q.length < MENTION_DIR_MIN) {
       mDirBusy = false;
@@ -364,26 +397,53 @@
     }
     mDirBusy = true;
     mDirTimer = setTimeout(async () => {
-      const show = (people: DirectoryPerson[]) => {
-        rememberKinds(people);
-        mDir = people;
-        mDirFor = q;
-        void primePhotos(people.map((p) => p.email));
+      /** Справочник по имени `text`; возвращает, сколько человек в итоге показано. */
+      const ask = async (text: string, show: (people: DirectoryPerson[]) => void): Promise<number> => {
+        let shown = 0;
+        const put = (people: DirectoryPerson[]) => {
+          if (n !== mRequest) return;
+          rememberKinds(people);
+          shown = people.length;
+          show(people);
+          void primePhotos(people.map((p) => p.email));
+        };
+        // Кэш справочника — сразу (без сети), ответ сервера — следом и важнее.
+        let answered = false;
+        void api
+          .directorySearch(text, MENTION_LIMIT, true)
+          .then((res) => {
+            if (!answered) put(res?.people ?? []);
+          })
+          .catch(() => {});
+        try {
+          const res = await api.directorySearch(text, MENTION_LIMIT);
+          answered = true;
+          put(res?.people ?? []);
+        } catch {
+          // Сервер не ответил: остаётся кэш справочника и адреса из переписки.
+        }
+        return shown;
       };
-      // Кэш справочника — сразу (без сети), ответ сервера — следом и важнее.
-      let answered = false;
-      void api
-        .directorySearch(q, MENTION_LIMIT, true)
-        .then((res) => {
-          if (n === mRequest && !answered) show(res?.people ?? []);
-        })
-        .catch(() => {});
       try {
-        const res = await api.directorySearch(q, MENTION_LIMIT);
-        answered = true;
-        if (n === mRequest) show(res?.people ?? []);
-      } catch {
-        // Сервер не ответил: остаётся кэш справочника и адреса из переписки.
+        const found = plain
+          ? await ask(q, (people) => {
+              mDir = people;
+              mDirFor = q;
+            })
+          : 0;
+        if (n !== mRequest) return;
+        // Никого ни в справочнике, ни в переписке: справочник — по другой раскладке. Иначе сервер
+        // лишний раз не спрашиваем: найденное по набранному всё равно идёт в список первым.
+        const nobody = found === 0 && !(mLocalFor === q && mLocal.length > 0);
+        if (alt !== null && nobody) {
+          await ask(alt, (people) => {
+            mAltDir = people;
+            mAltDirFor = alt;
+          });
+        } else {
+          mAltDir = [];
+          mAltDirFor = alt;
+        }
       } finally {
         if (n === mRequest) mDirBusy = false;
       }
