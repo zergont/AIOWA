@@ -385,6 +385,7 @@ fn scalar_text(ctx: &rusqlite::functions::Context<'_>, f: fn(&str) -> String) ->
 /// Регистрирует скалярные функции, которые использует схема (представление индекса,
 /// сравнения без учёта регистра и ё). Вызывать на каждом соединении до миграций.
 /// `zstd_text(blob)` распаковывает сжатое тело письма — для отладочных запросов `aiowa sql`.
+/// `body_has_cid(blob, cid)` — есть ли в сжатом теле ссылка `cid:` на вложение (поиск картинок в тексте).
 pub fn register_functions(conn: &Connection) -> rusqlite::Result<()> {
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC | FunctionFlags::SQLITE_INNOCUOUS;
     conn.create_scalar_function("fts_norm", 1, flags, |ctx| scalar_text(ctx, text::fts_norm))?;
@@ -395,6 +396,13 @@ pub fn register_functions(conn: &Connection) -> rusqlite::Result<()> {
             ValueRef::Blob(b) => Ok(Some(crate::decompress(b).map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?)),
             _ => Ok(None),
         }
+    })?;
+    // Ссылается ли сжатое тело письма на картинку с таким Content-ID (отбор `вложение:картинка`);
+    // тело, которое не распаковалось, — «нет», а не ошибка поиска.
+    conn.create_scalar_function("body_has_cid", 2, flags, |ctx| -> rusqlite::Result<bool> {
+        let (ValueRef::Blob(body), ValueRef::Text(cid)) = (ctx.get_raw(0), ctx.get_raw(1)) else { return Ok(false) };
+        let (Ok(html), Ok(cid)) = (crate::decompress(body), std::str::from_utf8(cid)) else { return Ok(false) };
+        Ok(text::html_has_cid(&html, cid))
     })?;
     Ok(())
 }

@@ -76,6 +76,7 @@ mod external_images;
 mod folders;
 mod live;
 mod folder_view;
+mod inline;
 mod logging;
 mod mailbox;
 mod mail_dark;

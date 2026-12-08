@@ -257,7 +257,32 @@ impl AttachmentRow {
     pub fn is_image(&self) -> bool {
         self.content_type.as_deref().map(|c| c.trim_start().to_ascii_lowercase().starts_with("image/")).unwrap_or(false)
     }
+
+    /// Картинка, зашитая в текст письма `data:`-ссылкой и вынутая оттуда (`Store::save_embedded_image`):
+    /// на сервере такого вложения нет, скачивать его неоткуда.
+    pub fn is_embedded(&self) -> bool {
+        self.server_id.starts_with(EMBEDDED_PREFIX)
+    }
+
+    /// Ключ содержимого вынутой из текста картинки (`is_embedded`).
+    pub fn embedded_key(&self) -> Option<&str> {
+        self.server_id.strip_prefix(EMBEDDED_PREFIX)
+    }
 }
+
+/// Начало `attachments.server_id` у картинки, вынутой из текста письма (`data:`-ссылка): дальше —
+/// ключ её содержимого. Настоящие идентификаторы вложений сервера так не начинаются.
+pub const EMBEDDED_PREFIX: &str = "aiowa:data:";
+
+/// Ключ содержимого картинки, вынутой из текста письма: начало её SHA-256. Одна и та же картинка,
+/// вставленная в письмо дважды, — одно вложение.
+pub fn embedded_key(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().take(16).map(|b| format!("{b:02x}")).collect()
+}
+
+/// Картинка в тексте письма меньше этого — значок или логотип подписи, а не содержание письма
+/// (docs/obkatka.md п. 53). То же число стоит в отборе `вложение:картинка` (`inline_photo_sql`).
+pub const SIGNATURE_IMAGE_BYTES: i64 = 10 * 1024;
 
 /// Ссылка на письмо для запроса к серверу: его папка, идентификатор и состояние тела.
 /// `is_read` и `is_flagged` — состояние до операции записи, чтобы откатить её при отказе сервера.
@@ -1372,6 +1397,53 @@ impl Store {
         Ok(path)
     }
 
+    /// Картинка, зашитая в текст письма `data:`-ссылкой, — вложением: строка в `attachments`
+    /// (встроенная, `server_id` = `EMBEDDED_PREFIX` + `key`) и файл в кэше. `key` — ключ содержимого
+    /// (хэш): повторный вызов с тем же ключом возвращает ту же строку, а пропавший из кэша файл
+    /// кладёт заново. Сервер о такой строке не знает: повторная запись письма с сервера
+    /// (`store_full_messages`) её уберёт, следующее чтение вынет картинку снова.
+    pub fn save_embedded_image(&self, item_pk: i64, key: &str, name: &str, content_type: &str, bytes: &[u8]) -> Result<AttachmentRow> {
+        let server_id = format!("{EMBEDDED_PREFIX}{key}");
+        let find = |c: &Connection| -> Result<Option<AttachmentRow>> {
+            let mut st = c.prepare_cached(&format!("SELECT {ATTACHMENT_COLUMNS} FROM attachments WHERE item_pk = ?1 AND server_id = ?2"))?;
+            Ok(st.query_row(params![item_pk, server_id], attachment_row).optional()?)
+        };
+        let row = self.with_conn(|c| {
+            c.execute(
+                "INSERT INTO attachments(item_pk, server_id, name, content_type, size, is_inline) VALUES (?1, ?2, ?3, ?4, ?5, 1) ON CONFLICT(item_pk, server_id) DO NOTHING",
+                params![item_pk, server_id, name, content_type, bytes.len() as i64],
+            )?;
+            find(c)?.ok_or(StoreError::Other("картинка из текста письма не записана".into()))
+        })?;
+        if row.local_path.as_deref().is_some_and(Path::is_file) {
+            return Ok(row);
+        }
+        self.save_attachment(&row.todo(), bytes, Some(content_type), AttachmentText::Unsupported)?;
+        self.with_conn(|c| find(c)?.ok_or(StoreError::Other("картинка из текста письма не записана".into())))
+    }
+
+    /// Размеры картинок, которые стоят в тексте писем отправителя `from_email` в двух и более
+    /// беседах: так выглядит логотип подписи — одна и та же картинка из письма в письмо
+    /// (docs/obkatka.md п. 53). Размер здесь заменяет хэш содержимого: хэш есть только у скачанных
+    /// файлов, а размер сервер сообщает сразу. Считаются только картинки, на которые ссылается
+    /// текст своего письма (`in_text_sql`): фотография, которую человек процитировал в другой
+    /// беседе, подписью от этого не становится. Картинки мельче `min_size` не смотрятся: они и так
+    /// считаются значками. Вложения идут первыми (`CROSS JOIN`): встроенных картинок в базе
+    /// немного, а писем у отправителя-рассылки — десятки тысяч; тело распаковывается только у
+    /// писем этого отправителя.
+    pub fn repeated_inline_sizes(&self, account: AccountId, from_email: &str, min_size: i64) -> Result<HashSet<i64>> {
+        self.with_conn(|c| {
+            let mut st = c.prepare_cached(&format!(
+                "SELECT a.size FROM attachments a CROSS JOIN items i ON i.item_pk = a.item_pk CROSS JOIN bodies b ON b.item_pk = a.item_pk
+                  WHERE a.is_inline = 1 AND a.size >= ?3 AND i.account_id = ?1 AND lower(i.from_email) = lower(?2) AND {}
+                  GROUP BY a.size HAVING COUNT(DISTINCT COALESCE(i.conversation_pk, -i.item_pk)) >= 2",
+                in_text_sql("a", "b")
+            ))?;
+            let rows = st.query_map(params![account.0, from_email, min_size], |r| r.get::<_, i64>(0))?;
+            Ok(rows.collect::<rusqlite::Result<HashSet<i64>>>()?)
+        })
+    }
+
     /// Отмечает вложение как не скачанное (`FETCH_FAILED`) или с ошибкой извлечения.
     pub fn mark_attachment_failed(&self, attachment_pk: i64, state: i64) -> Result<()> {
         self.with_conn(|c| {
@@ -2189,6 +2261,39 @@ const SEARCH_ROWS_SQL: &str = "SELECT i.item_pk, i.subject, i.from_name, i.from_
 /// на каждое письмо): совпадения проходятся один раз.
 const SEARCH_IN_ATTACHMENTS_SQL: &str = "SELECT rowid FROM items_fts WHERE items_fts MATCH ?1 AND +rowid IN (SELECT value FROM json_each(?2))";
 
+/// Условие «встроенная картинка `a` стоит в тексте своего письма» (`b` — строка `bodies` того же
+/// письма): текст ссылается на неё по `cid:` либо она вынута из текста (`EMBEDDED_PREFIX`).
+/// Картинки цитируемой переписки почтовые программы перекладывают в каждый ответ, но текст ответа
+/// на них не ссылается — они не в счёт.
+fn in_text_sql(a: &str, b: &str) -> String {
+    format!("({a}.server_id LIKE '{EMBEDDED_PREFIX}%' OR ({a}.content_id IS NOT NULL AND body_has_cid({b}.unique_body, {a}.content_id)))")
+}
+
+/// Условие «в тексте письма `i` есть картинка-содержание» для отбора `вложение:картинка`
+/// (docs/obkatka.md п. 53) — те же правила, что у списка вложений для агента:
+///
+/// - картинка стоит в тексте письма (`in_text_sql`);
+/// - она не мельче `SIGNATURE_IMAGE_BYTES` (значки и мелкие логотипы);
+/// - у того же отправителя нет картинки того же размера в тексте письма другой беседы (логотип
+///   подписи: размер здесь заменяет хэш, как в `Store::repeated_inline_sizes`).
+///
+/// Тело распаковывается только у писем со встроенной картинкой подходящего размера.
+fn inline_photo_sql() -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM attachments a JOIN bodies b ON b.item_pk = a.item_pk
+         WHERE a.item_pk = i.item_pk AND a.is_inline = 1 AND a.size >= {SIGNATURE_IMAGE_BYTES}
+           AND lower(trim(a.content_type)) LIKE 'image/%'
+           AND {shown}
+           AND NOT EXISTS (SELECT 1 FROM attachments a2 CROSS JOIN items i2 ON i2.item_pk = a2.item_pk CROSS JOIN bodies b2 ON b2.item_pk = a2.item_pk
+                            WHERE a2.is_inline = 1 AND a2.size = a.size AND a2.item_pk <> a.item_pk AND i2.account_id = i.account_id
+                              AND lower(i2.from_email) = lower(i.from_email)
+                              AND COALESCE(i2.conversation_pk, -i2.item_pk) <> COALESCE(i.conversation_pk, -i.item_pk)
+                              AND {shown_elsewhere}))",
+        shown = in_text_sql("a", "b"),
+        shown_elsewhere = in_text_sql("a2", "b2")
+    )
+}
+
 /// Первый шаг поиска: номера писем от свежих к старым. Индекс назван явно (в базе нет статистики
 /// планировщика): по отправителю, если он задан, иначе по дате — тогда проход идёт в порядке
 /// выдачи и останавливается на `limit`.
@@ -2213,7 +2318,10 @@ fn search_ids_sql(account: AccountId, q: &query::SearchQuery, fts: Option<&str>,
         args.push(SqlValue::Text(m.to_string()));
         sql.push_str(&format!(" AND i.item_pk IN (SELECT rowid FROM items_fts WHERE items_fts MATCH ?{})", args.len()));
     }
-    if q.has_attachment {
+    // У письма с фотографией в тексте признака «есть вложения» нет: при `вложение:картинка` его
+    // проверяет условие вида вложения ниже.
+    let pictures = q.attachment_kinds.contains(&query::AttachmentKind::Image);
+    if q.has_attachment && !pictures {
         sql.push_str(" AND i.has_attachments = 1");
     }
     if let Some(a) = q.after_ms {
@@ -2256,7 +2364,14 @@ fn search_ids_sql(account: AccountId, q: &query::SearchQuery, fts: Option<&str>,
             args.push(SqlValue::Text(format!("%{ext}")));
             likes.push(format!("lower(a.name) LIKE ?{}", args.len()));
         }
-        sql.push_str(&format!(" AND i.has_attachments = 1 AND (i.body_state = 0 OR EXISTS (SELECT 1 FROM attachments a WHERE a.item_pk = i.item_pk AND a.is_inline = 0 AND ({})))", likes.join(" OR ")));
+        let files = format!("i.has_attachments = 1 AND (i.body_state = 0 OR EXISTS (SELECT 1 FROM attachments a WHERE a.item_pk = i.item_pk AND a.is_inline = 0 AND ({})))", likes.join(" OR "));
+        if pictures {
+            // Фотография, вставленная в текст письма, — тоже картинка, хотя сервер такое письмо
+            // письмом с вложениями не считает.
+            sql.push_str(&format!(" AND (({files}) OR {})", inline_photo_sql()));
+        } else {
+            sql.push_str(&format!(" AND {files}"));
+        }
     }
     args.push(SqlValue::Integer(limit as i64));
     // Как в OWA: от новых к старым; номер письма разводит одинаковые даты в порядке индекса.
@@ -3621,6 +3736,95 @@ mod tests {
         assert_eq!(s.conversation_keys(acc, conv_pk).unwrap()[0].cached, 1);
         let heads = s.conversation_messages(acc, conv_pk).unwrap();
         assert_eq!(heads.iter().map(|h| h.item_pk).collect::<Vec<_>>(), vec![a_pk]);
+    }
+
+    /// Письмо только с картинками в тексте: сервер считает его письмом без вложений.
+    fn pictured(id: &str, conv: &str, from: &str, body: &str, pictures: &[(&str, i64)]) -> MessageFull {
+        let mut m = meta_at(id, &format!("Письмо {id}"), "2026-12-08T10:00:00Z", Some(conv));
+        m.from = Some(Participant { name: Some("Отправитель".into()), email: Some(from.into()), routing_type: None });
+        let attachments = pictures.iter().map(|(cid, size)| AttachmentMeta { id: format!("{id}-{cid}"), name: Some("image001.png".into()), content_type: Some("image/png".into()), size: Some(*size), is_inline: true, content_id: Some((*cid).into()) }).collect();
+        let mut out = full(m, body, attachments);
+        out.meta.has_attachments = false;
+        out
+    }
+
+    #[test]
+    fn picture_search_finds_photos_in_the_text() {
+        let s = tmp_store("inline-photo");
+        let acc = s.account("h", "u").unwrap();
+        s.upsert_folders(acc, &[folder("Входящие", Some("inbox"))]).unwrap();
+        let (fpk, _) = s.folder_by_distinguished(acc, "inbox").unwrap().unwrap();
+        let img = |cid: &str| format!("<img src=\"cid:{cid}\">");
+        let file = AttachmentMeta { id: "f1".into(), name: Some("скан.JPG".into()), content_type: Some("image/jpeg".into()), size: Some(500), is_inline: false, content_id: None };
+        s.store_full_messages(
+            acc,
+            fpk,
+            &[
+                // Фотография в тексте и мелкий логотип подписи.
+                pictured("PHOTO", "c1", "ivan@x.ru", &format!("<p>Шильдик: {}</p>{}", img("p1@x"), img("logo@x")), &[("p1@x", 600_000), ("logo@x", 1_600)]),
+                // Только мелкий логотип.
+                pictured("LOGO", "c2", "ivan@x.ru", &format!("<p>Спасибо</p>{}", img("l@x")), &[("l@x", 1_600)]),
+                // Крупный баннер подписи: один и тот же размер у отправителя в двух беседах.
+                pictured("BANNER1", "c3", "anna@y.ru", &format!("<p>Первое</p>{}", img("b@y")), &[("b@y", 70_000)]),
+                pictured("BANNER2", "c4", "anna@y.ru", &format!("<p>Второе</p>{}", img("b@y")), &[("b@y", 70_000)]),
+                // Ответ: фотография исходного письма перевложена, но текст ответа на неё не ссылается.
+                pictured("REPLY", "c1", "petr@z.ru", "<p>Вижу, спасибо</p>", &[("p1@x", 600_000)]),
+                // Ту же фотографию её автор процитировал в другой беседе: подписью она от этого не стала.
+                pictured("QUOTE", "c7", "ivan@x.ru", "<p>См. переписку</p>", &[("p1@x", 600_000)]),
+                // Тот же размер, что у баннера, но у другого отправителя — это его фотография.
+                pictured("OTHER", "c5", "oleg@w.ru", &format!("<p>Схема</p>{}", img("s@w")), &[("s@w", 70_000)]),
+                // Обычный файл-картинка находился и раньше.
+                full(meta_at("FILE", "Скан", "2026-12-08T10:00:00Z", Some("c6")), "<p>Скан во вложении</p>", vec![file]),
+            ],
+        )
+        .unwrap();
+        let found = |query: &str| -> BTreeSet<String> {
+            let pks: Vec<i64> = s.search(acc, query, 50).unwrap().into_iter().map(|h| h.item_pk).collect();
+            pks.iter().map(|pk| s.debug_query(&format!("SELECT server_id FROM items WHERE item_pk = {pk}")).unwrap()[1].clone()).collect()
+        };
+        let set = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
+        assert_eq!(found("вложение:картинка"), set(&["PHOTO", "OTHER", "FILE"]));
+        assert_eq!(found("вложение:картинка шильдик"), set(&["PHOTO"]), "вместе со словами запроса");
+        assert_eq!(found("вложение:pdf"), set(&[]), "другие виды вложений текст письма не смотрят");
+
+        // Повторы размера у отправителя: баннер — да; фотография, стоящая в тексте в одной беседе, — нет.
+        assert_eq!(s.repeated_inline_sizes(acc, "Anna@Y.ru", SIGNATURE_IMAGE_BYTES).unwrap(), HashSet::from([70_000]));
+        assert!(s.repeated_inline_sizes(acc, "ivan@x.ru", SIGNATURE_IMAGE_BYTES).unwrap().is_empty(), "мелкий логотип ниже порога не считается, цитата фотографии — не повтор");
+        assert_eq!(s.repeated_inline_sizes(acc, "ivan@x.ru", 0).unwrap(), HashSet::from([1_600]));
+        assert!(s.repeated_inline_sizes(acc, "oleg@w.ru", 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn embedded_image_becomes_an_attachment() {
+        let s = tmp_store("embedded");
+        let acc = s.account("h", "u").unwrap();
+        s.upsert_folders(acc, &[folder("Входящие", Some("inbox"))]).unwrap();
+        let (fpk, _) = s.folder_by_distinguished(acc, "inbox").unwrap().unwrap();
+        let mut message = pictured("A", "c1", "robot@x.ru", "<p>Отчёт</p><img src=\"data:image/png;base64,AAAA\">", &[]);
+        s.store_full_messages(acc, fpk, std::slice::from_ref(&message)).unwrap();
+        let pk: i64 = s.debug_query("SELECT item_pk FROM items WHERE server_id = 'A'").unwrap()[1].parse().unwrap();
+        let bytes = vec![7u8; 20_000];
+
+        let row = s.save_embedded_image(pk, "abc123", "image-1.png", "image/png", &bytes).unwrap();
+        assert!(row.is_embedded() && row.is_inline && row.is_image());
+        assert_eq!((row.embedded_key(), row.name.as_deref(), row.size, row.content_id.as_deref()), (Some("abc123"), Some("image-1.png"), Some(20_000), None));
+        let path = row.local_path.clone().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        // Тот же ключ — та же строка; пропавший файл кладётся заново.
+        assert_eq!(s.save_embedded_image(pk, "abc123", "другое имя.png", "image/png", &bytes).unwrap().attachment_pk, row.attachment_pk);
+        std::fs::remove_file(&path).unwrap();
+        let again = s.save_embedded_image(pk, "abc123", "image-1.png", "image/png", &bytes).unwrap();
+        assert_eq!(again.attachment_pk, row.attachment_pk);
+        assert!(again.local_path.unwrap().is_file());
+        assert_eq!(s.attachments_of_item(pk).unwrap().len(), 1);
+        assert!(!s.attachment(row.attachment_pk).unwrap().unwrap().todo().server_id.is_empty());
+        // Вынутая картинка — тоже картинка в тексте письма.
+        assert_eq!(s.search(acc, "вложение:картинка", 10).unwrap().iter().map(|h| h.item_pk).collect::<Vec<_>>(), vec![pk]);
+        // Письмо записано с сервера заново: сервер о такой строке не знает, она уходит вместе с файлом.
+        message.meta.is_read = true;
+        s.store_full_messages(acc, fpk, &[message]).unwrap();
+        assert!(s.attachments_of_item(pk).unwrap().is_empty());
+        assert!(s.save_embedded_image(999_999, "k", "x.png", "image/png", b"x").is_err(), "письма нет — строки нет");
     }
 
     #[test]

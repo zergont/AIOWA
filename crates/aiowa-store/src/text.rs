@@ -87,6 +87,27 @@ pub fn html_to_text(html: &str) -> String {
     normalize_ws(&out)
 }
 
+/// Ссылается ли HTML письма на вложение с таким `Content-ID` (`src="cid:…"`): без учёта регистра
+/// латиницы и угловых скобок вокруг идентификатора. За ссылкой должен идти конец значения, иначе
+/// `image001.png@A` нашёлся бы в `cid:image001.png@AB`.
+pub fn html_has_cid(html: &str, content_id: &str) -> bool {
+    let cid = content_id.trim().trim_start_matches('<').trim_end_matches('>').trim().to_ascii_lowercase();
+    if cid.is_empty() {
+        return false;
+    }
+    let lower = html.to_ascii_lowercase();
+    let needle = format!("cid:{cid}");
+    let mut from = 0;
+    while let Some(pos) = lower[from..].find(&needle) {
+        let end = from + pos + needle.len();
+        if lower[end..].chars().next().is_none_or(|c| matches!(c, '"' | '\'' | ')' | '>' | '<') || c.is_whitespace()) {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
 /// Схлопывает пробелы внутри строк и убирает пустые строки.
 pub fn normalize_ws(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -183,6 +204,16 @@ mod tests {
     fn strips_html() {
         let t = html_to_text("<html><head><style>p{}</style></head><body><p>Привет,&nbsp;<b>мир</b>!</p><script>x()</script><div>Строка&nbsp;2 &laquo;да&raquo;</div></body></html>");
         assert_eq!(t, "Привет, мир!\nСтрока 2 «да»");
+    }
+
+    #[test]
+    fn finds_cid_references() {
+        let html = r#"<p>Фото: <IMG width=10 SRC="CID:Image001.png@01DD.89427E20"> и <img src='cid:two@x'></p>"#;
+        assert!(html_has_cid(html, "image001.png@01DD.89427E20"));
+        assert!(html_has_cid(html, "<image001.png@01dd.89427e20>"), "скобки и регистр не мешают");
+        assert!(html_has_cid(html, "two@x"));
+        assert!(!html_has_cid(html, "image001.png@01DD"), "начало чужого идентификатора — не ссылка");
+        assert!(!html_has_cid(html, "three@x") && !html_has_cid(html, "") && !html_has_cid("", "two@x"));
     }
 
     #[test]

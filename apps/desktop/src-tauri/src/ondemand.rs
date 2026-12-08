@@ -171,6 +171,11 @@ pub(crate) async fn ensure_cached(state: &AppState, sync: &SyncState, od: &OnDem
     let row = store.attachment(attachment_pk).map_err(err)?.ok_or_else(|| "Вложение не найдено".to_string())?;
     let path = match row.local_path.clone().filter(|p| p.is_file()) {
         Some(p) => p,
+        // Картинка, вынутая из текста письма: на сервере её нет, она достаётся из текста заново.
+        None if row.is_embedded() => {
+            let (store, row) = (store.clone(), row.clone());
+            tauri::async_runtime::spawn_blocking(move || crate::inline::restore_embedded(&store, &row)).await.map_err(err)??
+        }
         None => {
             let limit = click_limit(store, state.account);
             if row.size.is_some_and(|s| s as u64 > limit) {
