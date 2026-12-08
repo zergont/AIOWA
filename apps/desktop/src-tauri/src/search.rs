@@ -61,6 +61,9 @@ pub(crate) struct SearchHitDto {
     preview: Option<String>,
     /// У письма есть вложения: строка результата рисует скрепку (п. 29).
     has_attachments: bool,
+    /// Адресаты своего письма (п. 54): строка результата называет их вместо владельца ящика. У
+    /// чужих писем и писем без строки «Кому» — пусто.
+    to: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -95,7 +98,7 @@ pub(crate) struct SearchDto {
     relaxed_note: Option<String>,
 }
 
-fn hit_dto(h: SearchHit) -> SearchHitDto {
+fn hit_dto(h: SearchHit, to: Vec<String>) -> SearchHitDto {
     SearchHitDto {
         item_pk: h.item_pk,
         conversation_pk: h.conversation_pk,
@@ -108,12 +111,27 @@ fn hit_dto(h: SearchHit) -> SearchHitDto {
         attachment_name: h.attachment_name,
         preview: h.preview,
         has_attachments: h.has_attachments,
+        to,
     }
 }
 
-fn search_dto(o: SearchOutcome) -> SearchDto {
+fn search_dto(state: &AppState, o: SearchOutcome) -> SearchDto {
+    // Кому писал владелец ящика: отказ базы оставляет в строках отправителя, как раньше.
+    let pks: Vec<i64> = o.hits.iter().map(|h| h.item_pk).collect();
+    let own = own_addresses_of(&state.store, state.account, &state.user).unwrap_or_default();
+    let mut to = state.store.own_addressees(state.account, &pks, &own).unwrap_or_else(|e| {
+        warn!(error = %e, "поиск: адресаты своих писем не прочитаны");
+        Default::default()
+    });
     SearchDto {
-        hits: o.hits.into_iter().map(hit_dto).collect(),
+        hits: o
+            .hits
+            .into_iter()
+            .map(|h| {
+                let names = to.remove(&h.item_pk).unwrap_or_default();
+                hit_dto(h, names)
+            })
+            .collect(),
         chips: o
             .understood
             .chips
@@ -137,7 +155,7 @@ pub(crate) fn search(state: State<'_, AppState>, query: String, limit: Option<us
     let started = Instant::now();
     let outcome = state.store.search_understood(state.account, &query, limit_of(limit)).map_err(err)?;
     info!(hits = outcome.hits.len(), chips = outcome.understood.chips.len(), unknown = outcome.understood.unknown.len(), relaxed = outcome.relaxed_note.is_some(), ms = started.elapsed().as_millis(), "поиск");
-    Ok(search_dto(outcome))
+    Ok(search_dto(&state, outcome))
 }
 
 // --- что из ИИ доступно поиску -------------------------------------------------------------------
@@ -295,7 +313,7 @@ pub(crate) async fn search_refine(query: String, limit: Option<usize>, state: St
     if same {
         return Ok(None);
     }
-    Ok(Some(RefinedDto { operators: composed.operators, labels: composed.labels, result: search_dto(refined), ms: started.elapsed().as_millis() as u64, cached }))
+    Ok(Some(RefinedDto { operators: composed.operators, labels: composed.labels, result: search_dto(&state, refined), ms: started.elapsed().as_millis() as u64, cached }))
 }
 
 /// Запрос в строке поиска изменился: идущая доводка больше не нужна.

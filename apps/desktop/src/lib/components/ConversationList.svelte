@@ -19,7 +19,7 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
   import { SvelteSet } from "svelte/reactivity";
-  import { conversationsText, errorMessage, listDate, type ComposeKind, type Conversation, type Folder, LAST_VERB, lastVerbText, itemKindLabel, type ItemKind} from "../api";
+  import { conversationsText, errorMessage, listDate, peopleLabel, type ComposeKind, type Conversation, type Folder, LAST_VERB, lastVerbText, itemKindLabel, type ItemKind} from "../api";
   import { COMPOSE_ACTIONS, DND_CONVERSATIONS, ICON, conversationActionLabels, isDeletedFolder, type DragPayload, type ItemAction } from "../actions";
   import { focusBack, type Anchor } from "../popover";
   import { hint, layerOpen } from "../hotkeys";
@@ -138,9 +138,7 @@
   });
 
   function participantsLabel(c: Conversation): string {
-    if (c.participants.length === 0) return "";
-    const names = c.participants.map((p) => p.split(",")[0].trim().split(" ").slice(0, 2).join(" "));
-    return names.length > 3 ? `${names.slice(0, 3).join(", ")} +${names.length - 3}` : names.join(", ");
+    return peopleLabel(c.participants);
   }
 
   /** Первая строка: у письма — участники, у черновика — «Черновик: адресаты», у контакта и прочих — вид элемента. */

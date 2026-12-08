@@ -194,6 +194,8 @@ export interface SearchHit {
   preview?: string | null;
   /** У письма есть вложения: строка рисует скрепку. */
   has_attachments: boolean;
+  /** Адресаты своего письма (п. 54): строка называет их вместо владельца ящика; у чужих писем пусто. */
+  to?: string[];
 }
 
 /** Другой вариант условия: чем заменить его текст в запросе. */
@@ -1897,6 +1899,12 @@ export function formatSize(bytes: number | null): string {
 
 export function personLabel(name: string | null, email: string | null): string {
   return name || email || "";
+}
+
+/** Несколько человек одной строкой списка: у каждого два первых слова имени, дальше трёх — «+N». */
+export function peopleLabel(people: readonly string[]): string {
+  const names = people.map((p) => p.split(",")[0].trim().split(" ").slice(0, 2).join(" "));
+  return names.length > 3 ? `${names.slice(0, 3).join(", ")} +${names.length - 3}` : names.join(", ");
 }
 
 /** Русская форма слова по числу: plural(3, "беседа", "беседы", "бесед") → «беседы». */

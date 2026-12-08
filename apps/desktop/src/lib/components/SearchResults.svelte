@@ -4,7 +4,7 @@
    * обычном языке (чипы условий и тот же запрос операторами), полоса доводки запроса моделью и
    * панель «Кратко по найденному». Правка чипа — правка текста запроса: скрытого состояния нет.
    */
-  import { listDate, personLabel, type AiPlace, type SearchAiStatus, type SearchChip, type SearchHit, type SearchInfo, type SearchRefineState } from "../api";
+  import { listDate, peopleLabel, personLabel, type AiPlace, type SearchAiStatus, type SearchChip, type SearchHit, type SearchInfo, type SearchRefineState } from "../api";
   import { ICON } from "../actions";
   import SearchDigest from "./SearchDigest.svelte";
 
@@ -177,7 +177,12 @@
     {/if}
     <div class="row" class:selected={h.conversation_pk != null && h.conversation_pk === selectedPk} role="option" aria-selected={h.conversation_pk === selectedPk} tabindex="-1" onclick={() => h.conversation_pk != null && onopen(h.conversation_pk)} ondblclick={() => h.conversation_pk != null && onopenwindow?.(h.conversation_pk, h.subject)} onkeydown={(e) => e.key === "Enter" && h.conversation_pk != null && onopen(h.conversation_pk)}>
       <div class="line1">
-        <span class="people">{personLabel(h.from_name, h.from_email)}</span>
+        <!-- Своё письмо называет адресатов, а не владельца ящика (п. 54). -->
+        {#if h.to?.length}
+          <span class="people" title="Кому: {h.to.join('; ')}"><span class="to-mark">Кому:</span> {peopleLabel(h.to)}</span>
+        {:else}
+          <span class="people">{personLabel(h.from_name, h.from_email)}</span>
+        {/if}
         <!-- Скрепка — как в списке бесед (п. 29). -->
         {#if h.has_attachments}
           <svg class="clip" width="14" height="14" viewBox="0 0 16 16" aria-label="Есть вложения"><path d={ICON.attach} fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" /></svg>
@@ -460,6 +465,9 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .to-mark {
+    color: var(--fg-3);
   }
   .date {
     font: var(--text-caption);
