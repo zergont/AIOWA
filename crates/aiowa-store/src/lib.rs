@@ -3657,7 +3657,7 @@ mod tests {
         assert_eq!(c.topic.as_deref(), Some("Договор"));
         assert_eq!((c.item_count, c.unread_count, c.total_count), (2, 2, 3));
         assert_eq!(c.participants, vec!["Анна"], "владелец ящика (его письмо — в «Отправленных») в строку «Входящих» не входит");
-        assert_eq!(s.list_conversations(acc, sent, 10).unwrap()[0].participants, vec!["Василий Петров", "Анна"]);
+        assert_eq!(s.list_conversations(acc, sent, 10).unwrap()[0].participants, vec!["Анна"], "и в «Отправленных» владельца нет: без строки «Кому» — те, кто писал в беседе");
         assert_eq!(c.last_received_at, Some("2026-10-02T10:00:00Z".parse().unwrap()));
         assert_eq!(list[1].topic.as_deref(), Some("Другое"));
         assert_eq!(s.list_conversations(acc, sent, 10).unwrap().len(), 1);
