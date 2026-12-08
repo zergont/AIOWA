@@ -37,20 +37,36 @@ pub enum SourceKind {
     Image,
 }
 
+/// Расширение имени и MIME-тип без параметров, строчными буквами.
+fn ext_and_type(name: Option<&str>, content_type: Option<&str>) -> (String, String) {
+    let ext = name.and_then(|n| n.rsplit_once('.')).map(|(_, e)| e.trim().to_ascii_lowercase()).unwrap_or_default();
+    let ct = content_type.map(|c| c.split(';').next().unwrap_or(c).trim().to_ascii_lowercase()).unwrap_or_default();
+    (ext, ct)
+}
+
 /// Вид файла по имени и MIME-типу; `None` — такие файлы не распознаются.
 pub fn source_kind(name: Option<&str>, content_type: Option<&str>) -> Option<SourceKind> {
-    let ext = name.and_then(|n| n.rsplit_once('.')).map(|(_, e)| e.trim().to_ascii_lowercase()).unwrap_or_default();
+    let (ext, ct) = ext_and_type(name, content_type);
     match ext.as_str() {
         "pdf" => return Some(SourceKind::Pdf),
         "jpg" | "jpeg" | "jpe" | "png" | "tif" | "tiff" | "bmp" => return Some(SourceKind::Image),
         _ => {}
     }
-    let ct = content_type.map(|c| c.split(';').next().unwrap_or(c).trim().to_ascii_lowercase()).unwrap_or_default();
     match ct.as_str() {
         "application/pdf" => Some(SourceKind::Pdf),
         "image/jpeg" | "image/pjpeg" | "image/png" | "image/tiff" | "image/bmp" => Some(SourceKind::Image),
         _ => None,
     }
+}
+
+/// Вид файла для показа страниц картинками (`Pictures`): всё, что распознаётся, и ещё GIF и WebP.
+/// Текст на них не распознаётся (в почте это значки подписей и анимация), а показать их можно:
+/// Windows читает оба формата — WebP, если в системе стоит его кодек.
+pub fn picture_kind(name: Option<&str>, content_type: Option<&str>) -> Option<SourceKind> {
+    source_kind(name, content_type).or_else(|| {
+        let (ext, ct) = ext_and_type(name, content_type);
+        (matches!(ext.as_str(), "gif" | "webp") || matches!(ct.as_str(), "image/gif" | "image/webp")).then_some(SourceKind::Image)
+    })
 }
 
 /// Строка, как её увидел движок: текст и где она лежит на странице (пиксели картинки).
@@ -510,6 +526,55 @@ mod tests {
         assert!(reduced.height == 800 && (560..=570).contains(&reduced.width), "{}x{}", reduced.width, reduced.height);
         let same = image.jpeg(1, 150, 4000, 80).unwrap();
         assert_eq!((same.width, same.height), (page.width, page.height), "меньше предела — размер тот же");
+    }
+
+    /// GIF в одну точку с заданным числом кадров.
+    fn gif(frames: usize) -> Vec<u8> {
+        let mut out = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff".to_vec();
+        for _ in 0..frames {
+            out.extend_from_slice(b"\x21\xf9\x04\x01\x0a\x00\x00\x00\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x01\x44\x00");
+        }
+        out.push(0x3b);
+        out
+    }
+
+    #[test]
+    fn gif_and_webp_are_shown_but_not_read() {
+        assert_eq!(picture_kind(Some("значок.GIF"), None), Some(SourceKind::Image));
+        assert_eq!(picture_kind(Some("без расширения"), Some("image/webp; x=1")), Some(SourceKind::Image));
+        assert_eq!(picture_kind(Some("фото.jpg"), None), Some(SourceKind::Image));
+        assert_eq!(picture_kind(Some("скан.pdf"), Some("image/gif")), Some(SourceKind::Pdf));
+        assert_eq!(picture_kind(Some("таблица.xlsx"), None), None);
+        assert_eq!(source_kind(Some("значок.gif"), Some("image/gif")), None, "распознавание GIF не берёт");
+        assert_eq!(source_kind(Some("снимок.webp"), Some("image/webp")), None);
+
+        let pictures = match Pictures::open(SourceKind::Image, &gif(1)) {
+            Ok(p) => p,
+            // На сборочном сервере средств Windows для картинок может не быть.
+            Err(e) if std::env::var_os("CI").is_some() => {
+                eprintln!("картинки недоступны, тест пропущен: {e}");
+                return;
+            }
+            Err(e) => panic!("GIF не открылся: {e}"),
+        };
+        assert_eq!(pictures.page_count(), 1);
+        let page = pictures.jpeg(1, 150, 1600, 80).unwrap();
+        assert_eq!((&page.jpeg[..3], page.width, page.height), (&[0xFF, 0xD8, 0xFF][..], 1, 1));
+        // Анимация — не страницы: следующие кадры GIF хранят только изменения. Показывается первый.
+        let animated = Pictures::open(SourceKind::Image, &gif(3)).unwrap();
+        assert_eq!(animated.page_count(), 1);
+        assert!(matches!(animated.jpeg(2, 150, 1600, 80), Err(OcrError::Failed(_))));
+
+        // WebP в одну точку. Кодек WebP в Windows — отдельный компонент: без него проверять нечего.
+        let webp = b"RIFF\x1a\x00\x00\x00WEBPVP8L\x0d\x00\x00\x00\x2f\x00\x00\x00\x10\x07\x10\x11\x11\x88\x88\xfe\x07\x00";
+        match Pictures::open(SourceKind::Image, webp) {
+            Ok(pictures) => {
+                assert_eq!(pictures.page_count(), 1);
+                let page = pictures.jpeg(1, 150, 1600, 80).unwrap();
+                assert_eq!((page.width, page.height), (1, 1));
+            }
+            Err(e) => eprintln!("кодека WebP нет, эта часть пропущена: {e}"),
+        }
     }
 
     #[test]

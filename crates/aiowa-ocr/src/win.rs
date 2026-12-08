@@ -141,7 +141,10 @@ fn open_source(kind: SourceKind, bytes: &[u8]) -> Result<(Source, u32), OcrError
         }
         SourceKind::Image => {
             let decoder = BitmapDecoder::CreateAsync(&stream).and_then(|op| op.join()).map_err(|e| failed("картинка не открылась", e))?;
-            let frames = decoder.FrameCount().map_err(|e| failed("картинка не открылась", e))?;
+            // Кадры TIFF — страницы. Кадры GIF и WebP — анимация, и следующий кадр хранит только
+            // изменения к предыдущему: страница у них одна, первый кадр.
+            let animated = bytes.starts_with(b"GIF8") || (bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP");
+            let frames = if animated { 1 } else { decoder.FrameCount().map_err(|e| failed("картинка не открылась", e))? };
             (Source::Image(decoder), frames.max(1))
         }
     })

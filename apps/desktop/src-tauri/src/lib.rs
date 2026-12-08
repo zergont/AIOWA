@@ -77,6 +77,8 @@ mod folders;
 mod live;
 mod folder_view;
 mod inline;
+mod inline_links;
+mod inline_tables;
 mod logging;
 mod mailbox;
 mod mail_dark;

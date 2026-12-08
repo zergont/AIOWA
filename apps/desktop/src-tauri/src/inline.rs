@@ -17,6 +17,7 @@
 //!
 //! Тот же отбор, только на SQL, — у поиска `вложение:картинка` (`inline_photo_sql` в хранилище).
 
+use crate::inline_links::{self, CloudLink, ExternalImage};
 use crate::{image_mime, normalize_cid, referenced_cids, INLINE_IMAGE_MAX_BYTES};
 use aiowa_ai::mailtext::strip_hidden_html;
 use aiowa_core::AccountId;
@@ -65,6 +66,12 @@ pub(crate) struct Reading {
     pub listed: Vec<Listed>,
     /// Картинок цитируемой переписки, которые в `listed` не вошли.
     pub quoted_hidden: usize,
+    /// Внешние картинки (не больше `inline_links::LISTED`) и сколько их в письме всего.
+    pub external_images: Vec<ExternalImage>,
+    pub external_total: usize,
+    /// Ссылки на файлы в облаках и сколько их в письме всего.
+    pub cloud_links: Vec<CloudLink>,
+    pub cloud_total: usize,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -123,9 +130,80 @@ fn tag_end(html: &str, start: usize) -> Option<usize> {
     None
 }
 
+/// Тег HTML: где стоит и как называется.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Tag<'a> {
+    pub start: usize,
+    pub end: usize,
+    /// Тег целиком, от `<` до `>`.
+    pub raw: &'a str,
+    /// Имя, как оно написано в письме.
+    pub name: &'a str,
+    pub closing: bool,
+}
+
+impl<'a> Tag<'a> {
+    pub(crate) fn is(&self, name: &str) -> bool {
+        self.name.eq_ignore_ascii_case(name)
+    }
+
+    pub(crate) fn opens(&self, name: &str) -> bool {
+        !self.closing && self.is(name)
+    }
+
+    pub(crate) fn closes(&self, name: &str) -> bool {
+        self.closing && self.is(name)
+    }
+
+    /// Значение атрибута открывающего тега.
+    pub(crate) fn attr(&self, name: &str) -> Option<&'a str> {
+        if self.closing { None } else { attribute(self.raw, name) }
+    }
+}
+
+/// Теги HTML по порядку. Комментарии (в них Outlook держит запасную разметку той же картинки или
+/// таблицы) и содержимое `<style>` и `<script>` пропускаются.
+pub(crate) fn tags(html: &str) -> Vec<Tag<'_>> {
+    let bytes = html.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(off) = html[i..].find('<') {
+        let at = i + off;
+        let rest = &html[at..];
+        if rest.starts_with("<!--") {
+            i = rest.find("-->").map_or(html.len(), |p| at + p + 3);
+            continue;
+        }
+        // Знак «<» перед пробелом или цифрой — текст («a < b»), а не начало тега.
+        if !bytes.get(at + 1).is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, b'/' | b'!' | b'?')) {
+            i = at + 1;
+            continue;
+        }
+        let Some(end) = tag_end(html, at) else { break };
+        i = end;
+        let raw = &html[at..end];
+        let closing = bytes[at + 1] == b'/';
+        let name_start = if closing { 2 } else { 1 };
+        let name_len = raw.as_bytes()[name_start..].iter().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b':' | b'-')).count();
+        let name = &raw[name_start..name_start + name_len];
+        if name.is_empty() {
+            // `<!doctype>`, `<?xml>`.
+            continue;
+        }
+        out.push(Tag { start: at, end, raw, name, closing });
+        if !closing && (name.eq_ignore_ascii_case("style") || name.eq_ignore_ascii_case("script")) {
+            // Внутри — не разметка: до закрывающего тега.
+            let close = format!("</{name}");
+            let close = close.as_bytes();
+            i = (end..=bytes.len().saturating_sub(close.len())).find(|&p| bytes[p..p + close.len()].eq_ignore_ascii_case(close)).unwrap_or(html.len());
+        }
+    }
+    out
+}
+
 /// Значение атрибута `name` тега (без кавычек). Разделители — ASCII, поэтому срезы строки
 /// приходятся на границы символов.
-fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+pub(crate) fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     let b = tag.as_bytes();
     let space = |c: u8| c.is_ascii_whitespace();
     // Имя тега.
@@ -181,45 +259,26 @@ fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     }
 }
 
-/// Теги `<img>` с атрибутом `src`, по порядку. Комментарии (в них Outlook держит запасную разметку
-/// той же картинки) пропускаются.
+/// Теги `<img>` с атрибутом `src`, по порядку.
 ///
 /// Сервер прячет адрес картинки недоверенного отправителя в атрибут `blockedimagesrc` — и ссылку
 /// наружу, и картинку, зашитую в текст `data:`-ссылкой. Зашитая картинка никуда не обращается: она
 /// читается и из такого атрибута. Ссылки наружу остаются заблокированными (тег без `src` в список
-/// не идёт).
-fn image_tags(html: &str) -> Vec<ImageTag<'_>> {
+/// не идёт; агенту их перечисляет `inline_links::external_images`).
+fn image_tags<'a>(tags: &[Tag<'a>]) -> Vec<ImageTag<'a>> {
     let mut out = Vec::new();
-    let mut i = 0;
-    while let Some(off) = html[i..].find('<') {
-        let at = i + off;
-        let rest = &html[at..];
-        if rest.starts_with("<!--") {
-            i = rest.find("-->").map_or(html.len(), |p| at + p + 3);
-            continue;
+    for tag in tags.iter().filter(|t| t.opens("img")) {
+        let blocked = || tag.attr("blockedimagesrc").map(str::trim).filter(|v| has_scheme(v, "data:"));
+        if let Some(src) = tag.attr("src").map(str::trim).filter(|v| !v.is_empty()).or_else(blocked).or(tag.attr("src")) {
+            out.push(ImageTag { start: tag.start, end: tag.end, src: src.trim() });
         }
-        // Знак «<» перед пробелом или цифрой — текст («a < b»), а не начало тега.
-        if !rest.as_bytes().get(1).is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, b'/' | b'!' | b'?')) {
-            i = at + 1;
-            continue;
-        }
-        let Some(end) = tag_end(html, at) else { break };
-        let tag = &html[at..end];
-        let is_img = tag.get(1..4).is_some_and(|n| n.eq_ignore_ascii_case("img")) && tag.as_bytes().get(4).is_some_and(|c| c.is_ascii_whitespace() || *c == b'/' || *c == b'>');
-        if is_img {
-            let blocked = || attribute(tag, "blockedimagesrc").map(str::trim).filter(|v| has_scheme(v, "data:"));
-            if let Some(src) = attribute(tag, "src").map(str::trim).filter(|v| !v.is_empty()).or_else(blocked).or(attribute(tag, "src")) {
-                out.push(ImageTag { start: at, end, src: src.trim() });
-            }
-        }
-        i = end;
     }
     out
 }
 
 /// Значение атрибута, как его прочёл бы браузер: ссылки на символы (`&#43;`, `&#x2B;`, `&amp;`)
 /// раскрыты. Сервер, очищая HTML, пишет так знак «+» — он есть почти в каждой картинке `data:`.
-fn unescape(value: &str) -> Cow<'_, str> {
+pub(crate) fn unescape(value: &str) -> Cow<'_, str> {
     if !value.contains('&') {
         return Cow::Borrowed(value);
     }
@@ -263,7 +322,7 @@ fn unescape(value: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-fn has_scheme(src: &str, scheme: &str) -> bool {
+pub(crate) fn has_scheme(src: &str, scheme: &str) -> bool {
     src.get(..scheme.len()).is_some_and(|p| p.eq_ignore_ascii_case(scheme))
 }
 
@@ -304,7 +363,7 @@ fn decode_data_image(src: &str) -> Option<(String, Vec<u8>)> {
     Some((mime, bytes))
 }
 
-fn escape_html(s: &str) -> String {
+pub(crate) fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
@@ -325,8 +384,10 @@ fn on_disk(row: &AttachmentRow) -> bool {
 /// срывает. Текст — после `html_to_text`, без чистки невидимых символов.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn read_html(store: &Store, account: AccountId, item_pk: i64, from_email: Option<&str>, html: &str, mut rows: Vec<AttachmentRow>, opts: Options, signatures: &mut Signatures) -> Reading {
+    // Внешние картинки — по письму как оно пришло: маяк «письмо открыто» обычно скрыт.
+    let (external_images, external_total) = inline_links::external_images(html);
     let html = strip_hidden_html(html);
-    let tags = image_tags(&html);
+    let tags = image_tags(&tags(&html));
     // Вложение каждого тега: картинка по `cid:` или вынутая из `data:`.
     let mut of_tag: Vec<Option<i64>> = vec![None; tags.len()];
     let mut embedded_here: HashSet<i64> = HashSet::new();
@@ -406,13 +467,17 @@ pub(crate) fn read_html(store: &Store, account: AccountId, item_pk: i64, from_em
         }
     }
     marked.push_str(&html[at..]);
-    Reading { text: aiowa_store::text::html_to_text(&marked), listed, quoted_hidden }
+    // Таблицы с данными — таблицей, а не строкой склеенных ячеек.
+    let text = aiowa_store::text::html_to_text(&crate::inline_tables::to_markdown(&marked));
+    let (cloud_links, cloud_total) = inline_links::cloud_links(&html, &text);
+    Reading { text, listed, quoted_hidden, external_images, external_total, cloud_links, cloud_total }
 }
 
 /// Письмо без HTML (обычный текст или только начало письма из списка): меток нет, вложения — все.
 pub(crate) fn read_plain(text: String, rows: Vec<AttachmentRow>) -> Reading {
     let listed = rows.into_iter().filter(|r| !r.is_embedded()).map(|row| Listed { kind: kind_of(row.name.as_deref(), row.content_type.as_deref()), inline: row.is_inline, signature: false, quoted: false, row }).collect();
-    Reading { text, listed, quoted_hidden: 0 }
+    let (cloud_links, cloud_total) = inline_links::cloud_links_in_text(&text);
+    Reading { text, listed, cloud_links, cloud_total, ..Default::default() }
 }
 
 /// Файл картинки, вынутой из текста письма, пропал из кэша (вытеснен по квоте): вынуть её из
@@ -422,7 +487,7 @@ pub(crate) fn restore_embedded(store: &Store, row: &AttachmentRow) -> Result<Pat
     let key = row.embedded_key().ok_or_else(|| GONE.to_string())?;
     let body = store.message_body(row.item_pk).map_err(|e| format!("Ошибка локальной базы: {e}"))?.ok_or_else(|| GONE.to_string())?;
     let html = body.unique.or(body.full).ok_or_else(|| GONE.to_string())?;
-    for tag in image_tags(&html) {
+    for tag in image_tags(&tags(&html)) {
         let Some((mime, bytes)) = decode_data_image(tag.src) else { continue };
         if aiowa_store::embedded_key(&bytes) != key {
             continue;
@@ -458,17 +523,30 @@ mod tests {
             r#"<!--[if gte vml 1]><img src="cid:в комментарии"><![endif]--><![if !vml]><img border=0 src=cid:two@x><![endif]>"#,
             r#"<image src="cid:не img"><img alt="без src"><imgx src="cid:тоже нет"> <img src = "http://x/y.png">"#
         );
-        let found: Vec<&str> = image_tags(html).iter().map(|t| t.src).collect();
-        assert_eq!(found, ["cid:One@x", "data:image/png;base64,AAAA", "cid:two@x", "http://x/y.png"]);
-        let tag = image_tags(html).into_iter().next().unwrap();
+        let sources = |html: &'static str| -> Vec<&'static str> { image_tags(&tags(html)).iter().map(|t| t.src).collect() };
+        assert_eq!(sources(html), ["cid:One@x", "data:image/png;base64,AAAA", "cid:two@x", "http://x/y.png"]);
+        let tag = image_tags(&tags(html)).into_iter().next().unwrap();
         assert_eq!(&html[tag.start..tag.end], r#"<IMG width=10 alt="a > b" SRC="cid:One@x">"#, "знак > в кавычках тег не обрывает");
         // Битая разметка не роняет разбор.
-        assert!(image_tags("<img src=\"cid:x").is_empty());
-        assert_eq!(image_tags("a < b <img = src=x> <img src>").iter().map(|t| t.src).collect::<Vec<_>>(), ["x", ""]);
+        assert!(sources("<img src=\"cid:x").is_empty());
+        assert_eq!(sources("a < b <img = src=x> <img src>"), ["x", ""]);
         assert_eq!(attribute("<img data-src=\"нет\" src=да>", "src"), Some("да"));
         // Картинка, зашитая в текст, читается и из атрибута, куда сервер прячет адрес; ссылка наружу — нет.
         let blocked = r#"<img blockedImageSrc="data:image/png;base64,AAAA"><img blockedimagesrc="http://x/y.png" alt="a"><img src="" blockedimagesrc="data:image/gif;base64,BBBB">"#;
-        assert_eq!(image_tags(blocked).iter().map(|t| t.src).collect::<Vec<_>>(), ["data:image/png;base64,AAAA", "data:image/gif;base64,BBBB"]);
+        assert_eq!(sources(blocked), ["data:image/png;base64,AAAA", "data:image/gif;base64,BBBB"]);
+    }
+
+    #[test]
+    fn tags_are_scanned_with_names() {
+        let html = "<P class=a>Текст <b>жирный</b><br/></p><STYLE>td > p { x: 1 } <img src=a></STYLE><o:p></o:p><!doctype html><?xml v?><script>if (a < b) { '<table>' }</SCRIPT><td colspan=2>";
+        let names: Vec<String> = tags(html).iter().map(|t| format!("{}{}", if t.closing { "/" } else { "" }, t.name.to_ascii_lowercase())).collect();
+        assert_eq!(names, ["p", "b", "/b", "br", "/p", "style", "/style", "o:p", "/o:p", "script", "/script", "td"], "внутри style и script тегов нет");
+        let all = tags(html);
+        let cell = all.last().unwrap();
+        assert!(cell.opens("TD") && !cell.closes("td") && cell.attr("colspan") == Some("2") && cell.attr("rowspan").is_none());
+        assert_eq!(&html[all[0].start..all[0].end], "<P class=a>");
+        // Незакрытый style съедает остаток письма, а не роняет разбор.
+        assert_eq!(tags("<style>p{}<p>текст").len(), 1);
     }
 
     /// Самый маленький PNG, какой узнаёт `image_mime`: подпись и нули.
@@ -502,5 +580,114 @@ mod tests {
         let whole = b64(&png(10));
         let cut = format!("data:image/png;base64,{}B", whole.trim_end_matches('=').strip_suffix('A').unwrap());
         assert_eq!(decode_data_image(&cut).unwrap().1, png(10));
+    }
+
+    /// Живой подсчёт на копии настоящей базы: что разбор находит в письмах с загруженным текстом —
+    /// таблицы, внешние картинки, облачные ссылки — и сколько на это уходит времени. Печатает
+    /// только счётчики и номера писем-примеров; базу не меняет. `AIOWA_LIVE_DB` — копия `mail.db` в
+    /// каталоге `live-copy`.
+    #[test]
+    #[ignore = "живая проверка на копии базы, запускается вручную"]
+    fn live_copy_contents() {
+        use crate::inline_tables::{leaf_tables, to_markdown, Layout};
+        use std::collections::BTreeMap;
+        use std::time::{Duration, Instant};
+        let Some(db) = std::env::var("AIOWA_LIVE_DB").ok().filter(|v| !v.trim().is_empty()) else {
+            eprintln!("нужна AIOWA_LIVE_DB");
+            return;
+        };
+        assert!(db.replace('\\', "/").contains("/live-copy/"), "только копия базы в каталоге live-copy");
+        let store = Store::open(&db).unwrap();
+        let pks: Vec<i64> = store.debug_query("SELECT b.item_pk FROM bodies b JOIN items i ON i.item_pk = b.item_pk WHERE i.deleted = 0 AND b.unique_body IS NOT NULL ORDER BY b.item_pk").unwrap().iter().filter_map(|l| l.trim().parse().ok()).collect();
+        let bucket = |n: usize, edges: &[usize]| edges.iter().find(|e| n <= **e).map_or_else(|| format!(">{}", edges[edges.len() - 1]), |e| format!("<={e}"));
+        let (mut letters, mut with_tables, mut with_data, mut data_tables) = (0usize, 0usize, 0usize, 0usize);
+        let mut layout: HashMap<Layout, usize> = HashMap::new();
+        let (mut rows_of, mut columns_of, mut cell_of): (BTreeMap<String, usize>, BTreeMap<String, usize>, BTreeMap<String, usize>) = Default::default();
+        let mut long_of: BTreeMap<String, usize> = BTreeMap::new();
+        let mut examples: BTreeMap<&str, Vec<i64>> = BTreeMap::new();
+        let mut example = |kind: &'static str, pk: i64| {
+            let list = examples.entry(kind).or_default();
+            if list.len() < 4 {
+                list.push(pk);
+            }
+        };
+        let (mut with_external, mut external, mut pixels, mut with_pixel, mut over_limit) = (0usize, 0usize, 0usize, 0usize, 0usize);
+        let (mut with_cloud, mut cloud_named) = (0usize, 0usize);
+        let mut services: BTreeMap<&str, usize> = BTreeMap::new();
+        let (mut spent, mut slowest, mut largest) = (Duration::ZERO, Duration::ZERO, 0usize);
+        for pk in pks {
+            let Some(body) = store.message_body(pk).unwrap() else { continue };
+            let Some(html) = body.unique.filter(|_| body.body_type == aiowa_core::BodyType::Html) else { continue };
+            letters += 1;
+            largest = largest.max(html.len());
+            let started = Instant::now();
+            let visible = strip_hidden_html(&html);
+            let leaves = leaf_tables(&visible);
+            let text = aiowa_store::text::html_to_text(&to_markdown(&visible));
+            let (images, images_total) = inline_links::external_images(&html);
+            let (links, _) = inline_links::cloud_links(&visible, &text);
+            let took = started.elapsed();
+            spent += took;
+            slowest = slowest.max(took);
+            with_tables += usize::from(!leaves.is_empty());
+            let mut data_here = 0;
+            for leaf in &leaves {
+                if let (Err(Layout::LongCell), Some(shape)) = (&leaf.lines, leaf.shape) {
+                    let share = shape.long * 100 / shape.filled.max(1);
+                    *long_of.entry(format!("строк {}, столбцов {}, длинных {}, доля {}", bucket(shape.rows, &[2, 5, 20, 100]), bucket(shape.columns, &[2, 4, 8, 20]), bucket(shape.long, &[1, 2, 5, 20]), bucket(share, &[5, 10, 25, 50]))).or_default() += 1;
+                }
+                match &leaf.lines {
+                    Ok(lines) => {
+                        data_here += 1;
+                        let columns = lines.iter().find(|l| l.starts_with("| ---")).map_or(0, |l| l.matches("---").count());
+                        let rows = lines.iter().filter(|l| l.starts_with("| ")).count().saturating_sub(1);
+                        let widest = lines.iter().flat_map(|l| l.split(" | ")).map(|c| c.chars().count()).max().unwrap_or(0);
+                        *rows_of.entry(bucket(rows, &[2, 5, 20, 100])).or_default() += 1;
+                        *columns_of.entry(bucket(columns, &[2, 4, 8, 20])).or_default() += 1;
+                        *cell_of.entry(bucket(widest, &[30, 100, 200, 300])).or_default() += 1;
+                    }
+                    Err(why) => *layout.entry(*why).or_default() += 1,
+                }
+            }
+            data_tables += data_here;
+            with_data += usize::from(data_here > 0);
+            if data_here > 0 {
+                example(if leaves.iter().any(|l| l.lines.is_ok() && l.shape.is_some_and(|s| s.long > 0)) { "таблица с длинной ячейкой" } else { "таблица" }, pk);
+            }
+            if images_total > images.len() {
+                example("картинок больше предела", pk);
+            } else if images.iter().any(|i| i.pixel) {
+                example("маяк", pk);
+            }
+            if !links.is_empty() {
+                example("облачная ссылка", pk);
+            }
+            with_external += usize::from(images_total > 0);
+            external += images_total;
+            over_limit += usize::from(images_total > images.len());
+            let tiny = images.iter().filter(|i| i.pixel).count();
+            pixels += tiny;
+            with_pixel += usize::from(tiny > 0);
+            with_cloud += usize::from(!links.is_empty());
+            for link in &links {
+                *services.entry(link.service).or_default() += 1;
+                cloud_named += usize::from(link.name.is_some());
+            }
+        }
+        println!("писем с текстом HTML: {letters}; самое большое тело, байт: {largest}");
+        println!("таблицы: писем с таблицами без вложенных {with_tables}; писем с таблицей данных {with_data}, таблиц данных {data_tables}");
+        println!("  остались текстом (вёрстка): {:?}", layout.iter().collect::<BTreeMap<_, _>>().into_iter().map(|(k, v)| format!("{k:?}={v}")).collect::<Vec<_>>());
+        println!("  строк в таблице данных: {rows_of:?}; столбцов: {columns_of:?}; самая длинная ячейка, знаков: {cell_of:?}");
+        for (form, count) in &long_of {
+            println!("  длинная ячейка: {form} — {count}");
+        }
+        println!("внешние картинки: писем {with_external}, адресов {external}; писем с маяком {with_pixel}, маяков {pixels}; писем, где адресов больше предела списка: {over_limit}");
+        println!("облачные ссылки: писем {with_cloud}; по сервисам {services:?}; с названием {cloud_named}");
+        println!("письма-примеры: {examples:?}");
+        // Номера бесед этих писем — для проверки `get_conversation`.
+        let listed = examples.values().flatten().map(i64::to_string).collect::<Vec<_>>().join(",");
+        let pairs: Vec<String> = store.debug_query(&format!("SELECT item_pk, conversation_pk FROM items WHERE item_pk IN ({listed}) ORDER BY item_pk")).unwrap().iter().skip(1).map(|l| l.trim().replace('\t', ":")).collect();
+        println!("письмо:беседа — {}", pairs.join(","));
+        println!("время разбора: всего {} мс, самое долгое письмо {} мс", spent.as_millis(), slowest.as_millis());
     }
 }
