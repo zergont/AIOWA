@@ -245,6 +245,8 @@ pub struct AttachmentRow {
     pub text_state: i64,
     pub text_len: i64,
     pub fetched_at: Option<Timestamp>,
+    /// Вложение вложенного письма: ключ вложения-письма, из которого оно вынуто (`is_nested`).
+    pub parent_pk: Option<i64>,
 }
 
 impl AttachmentRow {
@@ -268,11 +270,26 @@ impl AttachmentRow {
     pub fn embedded_key(&self) -> Option<&str> {
         self.server_id.strip_prefix(EMBEDDED_PREFIX)
     }
+
+    /// Вложение вложенного письма (`Store::save_nested_attachment`): на сервере его нет, оно
+    /// достаётся из файла письма-родителя.
+    pub fn is_nested(&self) -> bool {
+        self.parent_pk.is_some()
+    }
+
+    /// Номер части во вложенном письме-родителе (`is_nested`), как его считает разбор письма.
+    pub fn nested_index(&self) -> Option<usize> {
+        self.parent_pk?;
+        self.server_id.strip_prefix(NESTED_PREFIX)?.rsplit(':').next()?.parse().ok()
+    }
 }
 
 /// Начало `attachments.server_id` у картинки, вынутой из текста письма (`data:`-ссылка): дальше —
 /// ключ её содержимого. Настоящие идентификаторы вложений сервера так не начинаются.
 pub const EMBEDDED_PREFIX: &str = "aiowa:data:";
+/// Начало `attachments.server_id` у вложения вложенного письма: дальше — ключ письма-родителя и
+/// номер части в нём.
+pub const NESTED_PREFIX: &str = "aiowa:part:";
 
 /// Ключ содержимого картинки, вынутой из текста письма: начало её SHA-256. Одна и та же картинка,
 /// вставленная в письмо дважды, — одно вложение.
@@ -320,7 +337,7 @@ const FLAGGED: &str = "Flagged";
 const NOT_FLAGGED: &str = "NotFlagged";
 
 /// Колонки `attachments` в порядке, который разбирает `attachment_row`.
-const ATTACHMENT_COLUMNS: &str = "attachment_pk, item_pk, server_id, name, content_type, size, is_inline, content_id, local_path, text_state, COALESCE(length(text), 0), fetched_at";
+const ATTACHMENT_COLUMNS: &str = "attachment_pk, item_pk, server_id, name, content_type, size, is_inline, content_id, local_path, text_state, COALESCE(length(text), 0), fetched_at, parent_pk";
 
 fn attachment_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AttachmentRow> {
     Ok(AttachmentRow {
@@ -336,6 +353,7 @@ fn attachment_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AttachmentRow> {
         text_state: r.get(9)?,
         text_len: r.get(10)?,
         fetched_at: ms_ts(r.get(11)?),
+        parent_pk: r.get(12)?,
     })
 }
 
@@ -1218,14 +1236,13 @@ impl Store {
                     att.execute(params![item_pk, a.id, a.name, a.content_type, a.size, a.is_inline as i64, a.content_id])?;
                 }
                 {
-                    let mut st = tx.prepare_cached("SELECT attachment_pk, server_id, local_path FROM attachments WHERE item_pk = ?1")?;
-                    let rows: Vec<(i64, String, Option<String>)> = st.query_map(params![item_pk], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<std::result::Result<Vec<_>, _>>()?;
-                    for (pk, sid, path) in rows {
+                    // Вложения вложенных писем (`parent_pk`) живут, пока есть их письмо-родитель:
+                    // сервер о них не знает, и по его списку их не сверяют.
+                    let mut st = tx.prepare_cached("SELECT attachment_pk, server_id FROM attachments WHERE item_pk = ?1 AND parent_pk IS NULL")?;
+                    let rows: Vec<(i64, String)> = st.query_map(params![item_pk], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<Vec<_>, _>>()?;
+                    for (pk, sid) in rows {
                         if !m.attachments.iter().any(|a| a.id == sid) {
-                            tx.execute("DELETE FROM attachments WHERE attachment_pk = ?1", params![pk])?;
-                            if let Some(p) = path {
-                                stale_files.push(PathBuf::from(p));
-                            }
+                            stale_files.extend(delete_attachment_tree(tx, pk)?);
                         }
                     }
                 }
@@ -1282,7 +1299,8 @@ impl Store {
     // --- вложения -----------------------------------------------------------
 
     /// Вложения писем папки, которые надо скачать: не инлайновые, ещё не скачанные, в окне
-    /// по дате получения и не больше `max_size` байт. Самые свежие письма первыми.
+    /// по дате получения и не больше `max_size` байт. Самые свежие письма первыми. Вложения
+    /// вложенных писем (`parent_pk`) не берутся: на сервере их нет, они вынимаются из файла письма.
     /// `CROSS JOIN` закрепляет порядок: сначала ожидающие вложения (частичный индекс
     /// `attachments_pending`, обычно их единицы), затем письмо по ключу. Без него планировщик шёл
     /// от писем папки, и подсчёт по «Входящим» на 77 тыс. писем занимал 0,85 с — на каждую папку
@@ -1293,7 +1311,7 @@ impl Store {
                 "SELECT a.attachment_pk, a.item_pk, a.server_id, a.name, a.content_type, a.size
                  FROM attachments a CROSS JOIN items i ON i.item_pk = a.item_pk
                  WHERE +i.account_id = ?1 AND i.folder_pk = ?2 AND i.deleted = 0
-                   AND a.is_inline = 0 AND a.fetched_at IS NULL AND a.text_state = 0
+                   AND a.is_inline = 0 AND a.fetched_at IS NULL AND a.text_state = 0 AND a.parent_pk IS NULL
                    AND (?3 IS NULL OR i.received_at >= ?3) AND (a.size IS NULL OR a.size <= ?4)
                  ORDER BY i.received_at DESC, a.attachment_pk LIMIT ?5",
             )?;
@@ -1309,7 +1327,7 @@ impl Store {
             Ok(c.query_row(
                 "SELECT COUNT(*) FROM attachments a CROSS JOIN items i ON i.item_pk = a.item_pk
                  WHERE +i.account_id = ?1 AND i.folder_pk = ?2 AND i.deleted = 0
-                   AND a.is_inline = 0 AND a.fetched_at IS NULL AND a.text_state = 0
+                   AND a.is_inline = 0 AND a.fetched_at IS NULL AND a.text_state = 0 AND a.parent_pk IS NULL
                    AND (?3 IS NULL OR i.received_at >= ?3) AND (a.size IS NULL OR a.size <= ?4)",
                 params![account.0, folder_pk, ts_ms(since), max_size],
                 |r| r.get(0),
@@ -1422,6 +1440,65 @@ impl Store {
         self.with_conn(|c| find(c)?.ok_or(StoreError::Other("картинка из текста письма не записана".into())))
     }
 
+    /// Вложение вложенного письма `parent` — вложением письма: строка в `attachments` (`parent_pk`,
+    /// `server_id` = `NESTED_PREFIX` + ключ родителя + номер части) и файл в кэше. `index` — номер
+    /// части в разобранном письме-родителе: по нему файл достаётся заново, когда пропал из кэша.
+    /// Повторный вызов с тем же номером возвращает ту же строку. Имя и текст вложения попадают в
+    /// поисковый индекс письма, как у любого файла.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_nested_attachment(&self, parent: &AttachmentRow, index: usize, name: Option<&str>, content_type: Option<&str>, content_id: Option<&str>, is_inline: bool, bytes: &[u8], text: AttachmentText) -> Result<AttachmentRow> {
+        let server_id = format!("{NESTED_PREFIX}{}:{index}", parent.attachment_pk);
+        let item_pk = parent.item_pk;
+        let find = |c: &Connection| attachment_by_server_id(c, item_pk, &server_id);
+        let missing = || StoreError::Other("вложение вложенного письма не записано".into());
+        let known = self.with_conn(|c| find(c))?;
+        let row = match known {
+            Some(row) => row,
+            None => self.with_tx(|tx| {
+                // Имя нового файла меняет источник индекса письма: снять и записать заново.
+                fts_delete(tx, item_pk)?;
+                tx.execute(
+                    "INSERT INTO attachments(item_pk, server_id, name, content_type, size, is_inline, content_id, parent_pk) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT(item_pk, server_id) DO NOTHING",
+                    params![item_pk, server_id, name, content_type, bytes.len() as i64, is_inline as i64, content_id, parent.attachment_pk],
+                )?;
+                fts_insert(tx, item_pk)?;
+                find(tx)?.ok_or_else(missing)
+            })?,
+        };
+        if row.local_path.as_deref().is_some_and(Path::is_file) {
+            return Ok(row);
+        }
+        self.save_attachment(&row.todo(), bytes, content_type, text)?;
+        self.with_conn(|c| find(c)?.ok_or_else(missing))
+    }
+
+    /// Встроенная картинка `attachment_pk` — содержание письма, а не подпись и не цитата: те же
+    /// правила, что у отбора `вложение:картинка` (`inline_photo_sql`). По ним фоновая очередь
+    /// распознавания решает, читать ли картинку из текста письма.
+    pub fn is_inline_photo(&self, attachment_pk: i64) -> Result<bool> {
+        self.with_conn(|c| {
+            let mut st = c.prepare_cached(&format!("SELECT EXISTS (SELECT 1 FROM items i WHERE i.item_pk = (SELECT item_pk FROM attachments WHERE attachment_pk = ?1) AND {})", inline_photo_sql_of(Some("?1"))))?;
+            Ok(st.query_row(params![attachment_pk], |r| r.get::<_, i64>(0))? != 0)
+        })
+    }
+
+    /// Сведения письма о встрече, как их отдал сервер, и когда (мс эпохи).
+    pub fn item_meeting(&self, item_pk: i64) -> Result<Option<(aiowa_core::MeetingRequestInfo, i64)>> {
+        let row: Option<(String, i64)> = self.with_conn(|c| Ok(c.prepare_cached("SELECT json, fetched_at FROM item_meetings WHERE item_pk = ?1")?.query_row(params![item_pk], |r| Ok((r.get(0)?, r.get(1)?))).optional()?))?;
+        // Запись, которую не разобрать (её написала более новая сборка), — как будто её нет.
+        Ok(row.and_then(|(json, at)| serde_json::from_str(&json).ok().map(|info| (info, at))))
+    }
+
+    /// Запомнить сведения письма о встрече (прежние заменяются).
+    pub fn save_item_meeting(&self, item_pk: i64, info: &aiowa_core::MeetingRequestInfo) -> Result<()> {
+        let json = serde_json::to_string(info).map_err(|e| StoreError::Other(format!("сведения о встрече не записаны: {e}")))?;
+        self.with_conn(|c| {
+            c.prepare_cached("INSERT INTO item_meetings(item_pk, json, fetched_at) VALUES (?1, ?2, ?3) ON CONFLICT(item_pk) DO UPDATE SET json = excluded.json, fetched_at = excluded.fetched_at")?.execute(params![item_pk, json, now_ms()])?;
+            Ok(())
+        })
+    }
+
     /// Размеры картинок, которые стоят в тексте писем отправителя `from_email` в двух и более
     /// беседах: так выглядит логотип подписи — одна и та же картинка из письма в письмо
     /// (docs/obkatka.md п. 53). Размер здесь заменяет хэш содержимого: хэш есть только у скачанных
@@ -1452,10 +1529,21 @@ impl Store {
         })
     }
 
+    /// Вложения самого письма. Вложения его вложенных писем (`parent_pk`) сюда не входят: окно и
+    /// сервер о них не знают, их отдаёт `attachments_of_parent`.
     pub fn attachments_of_item(&self, item_pk: i64) -> Result<Vec<AttachmentRow>> {
         self.with_conn(|c| {
-            let mut st = c.prepare_cached(&format!("SELECT {ATTACHMENT_COLUMNS} FROM attachments WHERE item_pk = ?1 ORDER BY attachment_pk"))?;
+            let mut st = c.prepare_cached(&format!("SELECT {ATTACHMENT_COLUMNS} FROM attachments WHERE item_pk = ?1 AND parent_pk IS NULL ORDER BY attachment_pk"))?;
             let rows = st.query_map(params![item_pk], attachment_row)?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        })
+    }
+
+    /// Вложения вложенного письма `parent_pk`, которые уже вынуты из него (`save_nested_attachment`).
+    pub fn attachments_of_parent(&self, parent_pk: i64) -> Result<Vec<AttachmentRow>> {
+        self.with_conn(|c| {
+            let mut st = c.prepare_cached(&format!("SELECT {ATTACHMENT_COLUMNS} FROM attachments WHERE parent_pk = ?1 ORDER BY attachment_pk"))?;
+            let rows = st.query_map(params![parent_pk], attachment_row)?;
             Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
         })
     }
@@ -1957,7 +2045,9 @@ impl Store {
             }
             // Слова нет в тексте письма — оно может быть во вложениях. Какие из таких писем нашлись
             // по вложениям, говорит индекс слов: читать тексты файлов всех писем подряд дорого.
-            let candidates: Vec<i64> = found.iter().filter(|(row, snippet)| snippet.is_none() && row.9).map(|(row, _)| row.0).collect();
+            // Признак «есть вложения» здесь не смотрится: у письма с одной фотографией в тексте его
+            // нет, а слово могло найтись в распознанном тексте этой фотографии.
+            let candidates: Vec<i64> = found.iter().filter(|(_, snippet)| snippet.is_none()).map(|(row, _)| row.0).collect();
             let in_attachments: HashSet<i64> = match q.attachment_match().filter(|_| !candidates.is_empty()) {
                 Some(m) => {
                     let list = format!("[{}]", candidates.iter().map(i64::to_string).collect::<Vec<_>>().join(","));
@@ -2059,7 +2149,7 @@ impl Store {
             let conversations: i64 = c.query_row("SELECT COUNT(*) FROM conversations WHERE account_id = ?1 AND item_count > 0", params![account.0], |r| r.get(0))?;
             let (attachments, attachments_fetched, attachments_with_text): (i64, i64, i64) = c.query_row(
                 "SELECT COUNT(*), COALESCE(SUM(a.fetched_at IS NOT NULL), 0), COALESCE(SUM(a.text_state = 1), 0)
-                 FROM attachments a JOIN items i ON i.item_pk = a.item_pk WHERE i.account_id = ?1 AND i.deleted = 0 AND a.is_inline = 0",
+                 FROM attachments a JOIN items i ON i.item_pk = a.item_pk WHERE i.account_id = ?1 AND i.deleted = 0 AND a.is_inline = 0 AND a.parent_pk IS NULL",
                 params![account.0],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )?;
@@ -2279,9 +2369,15 @@ fn in_text_sql(a: &str, b: &str) -> String {
 ///
 /// Тело распаковывается только у писем со встроенной картинкой подходящего размера.
 fn inline_photo_sql() -> String {
+    inline_photo_sql_of(None)
+}
+
+/// То же условие для одной картинки: `attachment` — выражение с её ключом (`Store::is_inline_photo`).
+fn inline_photo_sql_of(attachment: Option<&str>) -> String {
+    let only = attachment.map(|pk| format!("a.attachment_pk = {pk} AND ")).unwrap_or_default();
     format!(
         "EXISTS (SELECT 1 FROM attachments a JOIN bodies b ON b.item_pk = a.item_pk
-         WHERE a.item_pk = i.item_pk AND a.is_inline = 1 AND a.size >= {SIGNATURE_IMAGE_BYTES}
+         WHERE {only}a.item_pk = i.item_pk AND a.is_inline = 1 AND a.size >= {SIGNATURE_IMAGE_BYTES}
            AND lower(trim(a.content_type)) LIKE 'image/%'
            AND {shown}
            AND NOT EXISTS (SELECT 1 FROM attachments a2 CROSS JOIN items i2 ON i2.item_pk = a2.item_pk CROSS JOIN bodies b2 ON b2.item_pk = a2.item_pk
@@ -2661,6 +2757,30 @@ fn fts_insert(tx: &Transaction, item_pk: i64) -> Result<()> {
     Ok(())
 }
 
+/// Вложение письма по идентификатору сервера (или по своему: `EMBEDDED_PREFIX`, `NESTED_PREFIX`).
+fn attachment_by_server_id(c: &Connection, item_pk: i64, server_id: &str) -> Result<Option<AttachmentRow>> {
+    let mut st = c.prepare_cached(&format!("SELECT {ATTACHMENT_COLUMNS} FROM attachments WHERE item_pk = ?1 AND server_id = ?2"))?;
+    Ok(st.query_row(params![item_pk, server_id], attachment_row).optional()?)
+}
+
+/// Удаляет вложение вместе со всем, что вынуто из него (вложения вложенного письма, и так вглубь).
+/// Возвращает пути файлов кэша, которые остались без строки.
+fn delete_attachment_tree(tx: &Transaction, attachment_pk: i64) -> Result<Vec<PathBuf>> {
+    let mut st = tx.prepare_cached(
+        "WITH RECURSIVE tree(pk) AS (SELECT ?1 UNION ALL SELECT a.attachment_pk FROM attachments a JOIN tree ON a.parent_pk = tree.pk)
+         SELECT a.attachment_pk, a.local_path FROM attachments a WHERE a.attachment_pk IN (SELECT pk FROM tree) ORDER BY a.attachment_pk DESC",
+    )?;
+    let rows: Vec<(i64, Option<String>)> = st.query_map(params![attachment_pk], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<Vec<_>, _>>()?;
+    // От потомков к предку: ключ потомка всегда больше ключа того, из чего он вынут.
+    let mut delete = tx.prepare_cached("DELETE FROM attachments WHERE attachment_pk = ?1")?;
+    let mut files = Vec::new();
+    for (pk, path) in rows {
+        delete.execute(params![pk])?;
+        files.extend(path.map(PathBuf::from));
+    }
+    Ok(files)
+}
+
 struct Upserted {
     item_pk: i64,
     /// Запись уже была (по id или усыновлена).
@@ -2827,10 +2947,12 @@ fn cut_snippet(text: &str, start: usize, end: usize) -> String {
 
 /// Отрывок и имя файла, если слова запроса встречаются в имени или тексте вложения письма.
 fn attachment_snippet(c: &Connection, item_pk: i64, needles: &SearchNeedles) -> Result<Option<(String, Option<String>)>> {
-    let mut st = c.prepare_cached("SELECT name, text FROM attachments WHERE item_pk = ?1 AND is_inline = 0 ORDER BY attachment_pk")?;
-    let rows: Vec<(Option<String>, Option<String>)> = st.query_map(params![item_pk], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<Vec<_>, _>>()?;
-    for (name, body) in rows {
-        for source in [name.as_deref(), body.as_deref()].into_iter().flatten() {
+    // Как в индексе (`items_fts_src`): у файла ищутся имя и текст, у картинки из текста письма —
+    // только распознанный текст.
+    let mut st = c.prepare_cached("SELECT name, text, is_inline FROM attachments WHERE item_pk = ?1 AND (is_inline = 0 OR COALESCE(text, '') <> '') ORDER BY attachment_pk")?;
+    let rows: Vec<(Option<String>, Option<String>, bool)> = st.query_map(params![item_pk], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)))?.collect::<std::result::Result<Vec<_>, _>>()?;
+    for (name, body, inline) in rows {
+        for source in [name.as_deref().filter(|_| !inline), body.as_deref()].into_iter().flatten() {
             if let Some(snippet) = needles.snippet(source) {
                 return Ok(Some((snippet, name.clone())));
             }
@@ -3825,6 +3947,108 @@ mod tests {
         s.store_full_messages(acc, fpk, &[message]).unwrap();
         assert!(s.attachments_of_item(pk).unwrap().is_empty());
         assert!(s.save_embedded_image(999_999, "k", "x.png", "image/png", b"x").is_err(), "письма нет — строки нет");
+    }
+
+    /// Схема v22: текст картинки из текста письма в поиске, вложения вложенного письма, сведения о
+    /// встрече.
+    #[test]
+    fn inline_photo_text_nested_attachments_and_meetings() {
+        let s = tmp_store("stage3");
+        let acc = s.account("h", "u").unwrap();
+        s.upsert_folders(acc, &[folder("Входящие", Some("inbox"))]).unwrap();
+        let (fpk, _) = s.folder_by_distinguished(acc, "inbox").unwrap().unwrap();
+        // Письмо с фотографией в тексте, баннером подписи (тот же размер у отправителя в другой
+        // беседе) и вложенным письмом.
+        let eml = AttachmentMeta { id: "eml".into(), name: Some("Пересланное.eml".into()), content_type: Some("message/rfc822".into()), size: Some(900), is_inline: false, content_id: None };
+        let mut first = pictured("A", "c1", "ivan@x.ru", "<p>Разъём</p><img src=\"cid:p@x\"><img src=\"cid:b@x\">", &[("p@x", 20_000), ("b@x", 12_000)]);
+        first.attachments.push(eml);
+        let second = pictured("B", "c2", "ivan@x.ru", "<p>Другое</p><img src=\"cid:b@x\">", &[("b@x", 12_000)]);
+        s.store_full_messages(acc, fpk, &[first.clone(), second]).unwrap();
+        let pk: i64 = s.debug_query("SELECT item_pk FROM items WHERE server_id = 'A'").unwrap()[1].parse().unwrap();
+        let by = |server_id: &str| s.attachments_of_item(pk).unwrap().into_iter().find(|r| r.server_id == server_id).unwrap();
+        let (photo, banner, letter) = (by("A-p@x"), by("A-b@x"), by("eml"));
+        let found = |query: &str| s.search(acc, query, 10).unwrap().into_iter().map(|h| h.item_pk).collect::<Vec<_>>();
+
+        // Фотография — содержание письма; баннер, файл и то, чего нет, — нет.
+        assert!(s.is_inline_photo(photo.attachment_pk).unwrap());
+        assert!(!s.is_inline_photo(banner.attachment_pk).unwrap(), "тот же размер у отправителя в другой беседе");
+        assert!(!s.is_inline_photo(letter.attachment_pk).unwrap() && !s.is_inline_photo(999_999).unwrap());
+
+        // Распознанный текст картинки из текста письма ищется; её имя — нет.
+        s.save_attachment(&photo.todo(), &vec![1u8; 20_000], None, AttachmentText::Unsupported).unwrap();
+        assert!(found("маркировка").is_empty());
+        s.save_attachment_pages(photo.attachment_pk, 1, &[AttachmentPage { page: 1, source: PAGE_OCR, text: "Маркировка 2РМ на корпусе".into() }], Some("Маркировка 2РМ на корпусе")).unwrap();
+        let hits = s.search(acc, "маркировка", 10).unwrap();
+        assert_eq!(hits.iter().map(|h| h.item_pk).collect::<Vec<_>>(), [pk]);
+        assert!(hits[0].snippet.contains("[Маркировка]"), "{}", hits[0].snippet);
+        assert_eq!(hits[0].attachment_name.as_deref(), Some("image001.png"));
+        assert!(found("image001").is_empty(), "имя картинки из текста письма в поиск не идёт");
+
+        // Вложения вложенного письма: свои строки и файлы, в списке письма их нет.
+        s.save_attachment(&letter.todo(), b"eml", None, AttachmentText::Extracted("Тема: пересланное".into())).unwrap();
+        let letter = s.attachment(letter.attachment_pk).unwrap().unwrap();
+        let inner = s.save_nested_attachment(&letter, 0, Some("протокол.pdf"), Some("application/pdf"), None, false, b"%PDF-1", AttachmentText::Extracted("Протокол испытаний".into())).unwrap();
+        assert!(inner.is_nested() && !inner.is_embedded() && !letter.is_nested());
+        assert_eq!((inner.parent_pk, inner.nested_index(), inner.item_pk, inner.size, inner.text_state), (Some(letter.attachment_pk), Some(0), pk, Some(6), TEXT_OK));
+        let inner_path = inner.local_path.clone().unwrap();
+        assert_eq!(std::fs::read(&inner_path).unwrap(), b"%PDF-1");
+        // Тот же номер части — та же строка; пропавший файл кладётся заново.
+        std::fs::remove_file(&inner_path).unwrap();
+        let again = s.save_nested_attachment(&letter, 0, Some("протокол.pdf"), Some("application/pdf"), None, false, b"%PDF-1", AttachmentText::Extracted("Протокол испытаний".into())).unwrap();
+        assert_eq!(again.attachment_pk, inner.attachment_pk);
+        assert!(inner_path.is_file());
+        // Письмо во вложенном письме и его вложение — глубже.
+        let inner_letter = s.save_nested_attachment(&letter, 1, Some("Ещё письмо.eml"), Some("message/rfc822"), None, false, b"From: a", AttachmentText::Unsupported).unwrap();
+        let deep = s.save_nested_attachment(&inner_letter, 0, Some("image002.jpg"), Some("image/jpeg"), Some("d@x"), true, &[9u8; 300], AttachmentText::Unsupported).unwrap();
+        assert_eq!((deep.parent_pk, deep.nested_index(), deep.is_inline, deep.content_id.as_deref()), (Some(inner_letter.attachment_pk), Some(0), true, Some("d@x")));
+        let deep_path = deep.local_path.clone().unwrap();
+        assert_eq!(s.attachments_of_item(pk).unwrap().len(), 3, "письмо видит только свои вложения");
+        assert_eq!(s.attachments_of_parent(letter.attachment_pk).unwrap().iter().map(|r| r.attachment_pk).collect::<Vec<_>>(), [inner.attachment_pk, inner_letter.attachment_pk]);
+        assert_eq!(s.attachments_of_parent(inner_letter.attachment_pk).unwrap().len(), 1);
+        assert_eq!(s.attachment_of_account(acc, deep.attachment_pk).unwrap().map(|r| r.attachment_pk), Some(deep.attachment_pk));
+        // Имя и текст вложения вложенного письма ищутся, как у любого файла письма.
+        assert_eq!((found("протокол"), found("испытаний")), (vec![pk], vec![pk]));
+        assert!(!s.is_inline_photo(deep.attachment_pk).unwrap(), "картинка вложенного письма — не картинка текста этого письма");
+        // С сервера такое вложение не скачать: в очередь скачивания оно не попадает и после сброса.
+        s.reset_attachment(inner.attachment_pk).unwrap();
+        assert!(s.attachments_to_fetch(acc, fpk, None, i64::MAX, 10).unwrap().iter().all(|t| t.attachment_pk != inner.attachment_pk));
+        assert_eq!(s.count_attachments_to_fetch(acc, fpk, None, i64::MAX).unwrap(), 0);
+        s.save_attachment(&inner.todo(), b"%PDF-1", None, AttachmentText::Extracted("Протокол испытаний".into())).unwrap();
+
+        // Письмо записано с сервера заново, вложенное письмо на месте: вынутое из него остаётся.
+        first.meta.is_read = true;
+        s.store_full_messages(acc, fpk, std::slice::from_ref(&first)).unwrap();
+        assert_eq!(s.attachments_of_parent(letter.attachment_pk).unwrap().len(), 2);
+        assert_eq!((found("испытаний"), found("маркировка")), (vec![pk], vec![pk]));
+        // Вложенного письма на сервере больше нет: уходит всё, что из него вынуто, и файлы.
+        first.attachments.retain(|a| a.id != "eml");
+        s.store_full_messages(acc, fpk, std::slice::from_ref(&first)).unwrap();
+        assert!(s.attachment(inner.attachment_pk).unwrap().is_none() && s.attachment(inner_letter.attachment_pk).unwrap().is_none() && s.attachment(deep.attachment_pk).unwrap().is_none());
+        assert!(!inner_path.exists() && !deep_path.exists());
+        assert!(found("испытаний").is_empty());
+        assert_eq!(found("маркировка"), vec![pk], "текст картинки письма остался");
+
+        // Сведения о встрече: запоминаются и заменяются.
+        assert!(s.item_meeting(pk).unwrap().is_none());
+        let mut info = aiowa_core::MeetingRequestInfo {
+            kind: aiowa_core::MeetingMessageKind::Request,
+            start: Some("2026-12-10T07:00:00Z".parse().unwrap()),
+            end: Some("2026-12-10T08:00:00Z".parse().unwrap()),
+            is_all_day: false,
+            location: Some("Переговорная 3".into()),
+            organizer: Some(Participant { name: Some("Иван".into()), email: Some("ivan@x.ru".into()), routing_type: None }),
+            my_response: aiowa_core::ResponseType::NoResponseReceived,
+            is_out_of_date: false,
+            associated_calendar_item: Some(ItemId { id: "CAL".into(), change_key: None }),
+            recurrence_text: None,
+            response_type_of_sender: None,
+        };
+        s.save_item_meeting(pk, &info).unwrap();
+        let (saved, at) = s.item_meeting(pk).unwrap().unwrap();
+        assert!(saved == info && at > 0);
+        info.my_response = aiowa_core::ResponseType::Accept;
+        s.save_item_meeting(pk, &info).unwrap();
+        assert_eq!(s.item_meeting(pk).unwrap().unwrap().0.my_response, aiowa_core::ResponseType::Accept);
     }
 
     #[test]

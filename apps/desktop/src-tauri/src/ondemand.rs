@@ -176,6 +176,8 @@ pub(crate) async fn ensure_cached(state: &AppState, sync: &SyncState, od: &OnDem
             let (store, row) = (store.clone(), row.clone());
             tauri::async_runtime::spawn_blocking(move || crate::inline::restore_embedded(&store, &row)).await.map_err(err)??
         }
+        // Вложение вложенного письма: на сервере его нет, оно достаётся из файла письма-родителя.
+        None if row.is_nested() => crate::nested::restore(state, sync, od, &row).await?,
         None => {
             let limit = click_limit(store, state.account);
             if row.size.is_some_and(|s| s as u64 > limit) {

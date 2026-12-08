@@ -18,14 +18,16 @@ use crate::inline;
 use crate::mcp::{Core, Group};
 use crate::pages::{OcrMode, PagesError};
 use aiowa_ai::mailtext::{strip_hidden_html, strip_invisible};
-use aiowa_core::{AccountId, BodyType, Folder};
+use aiowa_core::{AccountId, BodyType, Folder, MeetingMessageKind, MeetingRequestInfo, ResponseType};
 use aiowa_store::ui::MessageHead;
+use aiowa_transport::MailTransport as _;
 use aiowa_store::{CalendarRow, Store, TEXT_OK};
 use jiff::tz::TimeZone;
 use jiff::Timestamp;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 use tracing::warn;
 
 /// Предел текста одного письма, символов.
@@ -46,6 +48,10 @@ const PICTURE_QUALITY: u8 = 80;
 const PICTURES_BYTES: usize = 4 * 1024 * 1024;
 const CALENDAR_FRESH_MS: i64 = 15 * 60 * 1000;
 const DAY_MS: i64 = 24 * 3600 * 1000;
+/// У скольких писем о встречах за один вызов спрашивать сведения о встрече у сервера.
+const MEETINGS_PER_CALL: usize = 10;
+/// Сколько ждать ответа сервера о встрече.
+const MEETING_TIMEOUT: Duration = Duration::from_secs(30);
 /// Сколько файлов можно приложить к одному письму, подготовленному агентом.
 const DRAFT_FILES: usize = 20;
 
@@ -69,7 +75,7 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
         group: Group::Mail,
         read_only: true,
         title: "Поиск писем",
-        description: "Поиск по локальной копии почтового ящика. Запрос — слова (все обязательны, ищутся в теме, тексте, отправителе и тексте вложений) и операторы: от:имя_или_адрес, кому:…, тема:…, вложение:имя_или_вид (pdf, таблица, документ, картинка — и фотографии, вставленные в текст письма), папка:…, после:ГГГГ-ММ-ДД, до:ГГГГ-ММ-ДД; фраза в кавычках ищется целиком. Понимает и обычную фразу: «письма от Иванова про ремонт за октябрь». Возвращает письма, свежие первыми: message_id, conversation_id, дата, от кого, тема, папка, отрывок. Черновики и «Удалённые» — только с include_drafts_and_deleted.",
+        description: "Поиск по локальной копии почтового ящика. Запрос — слова (все обязательны, ищутся в теме, тексте, отправителе и тексте вложений — и в тексте, распознанном на фотографиях из текста письма) и операторы: от:имя_или_адрес, кому:…, тема:…, вложение:имя_или_вид (pdf, таблица, документ, картинка — и фотографии, вставленные в текст письма), папка:…, после:ГГГГ-ММ-ДД, до:ГГГГ-ММ-ДД; фраза в кавычках ищется целиком. Понимает и обычную фразу: «письма от Иванова про ремонт за октябрь». Возвращает письма, свежие первыми: message_id, conversation_id, дата, от кого, тема, папка, отрывок. Черновики и «Удалённые» — только с include_drafts_and_deleted.",
         schema: || {
             json!({
                 "type": "object",
@@ -87,7 +93,7 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
         group: Group::Mail,
         read_only: true,
         title: "Беседа целиком",
-        description: "Все письма беседы по conversation_id (из search_mail), от старых к новым: шапка, видимый текст без цитируемой истории, вложения с attachment_id. Картинки, вставленные в текст письма, — в том же списке вложений (kind: image, inline: true), а в тексте на их месте метка «[image: имя, attachment_id=N]». Таблицы из текста письма идут таблицей Markdown, ссылки на файлы в облаке — списком cloud_links; картинки, которые письмо берёт из интернета, здесь только считаются (external_images_total), их адреса — в get_message. Подробности — в описании get_message.",
+        description: "Все письма беседы по conversation_id (из search_mail), от старых к новым: шапка, видимый текст без цитируемой истории, вложения с attachment_id. Картинки, вставленные в текст письма, — в том же списке вложений (kind: image, inline: true), а в тексте на их месте метка «[image: имя, attachment_id=N]». Таблицы из текста письма идут таблицей Markdown, ссылки на файлы в облаке — списком cloud_links; картинки, которые письмо берёт из интернета, здесь только считаются (external_images_total), их адреса — в get_message. У письма о встрече (приглашение, отмена, ответ участника) — объект meeting: что, когда, где, кто зовёт. Подробности — в описании get_message.",
         schema: || {
             json!({
                 "type": "object",
@@ -104,7 +110,7 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
         group: Group::Mail,
         read_only: true,
         title: "Одно письмо",
-        description: "Письмо по message_id: шапка, текст, вложения с attachment_id. У вложения kind — image (картинка), message (вложенное письмо) или file — и inline: true, если это картинка, вставленная в текст письма; в тексте на её месте метка «[image: имя, attachment_id=N]». Увидеть картинку — get_attachment_pages, прочитать текст на ней — get_attachment, получить файлом — export_attachment. Логотипы и значки подписи помечены signature: true и меток в тексте не получают (with_signature_images — ставить метки и им). Картинки цитируемой переписки не перечисляются, только считаются (quoted_inline_images): они есть у исходных писем беседы. with_quoted_history — текст вместе с цитируемой перепиской, а её картинки — в списке с quoted: true; with_attachment_text — добавить уже извлечённый текст вложений (без скачивания). Таблица из текста письма (вставка из Excel) идёт таблицей Markdown: «| ячейка | ячейка |», первая строка — заголовок. external_images — картинки, которые письмо берёт из интернета (url, alt; pixel: true — невидимая точка, по которой отправитель узнаёт, что письмо открыли): они не скачаны, и открывать их адреса не нужно — отправитель узнает о прочтении; в списке до 30 адресов, если их больше — external_images_total. cloud_links — ссылки на файлы в облаке (service: onedrive, sharepoint, yandex_disk, google_drive, mailru_cloud, dropbox; url; name — название из текста ссылки): сами файлы не скачаны.",
+        description: "Письмо по message_id: шапка, текст, вложения с attachment_id. У вложения kind — image (картинка), message (вложенное письмо) или file — и inline: true, если это картинка, вставленная в текст письма; в тексте на её месте метка «[image: имя, attachment_id=N]». Увидеть картинку — get_attachment_pages, прочитать текст на ней — get_attachment, получить файлом — export_attachment. Логотипы и значки подписи помечены signature: true и меток в тексте не получают (with_signature_images — ставить метки и им). Картинки цитируемой переписки не перечисляются, только считаются (quoted_inline_images): они есть у исходных писем беседы. with_quoted_history — текст вместе с цитируемой перепиской, а её картинки — в списке с quoted: true; with_attachment_text — добавить уже извлечённый текст вложений (без скачивания). Таблица из текста письма (вставка из Excel) идёт таблицей Markdown: «| ячейка | ячейка |», первая строка — заголовок. external_images — картинки, которые письмо берёт из интернета (url, alt; pixel: true — невидимая точка, по которой отправитель узнаёт, что письмо открыли): они не скачаны, и открывать их адреса не нужно — отправитель узнает о прочтении; в списке до 30 адресов, если их больше — external_images_total. cloud_links — ссылки на файлы в облаке (service: onedrive, sharepoint, yandex_disk, google_drive, mailru_cloud, dropbox; url; name — название из текста ссылки): сами файлы не скачаны. Вложенное письмо (kind: message) читай через get_attachment: он отдаёт его шапку, текст и его вложения со своими attachment_id. У письма о встрече — объект meeting: type (request — приглашение, cancellation — отмена, response — ответ участника), start, end, all_day, location, organizer, recurrence (повторение словами), required_attendees и optional_attendees (кого позвали: получатели письма), my_response (свой ответ: Accept, Tentative, Decline, NoResponseReceived), sender_response (у ответа участника — что он ответил), out_of_date: true — приглашение устарело (встречу позже изменили или отменили), event_id — событие в календаре для get_event (ответы участников, описание).",
         schema: || {
             json!({
                 "type": "object",
@@ -131,7 +137,7 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
         group: Group::Attachments,
         read_only: true,
         title: "Вложение: текст и файл",
-        description: "Вложение по attachment_id (из get_message или get_conversation; годится и картинка из текста письма — метка «[image: …, attachment_id=N]»): текст (PDF, Word, Excel, текстовые файлы) и путь к файлу на этом компьютере. Сканы читаются тоже: страницы PDF без текстового слоя и картинки (JPG, PNG, TIFF, BMP) распознаются на этом компьютере (GIF и WebP — нет, их показывает get_attachment_pages), text_source говорит, откуда текст (extracted, ocr, mixed, none), а распознанный текст может содержать ошибки — особенно в числах, таблицах и под печатями. У PDF и картинок текст идёт по страницам, перед каждой строка «--- стр. N ---»; длинный файл читай частями через pages. Если файла ещё нет на диске, он скачивается с почтового сервера (download: false — не скачивать). Файл по пути path можно читать своими средствами; менять и удалять его нельзя — это кэш AIOWA.",
+        description: "Вложение по attachment_id (из get_message или get_conversation; годится и картинка из текста письма — метка «[image: …, attachment_id=N]»): текст (PDF, Word, Excel, текстовые файлы) и путь к файлу на этом компьютере. Сканы читаются тоже: страницы PDF без текстового слоя и картинки (JPG, PNG, TIFF, BMP) распознаются на этом компьютере (GIF и WebP — нет, их показывает get_attachment_pages), text_source говорит, откуда текст (extracted, ocr, mixed, none), а распознанный текст может содержать ошибки — особенно в числах, таблицах и под печатями. У PDF и картинок текст идёт по страницам, перед каждой строка «--- стр. N ---»; длинный файл читай частями через pages. Если файла ещё нет на диске, он скачивается с почтового сервера (download: false — не скачивать). Вложенное письмо (kind: message, файл .eml) отдаётся как письмо: message — шапка (from, to, cc, date, subject) и его собственные вложения со своими attachment_id, text — текст письма с метками картинок и таблицами, text_source: message. С этими attachment_id работают get_attachment, get_attachment_pages и export_attachment; письмо внутри вложенного письма читается так же (вложения вынимаются до 4-го уровня вложенности). Письма Outlook (.msg) не разбираются: у них остаётся файл по path. Файл по пути path можно читать своими средствами; менять и удалять его нельзя — это кэш AIOWA.",
         schema: || {
             json!({
                 "type": "object",
@@ -507,7 +513,7 @@ fn reading_of(ctx: &Ctx, h: &MessageHead, opts: &MessageOpts, signatures: &mut i
             let source = if opts.full { nonblank(b.full).or(nonblank(b.unique)) } else { nonblank(b.unique).or(nonblank(b.full)) };
             match (b.body_type, source) {
                 (BodyType::Html, Some(html)) => {
-                    let options = inline::Options { with_quoted: opts.full, signature_marks: opts.signature_marks };
+                    let options = inline::Options { with_quoted: opts.full, signature_marks: opts.signature_marks, keep_data_images: false };
                     inline::read_html(store, ctx.account, h.item_pk, h.from_email.as_deref(), &html, rows, options, signatures)
                 }
                 (BodyType::Text, Some(t)) => inline::read_plain(t, rows),
@@ -613,7 +619,92 @@ fn message_json(ctx: &Ctx, h: &MessageHead, own: &[String], tz: &TimeZone, opts:
     if let Some(class) = h.item_class.as_deref().filter(|c| !c.eq_ignore_ascii_case("IPM.Note")) {
         out.push(("kind", json!(class)));
     }
+    if is_meeting_letter(h)
+        && let Some((info, _)) = db(store.item_meeting(h.item_pk))?
+    {
+        out.push(("meeting", meeting_json(ctx, &info, list(1), list(2), tz)));
+    }
     Ok(compact(out))
+}
+
+/// Письмо о встрече: приглашение, отмена или ответ участника (`IPM.Schedule.Meeting.*`).
+fn is_meeting_letter(h: &MessageHead) -> bool {
+    h.item_class.as_deref().is_some_and(|c| MeetingMessageKind::from_item_class(c) != MeetingMessageKind::Other)
+}
+
+/// Встреча из письма-приглашения, отмены или ответа участника: что, когда, где, кто зовёт, свой
+/// ответ. Участники приглашения — получатели письма: `to` — обязательные, `cc` — необязательные
+/// (у ответа участника их нет: он пишет организатору). `event_id` — событие в кэше календаря.
+fn meeting_json(ctx: &Ctx, info: &MeetingRequestInfo, to: Vec<Value>, cc: Vec<Value>, tz: &TimeZone) -> Value {
+    let flag = |on: bool| if on { json!(true) } else { Value::Null };
+    let mut out = vec![
+        ("type", json!(info.kind.key())),
+        ("start", json!(info.start.map(|t| iso(t, tz)))),
+        ("end", json!(info.end.map(|t| iso(t, tz)))),
+        ("all_day", flag(info.is_all_day)),
+        ("location", json!(info.location)),
+        ("organizer", json!(info.organizer.as_ref().and_then(|p| who(p.name.as_deref(), p.email.as_deref())))),
+        ("recurrence", json!(info.recurrence_text)),
+    ];
+    if info.kind == MeetingMessageKind::Response {
+        out.push(("sender_response", json!(info.response_type_of_sender.map(ResponseType::as_str))));
+    } else {
+        out.push(("required_attendees", Value::Array(to)));
+        out.push(("optional_attendees", Value::Array(cc)));
+        if info.my_response != ResponseType::Unknown {
+            out.push(("my_response", json!(info.my_response.as_str())));
+        }
+    }
+    out.push(("out_of_date", flag(info.is_out_of_date)));
+    out.push(("event_id", json!(crate::calendar_write::linked_event(&ctx.store, ctx.account, info))));
+    compact(out)
+}
+
+/// Сведения о встрече у писем о встречах — с сервера: у письма их ещё нет в базе или они старше
+/// `fresh_ms` (`None` — годятся любые). Сбой сети чтение письма не срывает: остаётся то, что есть;
+/// возвращается предупреждение для агента.
+async fn load_meetings(core: &Core, heads: &[MessageHead], fresh_ms: Option<i64>) -> Option<String> {
+    let store = &core.state.store;
+    let now = crate::now_ms();
+    let stale = |pk: i64| match store.item_meeting(pk) {
+        Ok(Some((_, at))) => fresh_ms.is_some_and(|fresh| now - at > fresh),
+        _ => true,
+    };
+    let wanted: Vec<i64> = heads.iter().filter(|h| is_meeting_letter(h)).map(|h| h.item_pk).filter(|pk| stale(*pk)).take(MEETINGS_PER_CALL).collect();
+    if wanted.is_empty() {
+        return None;
+    }
+    let _net = core.net();
+    let failed = |e: String| Some(format!("Сведения о встрече не получены с сервера ({e}): показано то, что было в базе"));
+    let transport = match core.sync.transport().await {
+        Ok(t) => t,
+        Err(e) => {
+            warn!(error = %e, "MCP: сведения о встрече не загружены — нет входа на сервер");
+            return failed(e.to_string());
+        }
+    };
+    for pk in wanted {
+        let Ok(Some(item)) = store.item_ref(pk) else { continue };
+        match tokio::time::timeout(MEETING_TIMEOUT, transport.get_meeting_request(&item.id)).await {
+            Ok(Ok(info)) => {
+                if let Err(e) = store.save_item_meeting(pk, &info) {
+                    warn!(item_pk = pk, error = %e, "MCP: сведения о встрече не записаны в базу");
+                }
+            }
+            // Письма на сервере уже нет или оно не о встрече: остальным это не мешает.
+            Ok(Err(e)) if e.is_item_failure() => warn!(item_pk = pk, error = %e, "MCP: сервер не отдал сведения о встрече"),
+            Ok(Err(e)) => {
+                warn!(item_pk = pk, error = %e, "MCP: сведения о встрече не загружены");
+                core.sync.invalidate_on(&e).await;
+                return failed(crate::ondemand::describe_transport(&e));
+            }
+            Err(_) => {
+                warn!(item_pk = pk, "MCP: сведения о встрече не уложились в таймаут");
+                return failed(crate::ondemand::timed_out(MEETING_TIMEOUT));
+            }
+        }
+    }
+    None
 }
 
 /// Тела писем, которых ещё нет в базе, — с сервера; первая неудача останавливает догрузку.
@@ -708,6 +799,8 @@ async fn get_conversation(core: &Core, args: &Value) -> ToolResult {
         return Err(ToolError::not_found(format!("Беседы {conversation_pk} нет в локальной базе")));
     }
     let warning = load_bodies(core, &heads).await;
+    // Сведения о встречах — только у писем, у которых их ещё нет: свежие спрашивает get_message.
+    let warning = load_meetings(core, &heads, None).await.or(warning);
     blocking(move || {
         // После догрузки у писем появились тела и получатели: шапки перечитываются. От старых к новым.
         let mut heads = db(ctx.store.conversation_messages(ctx.account, conversation_pk))?;
@@ -744,6 +837,8 @@ async fn get_message(core: &Core, args: &Value) -> ToolResult {
         blocking(move || ctx.head(item_pk)).await?
     };
     let warning = load_bodies(core, std::slice::from_ref(&head)).await;
+    // Свой ответ и признак «устарело» у приглашения меняются: старые сведения перечитываются.
+    let warning = load_meetings(core, std::slice::from_ref(&head), Some(CALENDAR_FRESH_MS)).await.or(warning);
     blocking(move || {
         let head = ctx.head(item_pk)?;
         let own = ctx.own_addresses();
@@ -834,12 +929,24 @@ async fn get_attachment(core: &Core, args: &Value) -> ToolResult {
         })
         .await?
     };
+    // Вложенное письмо читается как письмо: шапка, текст, свои вложения — каждое со своим номером
+    // (при первом чтении они вынимаются из файла письма в кэш).
+    let nested = match path.clone() {
+        Some(file) if inline::kind_of(row.name.as_deref(), row.content_type.as_deref()) == "message" => {
+            let (ctx, row) = (ctx.clone(), row.clone());
+            let lock = core.ocr_locks.get(attachment_pk);
+            let _busy = lock.lock().await;
+            Some(blocking(move || Ok(crate::nested::read(&ctx.store, ctx.account, &row, &file))).await?)
+        }
+        _ => None,
+    };
     blocking(move || {
         // После скачивания и распознавания у вложения мог появиться текст.
         let row = db(ctx.store.attachment_of_account(ctx.account, attachment_pk))?.ok_or_else(missing)?;
         let mut out = vec![
             ("attachment_id", json!(attachment_pk)),
             ("message_id", json!(row.item_pk)),
+            ("parent_attachment_id", json!(row.parent_pk)),
             ("name", json!(row.name)),
             ("kind", json!(inline::kind_of(row.name.as_deref(), row.content_type.as_deref()))),
             ("content_type", json!(row.content_type)),
@@ -851,6 +958,30 @@ async fn get_attachment(core: &Core, args: &Value) -> ToolResult {
         }
         if crate::ondemand::is_unsafe_to_open(row.name.as_deref()) {
             out.push(("warning_unsafe", json!("Исполняемый файл или сценарий: не запускать")));
+        }
+        match nested {
+            Some(Ok(letter)) => {
+                let full = &letter.reading.text;
+                out.push(("message", nested_json(&letter, &TimeZone::system())));
+                out.push(("text_source", json!("message")));
+                if full.is_empty() {
+                    out.push(("text_note", json!("Текста во вложенном письме нет")));
+                } else if max_chars > 0 {
+                    let (text, cut) = clip(full, max_chars);
+                    out.push(("text", json!(text)));
+                    if cut {
+                        out.push(("text_truncated", json!(true)));
+                        out.push(("text_chars_total", json!(full.chars().count())));
+                    }
+                }
+                if let Some(w) = warning {
+                    out.push(("warning", json!(w)));
+                }
+                return Ok(ToolOutput { value: compact(out), items: 1 });
+            }
+            // Не разобралось (например, письмо Outlook .msg): причина и то, что есть без разбора.
+            Some(Err(why)) => out.push(("message_note", json!(why))),
+            None => {}
         }
         let no_text = if path.is_some() { "Текст из файла не извлечён (вид файла не поддерживается или текста в нём нет): читайте файл по path" } else { "Текста нет: файл ещё не скачан" };
         match paged {
@@ -897,6 +1028,55 @@ async fn get_attachment(core: &Core, args: &Value) -> ToolResult {
         Ok(ToolOutput { value: compact(out), items: 1 })
     })
     .await
+}
+
+/// Вложенное письмо для агента: шапка и его собственные вложения с номерами.
+fn nested_json(letter: &crate::nested::Nested, tz: &TimeZone) -> Value {
+    let people = |list: &[aiowa_extract::MessagePerson]| -> Vec<Value> { list.iter().filter_map(|p| who(p.name.as_deref(), p.email.as_deref())).map(Value::String).collect() };
+    let reading = &letter.reading;
+    let attachments: Vec<Value> = reading
+        .listed
+        .iter()
+        .map(|l| {
+            let a = &l.row;
+            compact(vec![
+                ("attachment_id", json!(a.attachment_pk)),
+                ("name", json!(a.name)),
+                ("kind", json!(l.kind)),
+                ("inline", json!(l.inline)),
+                ("size", json!(a.size)),
+                ("content_type", json!(a.content_type)),
+                ("signature", if l.signature { json!(true) } else { Value::Null }),
+                ("text_chars", if a.text_state == TEXT_OK && a.text_len > 0 { json!(a.text_len) } else { Value::Null }),
+            ])
+        })
+        .collect();
+    let note = if letter.too_deep {
+        Some(format!("Письмо вложено глубже {} уровней: его вложения ({}) не вынуты, читайте файл письма по path", crate::nested::DEPTH_MAX, letter.parts))
+    } else if letter.left > 0 {
+        Some(format!("Вложений в письме {}, вынуть не удалось {}: они остались в файле письма (path)", letter.parts, letter.left))
+    } else {
+        None
+    };
+    let mut from = people(&letter.from);
+    let mut out = vec![
+        ("from", if from.is_empty() { Value::Null } else { from.remove(0) }),
+        ("to", Value::Array(people(&letter.to))),
+        ("cc", Value::Array(people(&letter.cc))),
+        ("date", json!(letter.date_ms.and_then(|ms| iso_ms(ms, tz)))),
+        ("subject", json!(letter.subject)),
+        ("depth", json!(letter.depth)),
+        ("attachments", Value::Array(attachments)),
+        ("attachments_note", json!(note)),
+    ];
+    if reading.external_total > 0 {
+        out.push(("external_images_total", json!(reading.external_total)));
+    }
+    if reading.cloud_total > reading.cloud_links.len() {
+        out.push(("cloud_links_total", json!(reading.cloud_total)));
+    }
+    out.push(("cloud_links", Value::Array(reading.cloud_links.iter().map(|l| compact(vec![("service", json!(l.service)), ("url", json!(l.url)), ("name", json!(l.name))])).collect())));
+    compact(out)
 }
 
 // --- календарь -------------------------------------------------------------------------------

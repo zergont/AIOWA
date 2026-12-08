@@ -7,6 +7,9 @@
 //! разбирало (`attachments.ocr_at`).
 
 use crate::{fts_delete, fts_insert, now_ms, Result, Store, TEXT_OK};
+
+// Порог встроенной картинки записан в `OCR_QUEUE` числом.
+const _: () = assert!(crate::SIGNATURE_IMAGE_BYTES == 10240);
 use aiowa_core::AccountId;
 use rusqlite::{params, OptionalExtension};
 
@@ -16,11 +19,13 @@ pub const PAGE_EXTRACTED: i64 = 1;
 pub const PAGE_OCR: i64 = 2;
 
 /// Что берёт фоновая очередь распознавания: скачанные вложения неудалённых писем не старше `?2`,
-/// не встроенные в текст письма, PDF и картинки (по расширению имени или по типу, как
-/// `aiowa_ocr::source_kind`), которых очередь ещё не разбирала. `LIKE` в SQLite не различает регистр
-/// латиницы, а в расширениях и типах другой нет.
+/// PDF и картинки (по расширению имени или по типу, как `aiowa_ocr::source_kind`), которых очередь
+/// ещё не разбирала. Встроенные в текст письма (схема v22) — только не мельче
+/// `SIGNATURE_IMAGE_BYTES`: мельче — значки и логотипы подписи, их в письмах сотни. Фотография это
+/// или логотип покрупнее, решает уже разбор (`Store::is_inline_photo`). `LIKE` в SQLite не различает
+/// регистр латиницы, а в расширениях и типах другой нет.
 const OCR_QUEUE: &str = "FROM attachments a JOIN items i ON i.item_pk = a.item_pk
-    WHERE i.account_id = ?1 AND i.deleted = 0 AND a.is_inline = 0 AND a.local_path IS NOT NULL AND a.ocr_at IS NULL
+    WHERE i.account_id = ?1 AND i.deleted = 0 AND (a.is_inline = 0 OR a.size >= 10240) AND a.local_path IS NOT NULL AND a.ocr_at IS NULL
       AND COALESCE(i.received_at, i.sent_at, 0) >= ?2
       AND (a.name LIKE '%.pdf' OR a.name LIKE '%.jpg' OR a.name LIKE '%.jpeg' OR a.name LIKE '%.jpe' OR a.name LIKE '%.png'
         OR a.name LIKE '%.tif' OR a.name LIKE '%.tiff' OR a.name LIKE '%.bmp'
@@ -206,6 +211,7 @@ mod tests {
             file("photo", "фото.jpeg", None, false),
             file("typed", "без расширения", Some("image/png; name=x"), false),
             file("logo", "logo.png", Some("image/png"), true),
+            file("shot", "image005.png", Some("image/png"), true),
             file("doc", "договор.docx", None, false),
             file("later", "не скачан.pdf", Some("application/pdf"), false),
         ];
@@ -218,14 +224,18 @@ mod tests {
         for (subject, id) in [("свежее", "pdf"), ("свежее", "photo"), ("свежее", "typed"), ("свежее", "logo"), ("свежее", "doc"), ("старое", "old")] {
             store.save_attachment(&pk_of(subject, id).todo(), b"file", None, crate::AttachmentText::Unsupported).unwrap();
         }
+        // Снимок экрана в тексте письма — не мельче порога подписи.
+        store.save_attachment(&pk_of("свежее", "shot").todo(), &vec![0u8; crate::SIGNATURE_IMAGE_BYTES as usize], None, crate::AttachmentText::Unsupported).unwrap();
         let since: i64 = "2026-06-01T00:00:00Z".parse::<jiff::Timestamp>().unwrap().as_millisecond();
-        let (pdf, photo, typed) = (pk_of("свежее", "pdf").attachment_pk, pk_of("свежее", "photo").attachment_pk, pk_of("свежее", "typed").attachment_pk);
-        // В очереди — скачанные PDF и картинки свежего письма: не встроенная картинка, не документ
-        // Word, не файл, которого нет на диске, и не вложение старого письма.
+        let (pdf, photo, typed, shot) = (pk_of("свежее", "pdf").attachment_pk, pk_of("свежее", "photo").attachment_pk, pk_of("свежее", "typed").attachment_pk, pk_of("свежее", "shot").attachment_pk);
+        // В очереди — скачанные PDF и картинки свежего письма, и картинка из его текста не мельче
+        // порога подписи: не мелкий логотип, не документ Word, не файл, которого нет на диске, и не
+        // вложение старого письма.
         let mut queue = store.ocr_queue(acc, since).unwrap();
         queue.sort_unstable();
-        assert_eq!(queue, [pdf, photo, typed]);
-        assert_eq!(store.ocr_queue_stats(acc, since).unwrap(), (3, 0));
+        assert_eq!(queue, [pdf, photo, typed, shot]);
+        assert_eq!(store.ocr_queue_stats(acc, since).unwrap(), (4, 0));
+        store.mark_ocr_done(shot).unwrap();
         // Срок шире — попадает и старое письмо, после свежего.
         let wide = store.ocr_queue(acc, 0).unwrap();
         assert_eq!((wide.len(), wide.last().copied()), (4, Some(pk_of("старое", "old").attachment_pk)));

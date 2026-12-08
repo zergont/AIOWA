@@ -2,6 +2,11 @@
 //! распознаёт сканы в скачанных вложениях недавних писем, и письмо находится поиском по словам из
 //! скана — у агента (`search_mail`) и в окне — без того, чтобы агент сначала открыл вложение.
 //!
+//! Картинки, вставленные в текст письма (фотографии, снимки экрана), очередь читает тоже — те же,
+//! что считаются содержанием письма у агента и в поиске `вложение:картинка`: не логотипы подписи и
+//! не картинки цитируемой переписки (`Store::is_inline_photo`). Их текст идёт в поиск вместе с
+//! текстом файлов (схема v22).
+//!
 //! Берутся только файлы, которые уже лежат на диске: ради распознавания ничего не скачивается.
 //! Распознавание то же, что по запросу агента (`pages::paged_text`), локальное. Что очередь
 //! разобрала, отмечено в базе (`attachments.ocr_at`): к файлу, в котором распознавать нечего, она
@@ -74,7 +79,7 @@ pub(crate) enum Outcome {
     Recognized(usize),
     /// Распознавать нечего: текст есть на каждой странице или на картинке его нет.
     Nothing,
-    /// Не PDF и не картинка, значок или слишком большой файл.
+    /// Не PDF и не картинка, значок, логотип подписи или слишком большой файл.
     Skipped,
     /// Файла нет на диске: отметка не ставится, очередь заглянет в следующий проход.
     NoFile,
@@ -95,9 +100,22 @@ pub(crate) fn process(store: &Store, row: &AttachmentRow, min_chars: usize) -> O
         outcome
     };
     let Some(kind) = aiowa_ocr::source_kind(row.name.as_deref(), row.content_type.as_deref()) else { return done(Outcome::Skipped) };
+    // Картинка из текста письма: читается содержание письма (фотография, снимок экрана), а не
+    // логотип подписи и не картинка цитаты. Порог размера у неё свой — он в отборе очереди.
+    let in_text = row.is_inline && kind == SourceKind::Image;
+    if in_text {
+        match store.is_inline_photo(pk) {
+            Ok(true) => {}
+            Ok(false) => return done(Outcome::Skipped),
+            Err(e) => {
+                warn!(attachment_pk = pk, error = %e, "фоновое распознавание: картинка из текста письма не проверена");
+                return Outcome::NoFile;
+            }
+        }
+    }
     let Some(path) = row.local_path.as_deref().filter(|p| p.is_file()) else { return Outcome::NoFile };
     let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    if size == 0 || size > MAX_BYTES || (kind == SourceKind::Image && size < IMAGE_MIN_BYTES) {
+    if size == 0 || size > MAX_BYTES || (kind == SourceKind::Image && !in_text && size < IMAGE_MIN_BYTES) {
         return done(Outcome::Skipped);
     }
     // PDF, который по страницам ещё никто не читал. Текст есть на каждой странице — распознавать
@@ -245,6 +263,12 @@ mod tests {
     /// База с одним свежим письмом: его вложения названы как в `files` и получают их содержимое
     /// (пустое содержимое — файл не скачан).
     fn store_with(tag: &str, files: &[(&str, Vec<u8>)]) -> (Arc<Store>, AccountId, Vec<AttachmentRow>) {
+        let files: Vec<(&str, Vec<u8>, Option<&str>)> = files.iter().map(|(name, bytes)| (*name, bytes.clone(), None)).collect();
+        store_of(tag, "<p>См. вложение.</p>", &files)
+    }
+
+    /// То же с заданным текстом письма; вложение с `Content-ID` — картинка, встроенная в текст.
+    fn store_of(tag: &str, body: &str, files: &[(&str, Vec<u8>, Option<&str>)]) -> (Arc<Store>, AccountId, Vec<AttachmentRow>) {
         let dir = std::env::temp_dir().join(format!("aiowa-ocr-queue-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = Arc::new(Store::open(dir.join("mail.db")).unwrap());
@@ -281,12 +305,16 @@ mod tests {
             cc: vec![],
             bcc: vec![],
             reply_to: vec![],
-            body: Some(MessageBody { body_type: BodyType::Html, unique_body: Some("<p>См. вложение.</p>".into()), full_body: None, is_truncated: false }),
-            attachments: files.iter().enumerate().map(|(i, (name, _))| AttachmentMeta { id: format!("att-{i}"), name: Some((*name).into()), content_type: None, size: Some(100), is_inline: false, content_id: None }).collect(),
+            body: Some(MessageBody { body_type: BodyType::Html, unique_body: Some(body.into()), full_body: None, is_truncated: false }),
+            attachments: files
+                .iter()
+                .enumerate()
+                .map(|(i, (name, _, cid))| AttachmentMeta { id: format!("att-{i}"), name: Some((*name).into()), content_type: cid.map(|_| "image/jpeg".into()), size: Some(100), is_inline: cid.is_some(), content_id: cid.map(String::from) })
+                .collect(),
         };
         store.store_full_messages(acc, folder_pk, &[message]).unwrap();
         let item_pk = store.search(acc, "уведомление", 5).unwrap()[0].item_pk;
-        for (row, (_, bytes)) in store.attachments_of_item(item_pk).unwrap().iter().zip(files) {
+        for (row, (_, bytes, _)) in store.attachments_of_item(item_pk).unwrap().iter().zip(files) {
             if !bytes.is_empty() {
                 store.save_attachment(&row.todo(), bytes, None, aiowa_store::AttachmentText::Unsupported).unwrap();
             }
@@ -333,6 +361,38 @@ mod tests {
         assert_eq!(store.ocr_queue_stats(acc, 0).unwrap(), (0, 1));
         // Повторный разбор ничего не распознаёт заново.
         assert_eq!(process(&store, &rows[0], 50), Outcome::Nothing);
+    }
+
+    /// Картинка из текста письма: фотография читается, и письмо находится по надписи на ней;
+    /// картинка цитируемой переписки и мелкий логотип — нет.
+    #[test]
+    fn photo_in_the_letter_text_is_read_and_found() {
+        let Ok(shot) = aiowa_ocr::Pictures::open(SourceKind::Pdf, &text_pdf(&["PHOTO LABEL 2025"])).and_then(|pages| pages.jpeg(1, 150, 1600, 85)) else {
+            eprintln!("картинку страницы не получить, тест пропущен");
+            return;
+        };
+        assert!(shot.jpeg.len() as i64 >= aiowa_store::SIGNATURE_IMAGE_BYTES);
+        let files = [("image001.jpg", shot.jpeg.clone(), Some("shot@x")), ("image002.jpg", shot.jpeg.clone(), Some("quoted@x")), ("image003.jpg", vec![7u8; 500], Some("logo@x"))];
+        let (store, acc, rows) = store_of("in-text", "<p>Шильдик:</p><img src=\"cid:shot@x\"><p>С уважением</p><img src=\"cid:logo@x\">", &files);
+        // В очереди — картинки не мельче порога подписи: фотография и картинка цитаты.
+        let mut queue = store.ocr_queue(acc, 0).unwrap();
+        queue.sort_unstable();
+        assert_eq!(queue, [rows[0].attachment_pk, rows[1].attachment_pk]);
+        // Текст письма на картинку не ссылается — это цитата: не читается и в очередь не возвращается.
+        assert_eq!(process(&store, &rows[1], 50), Outcome::Skipped);
+        assert_eq!(store.ocr_queue(acc, 0).unwrap(), [rows[0].attachment_pk]);
+        assert!(store.search(acc, "label", 5).unwrap().is_empty());
+        let outcome = process(&store, &rows[0], 50);
+        if aiowa_ocr::language().is_err() {
+            assert_eq!(outcome, Outcome::Unavailable);
+            return;
+        }
+        assert_eq!(outcome, Outcome::Recognized(1));
+        let hits = store.search(acc, "label", 5).unwrap();
+        assert_eq!(hits.len(), 1, "письмо находится по надписи на фотографии из его текста");
+        assert_eq!(hits[0].attachment_name.as_deref(), Some("image001.jpg"));
+        assert!(store.ocr_queue(acc, 0).unwrap().is_empty());
+        assert!(store.search(acc, "image001", 5).unwrap().is_empty(), "имя картинки не ищется");
     }
 
     #[test]
@@ -393,12 +453,13 @@ mod tests {
         let months: u32 = var("AIOWA_LIVE_MONTHS").and_then(|v| v.parse().ok()).unwrap_or(MONTHS);
         let limit: usize = var("AIOWA_LIVE_LIMIT").and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
         let store = Store::open(&db).unwrap();
-        let acc = store.account(&host, &user).unwrap();
+        // Как при запуске приложения: логин в базе может быть записан короче, чем в переменной.
+        let acc = store.resolve_account(&host, &user).unwrap();
         let since = since_ms(months, now_ms());
         let queue = store.ocr_queue(acc, since).unwrap();
         println!("до прохода: в очереди {}, распознано вложений {}, язык {:?}", queue.len(), store.ocr_queue_stats(acc, since).unwrap().1, aiowa_ocr::language().ok());
         let started = Instant::now();
-        let (mut pdf, mut image) = (Tally::default(), Tally::default());
+        let (mut pdf, mut image, mut in_text) = (Tally::default(), Tally::default(), Tally::default());
         let (mut slowest, mut work) = (Duration::ZERO, Duration::ZERO);
         for pk in queue.into_iter().take(limit) {
             let Some(row) = store.attachment(pk).unwrap() else { continue };
@@ -407,6 +468,7 @@ mod tests {
             slowest = slowest.max(step.elapsed());
             work += step.elapsed();
             match aiowa_ocr::source_kind(row.name.as_deref(), row.content_type.as_deref()) {
+                Some(SourceKind::Image) if row.is_inline => in_text.add(outcome),
                 Some(SourceKind::Image) => image.add(outcome),
                 _ => pdf.add(outcome),
             }
@@ -417,7 +479,8 @@ mod tests {
         }
         println!("PDF: {pdf:?}");
         println!("картинки: {image:?}");
-        let pages = pdf.pages + image.pages;
+        println!("картинки из текста писем: {in_text:?}");
+        let pages = pdf.pages + image.pages + in_text.pages;
         println!("время: всего {} с, работа {} с, самое долгое вложение {} мс, на страницу {} мс", started.elapsed().as_secs(), work.as_secs(), slowest.as_millis(), if pages > 0 { work.as_millis() / pages as u128 } else { 0 });
         let (waiting, recognized) = store.ocr_queue_stats(acc, since).unwrap();
         println!("после прохода: в очереди {waiting}, распознано вложений {recognized}");

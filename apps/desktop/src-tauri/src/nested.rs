@@ -1,0 +1,329 @@
+//! Вложенные письма для агента (MCP, docs/obkatka.md п. 53, этап 3). Письмо, пересланное «как
+//! вложение», агент читает как письмо: шапка, текст и его собственные вложения — каждое со своим
+//! `attachment_id`, с которым работают те же инструменты, что с любым вложением.
+//!
+//! Вложение вложенного письма на сервере отдельно не лежит: оно внутри файла письма-родителя.
+//! Когда агент читает вложенное письмо, его вложения вынимаются в кэш и получают строки в базе
+//! (`Store::save_nested_attachment`, схема v22). В списке вложений самого письма их нет, окно их
+//! не видит; имя и текст такого вложения идут в поиск, как у любого файла письма. Письмо внутри
+//! вложенного письма — такое же вложение `kind: message` и читается тем же способом; вложения писем
+//! глубже `DEPTH_MAX` не вынимаются.
+//!
+//! Разбирается письмо в MIME (`.eml`, `message/rfc822`). Формат Outlook `.msg` не разбирается.
+
+use crate::inline::{self, Reading};
+use crate::ondemand::OnDemand;
+use crate::sync::SyncState;
+use crate::{err, AppState, CmdResult};
+use aiowa_ai::mailtext::strip_invisible;
+use aiowa_core::AccountId;
+use aiowa_extract::{Extraction, MessageAttachment, MessagePerson, ParsedMessage};
+use aiowa_store::{AttachmentRow, AttachmentText, Store};
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use tracing::warn;
+
+/// Вложения писем глубже этого не вынимаются (1 — письмо, приложенное к письму ящика).
+pub(crate) const DEPTH_MAX: usize = 4;
+/// Больше этого письмо не разбирается (оно целиком в памяти).
+const MESSAGE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Сколько вложений одного письма вынимается.
+const PARTS_MAX: usize = 100;
+
+/// Вложенное письмо, как его видит агент.
+pub(crate) struct Nested {
+    pub subject: Option<String>,
+    pub from: Vec<MessagePerson>,
+    pub to: Vec<MessagePerson>,
+    pub cc: Vec<MessagePerson>,
+    pub date_ms: Option<i64>,
+    /// Текст с метками картинок и вложения письма — как у письма ящика.
+    pub reading: Reading,
+    /// Глубина вложенности: 1 — письмо приложено к письму ящика.
+    pub depth: usize,
+    /// Вложений в письме всего (вместе с картинками текста).
+    pub parts: usize,
+    /// Вложения не вынуты: письмо лежит глубже `DEPTH_MAX`.
+    pub too_deep: bool,
+    /// Сколько вложений вынуть не удалось или не стали (их больше `PARTS_MAX`).
+    pub left: usize,
+}
+
+/// Глубина вложенности вложения: 1 — вложение письма ящика.
+pub(crate) fn depth(store: &Store, row: &AttachmentRow) -> usize {
+    let mut depth = 1;
+    let mut parent = row.parent_pk;
+    // Предел — от петли, которой быть не должно.
+    while let Some(pk) = parent.filter(|_| depth < 64) {
+        depth += 1;
+        parent = store.attachment(pk).ok().flatten().and_then(|p| p.parent_pk);
+    }
+    depth
+}
+
+fn parse(path: &Path) -> CmdResult<ParsedMessage> {
+    let len = std::fs::metadata(path).map(|m| m.len()).map_err(|_| "Файл вложения недоступен".to_string())?;
+    if len > MESSAGE_MAX_BYTES {
+        return Err("Письмо слишком большое для разбора: читайте файл по path".into());
+    }
+    let bytes = std::fs::read(path).map_err(|_| "Файл вложения недоступен".to_string())?;
+    // Файл Outlook (.msg) — составной документ OLE, а не MIME.
+    if bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0]) {
+        return Err("Письмо в формате Outlook (.msg) не разбирается: читайте файл по path".into());
+    }
+    // Разбор снисходителен и к файлу, который письмом не является: у письма есть хоть что-то из шапки.
+    aiowa_extract::parse_message(&bytes).filter(|m| !(m.from.is_empty() && m.to.is_empty() && m.subject.is_none() && m.date_ms.is_none())).ok_or_else(|| "Вложение не читается как письмо: читайте файл по path".to_string())
+}
+
+/// Вложение `index` письма `parent` — строкой в базе и файлом в кэше, с извлечённым текстом.
+fn materialize(store: &Store, parent: &AttachmentRow, index: usize, part: &MessageAttachment) -> aiowa_store::Result<AttachmentRow> {
+    let text = match aiowa_extract::extract_text(part.name.as_deref(), part.content_type.as_deref(), &part.bytes, aiowa_extract::DEFAULT_MAX_CHARS) {
+        Extraction::Text(t) => AttachmentText::Extracted(t),
+        Extraction::Unsupported => AttachmentText::Unsupported,
+        Extraction::Failed(e) => AttachmentText::Failed(e),
+    };
+    store.save_nested_attachment(parent, index, part.name.as_deref(), part.content_type.as_deref(), part.content_id.as_deref(), part.inline, &part.bytes, text)
+}
+
+/// Прочитать вложенное письмо `row` из файла `path`: шапка, текст с метками картинок, вложения.
+/// Вложения письма при первом чтении вынимаются в кэш; работа блокирующая.
+pub(crate) fn read(store: &Store, account: AccountId, row: &AttachmentRow, path: &Path) -> CmdResult<Nested> {
+    let m = parse(path)?;
+    let depth = depth(store, row);
+    let too_deep = depth > DEPTH_MAX;
+    let mut rows = Vec::new();
+    let mut left = 0;
+    if !too_deep {
+        let known: HashMap<usize, AttachmentRow> = store.attachments_of_parent(row.attachment_pk).map_err(err)?.into_iter().filter_map(|r| r.nested_index().map(|index| (index, r))).collect();
+        for (index, part) in m.attachments.iter().enumerate() {
+            if index >= PARTS_MAX {
+                left += 1;
+                continue;
+            }
+            // Вынутое раньше и лежащее на диске не трогается.
+            if let Some(found) = known.get(&index).filter(|r| r.local_path.as_deref().is_some_and(Path::is_file)) {
+                rows.push(found.clone());
+                continue;
+            }
+            match materialize(store, row, index, part) {
+                Ok(saved) => rows.push(saved),
+                Err(e) => {
+                    warn!(attachment_pk = row.attachment_pk, index, error = %e, "вложение вложенного письма не вынуто");
+                    left += 1;
+                }
+            }
+        }
+    }
+    let mut reading = match (m.html.as_deref(), m.text) {
+        // Отправитель не передаётся: повторы картинок подписи считаются по письмам ящика, а это
+        // письмо в нём не лежит; подписью здесь считается только мелкая картинка.
+        (Some(html), _) => {
+            let options = inline::Options { with_quoted: false, signature_marks: false, keep_data_images: true };
+            inline::read_html(store, account, row.item_pk, None, html, rows, options, &mut inline::Signatures::default())
+        }
+        (None, text) => inline::read_plain(text.unwrap_or_default(), rows),
+    };
+    reading.text = crate::advice::tidy(&strip_invisible(&reading.text));
+    Ok(Nested { subject: m.subject, from: m.from, to: m.to, cc: m.cc, date_ms: m.date_ms, reading, depth, parts: m.attachments.len(), too_deep, left })
+}
+
+/// Файл письма-родителя. Тип будущего назван явно: `ensure_cached` и `restore` зовут друг друга.
+fn parent_file<'a>(state: &'a AppState, sync: &'a SyncState, od: &'a OnDemand, parent_pk: i64) -> Pin<Box<dyn Future<Output = CmdResult<PathBuf>> + Send + 'a>> {
+    Box::pin(crate::ondemand::ensure_cached(state, sync, od, parent_pk))
+}
+
+/// Файл вложения вложенного письма пропал из кэша (вытеснен по квоте): вынуть его из письма-родителя
+/// заново. Родитель при необходимости скачивается с сервера или так же вынимается из своего.
+pub(crate) async fn restore(state: &AppState, sync: &SyncState, od: &OnDemand, row: &AttachmentRow) -> CmdResult<PathBuf> {
+    const GONE: &str = "Этого вложения больше нет во вложенном письме";
+    let (Some(parent_pk), Some(index)) = (row.parent_pk, row.nested_index()) else { return Err(GONE.into()) };
+    let parent = state.store.attachment(parent_pk).map_err(err)?.ok_or_else(|| GONE.to_string())?;
+    let parent_path = parent_file(state, sync, od, parent_pk).await?;
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || -> CmdResult<PathBuf> {
+        let m = parse(&parent_path)?;
+        let part = m.attachments.get(index).ok_or_else(|| GONE.to_string())?;
+        let saved = materialize(&store, &parent, index, part).map_err(err)?;
+        saved.local_path.filter(|p| p.is_file()).ok_or_else(|| GONE.to_string())
+    })
+    .await
+    .map_err(err)?
+}
+
+#[cfg(test)]
+pub(crate) mod testing {
+    /// Письмо с таблицей, картинкой в тексте, файлом и ещё одним письмом внутри (а в том — файл).
+    pub(crate) const OUTER: &str = concat!(
+        "From: Petrov <petrov@example.ru>\r\n",
+        "To: Ivanov <ivanov@example.ru>, Sidorov <sidorov@example.ru>\r\n",
+        "Cc: Office <office@example.ru>\r\n",
+        "Subject: Report for October\r\n",
+        "Date: Mon, 02 Nov 2026 10:15:00 +0300\r\n",
+        "MIME-Version: 1.0\r\n",
+        "Content-Type: multipart/mixed; boundary=\"b1\"\r\n",
+        "\r\n",
+        "--b1\r\n",
+        "Content-Type: text/html; charset=utf-8\r\n",
+        "\r\n",
+        "<p>See the scheme <img src=\"cid:pic@x\"> and the table</p>",
+        "<table><tr><td>Item</td><td>Qty</td></tr><tr><td>Bolt</td><td>12</td></tr></table>",
+        "<img src=\"data:image/png;base64,AAAA\">\r\n",
+        "--b1\r\n",
+        "Content-Type: image/png\r\n",
+        "Content-ID: <pic@x>\r\n",
+        "Content-Disposition: inline\r\n",
+        "Content-Transfer-Encoding: base64\r\n",
+        "\r\n",
+        "iVBORw0KGgo=\r\n",
+        "--b1\r\n",
+        "Content-Type: text/plain; name=\"notes.txt\"\r\n",
+        "Content-Disposition: attachment; filename=\"notes.txt\"\r\n",
+        "\r\n",
+        "Transformer protocol\r\n",
+        "--b1\r\n",
+        "Content-Type: message/rfc822\r\n",
+        "Content-Disposition: attachment\r\n",
+        "\r\n",
+        "From: Sidorov <sidorov@example.ru>\r\n",
+        "To: Petrov <petrov@example.ru>\r\n",
+        "Subject: Inner letter\r\n",
+        "Date: Sun, 01 Nov 2026 09:00:00 +0300\r\n",
+        "MIME-Version: 1.0\r\n",
+        "Content-Type: multipart/mixed; boundary=\"b2\"\r\n",
+        "\r\n",
+        "--b2\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n",
+        "\r\n",
+        "Inner text about the breaker\r\n",
+        "--b2\r\n",
+        "Content-Type: text/plain; name=\"deep.txt\"\r\n",
+        "Content-Disposition: attachment; filename=\"deep.txt\"\r\n",
+        "\r\n",
+        "Deep file about the switchgear\r\n",
+        "--b2--\r\n",
+        "--b1--\r\n",
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::OUTER;
+    use super::*;
+    use aiowa_core::{AttachmentMeta, BodyType, FlagStatus, Folder, FolderId, Importance, ItemId, MessageBody, MessageFull, MessageMeta, Participant};
+
+    fn store_with_eml(tag: &str) -> (Store, AccountId, AttachmentRow) {
+        let dir = std::env::temp_dir().join(format!("aiowa-nested-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(dir.join("mail.db")).unwrap();
+        let acc = store.account("h", "u").unwrap();
+        let inbox = Folder { id: FolderId { id: "I".into(), change_key: None }, parent_id: None, display_name: "Входящие".into(), distinguished: Some("inbox".into()), folder_class: Some("IPF.Note".into()), total_count: 1, unread_count: 0, child_folder_count: 0 };
+        store.upsert_folders(acc, &[inbox]).unwrap();
+        let (folder_pk, _) = store.folder_by_distinguished(acc, "inbox").unwrap().unwrap();
+        let when: jiff::Timestamp = "2026-11-20T08:00:00Z".parse().unwrap();
+        let message = MessageFull {
+            meta: MessageMeta {
+                item_id: ItemId { id: "A".into(), change_key: Some("ck".into()) },
+                parent_folder_id: None,
+                conversation_id: None,
+                internet_message_id: None,
+                item_class: Some("IPM.Note".into()),
+                subject: Some("Пересылаю".into()),
+                from: Some(Participant { name: Some("Надзор".into()), email: Some("n@x.ru".into()), routing_type: Some("SMTP".into()) }),
+                sender: None,
+                display_to: None,
+                received_at: Some(when),
+                sent_at: Some(when),
+                last_modified_at: None,
+                is_read: true,
+                is_draft: false,
+                has_attachments: true,
+                importance: Importance::Normal,
+                flag: FlagStatus::NotFlagged,
+                size: Some(1000),
+                preview: None,
+                last_verb: None,
+                last_verb_at: None,
+            },
+            to: vec![],
+            cc: vec![],
+            bcc: vec![],
+            reply_to: vec![],
+            body: Some(MessageBody { body_type: BodyType::Html, unique_body: Some("<p>См. вложенное письмо.</p>".into()), full_body: None, is_truncated: false }),
+            attachments: vec![AttachmentMeta { id: "eml".into(), name: Some("Report for October.eml".into()), content_type: Some("message/rfc822".into()), size: Some(OUTER.len() as i64), is_inline: false, content_id: None }],
+        };
+        store.store_full_messages(acc, folder_pk, &[message]).unwrap();
+        let item_pk = store.search(acc, "пересылаю", 5).unwrap()[0].item_pk;
+        let row = store.attachments_of_item(item_pk).unwrap().remove(0);
+        store.save_attachment(&row.todo(), OUTER.as_bytes(), None, AttachmentText::Unsupported).unwrap();
+        let row = store.attachment(row.attachment_pk).unwrap().unwrap();
+        (store, acc, row)
+    }
+
+    #[test]
+    fn nested_letter_is_read_with_its_own_attachments() {
+        let (store, acc, row) = store_with_eml("read");
+        let path = row.local_path.clone().unwrap();
+        let n = read(&store, acc, &row, &path).unwrap();
+        assert_eq!((n.subject.as_deref(), n.depth, n.parts, n.too_deep, n.left), (Some("Report for October"), 1, 3, false, 0));
+        assert_eq!((n.from.len(), n.to.len(), n.cc.len()), (1, 2, 1));
+        assert!(n.date_ms.is_some());
+        // Вложения письма: файл, письмо внутри и картинка текста — каждое со своей строкой и файлом.
+        let view: Vec<(Option<&str>, &str, bool, bool)> = n.reading.listed.iter().map(|l| (l.row.name.as_deref(), l.kind, l.inline, l.signature)).collect();
+        assert_eq!(view, [(Some("notes.txt"), "file", false, false), (Some("Inner letter.eml"), "message", false, false), (None, "image", true, true)], "мелкая картинка текста — значок подписи");
+        assert!(n.reading.listed.iter().all(|l| l.row.parent_pk == Some(row.attachment_pk) && l.row.local_path.as_deref().is_some_and(Path::is_file)));
+        // Текст: таблица — таблицей, зашитая картинка не вынута и в текст не попала.
+        let text = &n.reading.text;
+        assert!(text.contains("See the scheme") && text.contains("| Item | Qty |") && text.contains("| Bolt | 12 |"), "{text}");
+        assert!(!text.contains("base64") && !text.contains("[image:"), "{text}");
+        // В списке вложений самого письма ничего не прибавилось, а поиск по письму видит вынутое.
+        assert_eq!(store.attachments_of_item(row.item_pk).unwrap().len(), 1);
+        let found = |q: &str| store.search(acc, q, 5).unwrap().len();
+        assert_eq!((found("notes"), found("transformer"), found("switchgear")), (1, 1, 0), "глубже — после чтения письма внутри");
+
+        // Повторное чтение новых строк не заводит.
+        let again = read(&store, acc, &row, &path).unwrap();
+        assert_eq!(again.reading.listed.iter().map(|l| l.row.attachment_pk).collect::<Vec<_>>(), n.reading.listed.iter().map(|l| l.row.attachment_pk).collect::<Vec<_>>());
+        assert_eq!(store.attachments_of_parent(row.attachment_pk).unwrap().len(), 3);
+
+        // Письмо внутри письма читается так же: глубина 2, свой файл.
+        let inner = n.reading.listed[1].row.clone();
+        let inner_path = inner.local_path.clone().unwrap();
+        let deep = read(&store, acc, &inner, &inner_path).unwrap();
+        assert_eq!((deep.subject.as_deref(), deep.depth, deep.parts), (Some("Inner letter"), 2, 1));
+        assert!(deep.reading.text.contains("Inner text about the breaker"), "{}", deep.reading.text);
+        assert_eq!(deep.reading.listed.iter().map(|l| (l.row.name.as_deref(), l.kind)).collect::<Vec<_>>(), [(Some("deep.txt"), "file")]);
+        assert_eq!(found("switchgear"), 1);
+        assert_eq!(super::depth(&store, &deep.reading.listed[0].row), 3);
+
+        // Файл вынутого вложения пропал из кэша — чтение письма кладёт его заново под тем же ключом.
+        let notes = n.reading.listed[0].row.clone();
+        std::fs::remove_file(notes.local_path.as_deref().unwrap()).unwrap();
+        let third = read(&store, acc, &row, &path).unwrap();
+        assert_eq!(third.reading.listed[0].row.attachment_pk, notes.attachment_pk);
+        assert_eq!(std::fs::read_to_string(third.reading.listed[0].row.local_path.as_deref().unwrap()).unwrap().trim(), "Transformer protocol");
+
+        // Не письмо и письмо Outlook — отказ с объяснением.
+        std::fs::write(&path, b"%PDF-1.7 not a letter").unwrap();
+        assert!(read(&store, acc, &row, &path).is_err());
+        std::fs::write(&path, [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1, 0, 0]).unwrap();
+        assert!(read(&store, acc, &row, &path).is_err_and(|e| e.contains(".msg")));
+    }
+
+    #[test]
+    fn letters_deeper_than_the_limit_keep_their_attachments_inside() {
+        let (store, acc, row) = store_with_eml("deep");
+        let path = row.local_path.clone().unwrap();
+        // Цепочка «письмо в письме» глубже предела: строки-родители без файлов, читается последняя.
+        let mut parent = row.clone();
+        for level in 0..DEPTH_MAX {
+            parent = store.save_nested_attachment(&parent, 0, Some("Letter.eml"), Some("message/rfc822"), None, false, OUTER.as_bytes(), AttachmentText::Unsupported).unwrap();
+            assert_eq!(depth(&store, &parent), level + 2);
+        }
+        let n = read(&store, acc, &parent, &path).unwrap();
+        assert_eq!((n.depth, n.too_deep, n.parts), (DEPTH_MAX + 1, true, 3));
+        assert!(n.reading.listed.is_empty() && n.reading.text.contains("See the scheme"));
+        assert!(store.attachments_of_parent(parent.attachment_pk).unwrap().is_empty(), "глубже предела вложения не вынимаются");
+    }
+}

@@ -80,6 +80,9 @@ pub(crate) struct Options {
     pub with_quoted: bool,
     /// Ставить метки в тексте и у логотипов подписи.
     pub signature_marks: bool,
+    /// Не вынимать картинки `data:` во вложения: текст — не самого письма, а вложенного в него
+    /// (`crate::nested`), и строка вложения досталась бы не тому письму.
+    pub keep_data_images: bool,
 }
 
 /// Размеры картинок, повторяющиеся у отправителя, — на один вызов инструмента: в беседе несколько
@@ -393,7 +396,7 @@ pub(crate) fn read_html(store: &Store, account: AccountId, item_pk: i64, from_em
     let mut embedded_here: HashSet<i64> = HashSet::new();
     let mut embedded_count = 0;
     for (n, tag) in tags.iter().enumerate() {
-        if !has_scheme(tag.src, "data:") || embedded_count >= EMBEDDED_PER_MESSAGE {
+        if opts.keep_data_images || !has_scheme(tag.src, "data:") || embedded_count >= EMBEDDED_PER_MESSAGE {
             continue;
         }
         let Some((mime, bytes)) = decode_data_image(tag.src) else { continue };

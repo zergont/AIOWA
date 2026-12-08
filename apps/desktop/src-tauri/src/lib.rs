@@ -83,6 +83,7 @@ mod logging;
 mod mailbox;
 mod mail_dark;
 mod navigation;
+mod nested;
 mod mcp;
 mod export;
 mod mcp_tools;

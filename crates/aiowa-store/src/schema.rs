@@ -10,7 +10,7 @@ use rusqlite::types::ValueRef;
 use rusqlite::Connection;
 use tracing::info;
 
-pub const CURRENT_VERSION: i64 = 21;
+pub const CURRENT_VERSION: i64 = 22;
 
 /// Состояния текста вложения (`attachments.text_state`).
 pub const TEXT_PENDING: i64 = 0;
@@ -267,6 +267,56 @@ CREATE VIEW items_fts_src AS
          fts_norm(COALESCE((SELECT group_concat(COALESCE(a.name, '') || char(10) || COALESCE(a.text, ''), char(10))
                      FROM attachments a WHERE a.item_pk = i.item_pk AND a.is_inline = 0), '')) AS attachment_text
     FROM items i LEFT JOIN bodies b ON b.item_pk = i.item_pk;
+"#;
+
+/// Версия 22 (docs/obkatka.md п. 53, этап 3): в поиск идёт и текст картинок, которые стоят в тексте
+/// письма. У встроенного вложения (`is_inline = 1`) в индекс попадает только текст — распознанный
+/// очередью или по запросу агента; имя (`image001.png`) не попадает: оно одно на тысячи писем.
+///
+/// Индекс и здесь не пересобирается. Прежнее представление встроенные вложения не отдавало вовсе,
+/// поэтому новое отличается от него только у писем, где у встроенного вложения уже есть текст (его
+/// распознал агент по запросу): миграция снимает такие письма с индекса по старому представлению и
+/// записывает заново по новому.
+///
+/// Вложения перечисляются по индексу `attachments_item_server`, названному явно: порядок строк в
+/// `group_concat` обязан быть тем же при записи письма в индекс и при снятии с него, а до сих пор
+/// его выбирал планировщик (он брал этот же индекс — в базе нет статистики, выбор не менялся).
+const V22_VIEW: &str = r#"
+DROP VIEW IF EXISTS items_fts_src;
+CREATE VIEW items_fts_src AS
+  SELECT i.item_pk,
+         fts_norm(COALESCE(i.subject, ''))    AS subject,
+         fts_norm(COALESCE(i.from_name, ''))  AS from_name,
+         COALESCE(i.from_email, '')           AS from_email,
+         fts_norm(COALESCE((SELECT group_concat(COALESCE(r.name, '') || ' ' || COALESCE(r.email, ''), ', ')
+                     FROM recipients r WHERE r.item_pk = i.item_pk AND r.kind IN (1, 2)), '')) AS recipients,
+         fts_norm(COALESCE(NULLIF(b.unique_text, ''), CASE WHEN i.fts_preview = 1 THEN i.preview END, '')) AS unique_text,
+         fts_norm(COALESCE((SELECT group_concat(CASE WHEN a.is_inline = 0 THEN COALESCE(a.name, '') || char(10) || COALESCE(a.text, '') ELSE a.text END, char(10))
+                     FROM attachments a INDEXED BY attachments_item_server
+                    WHERE a.item_pk = i.item_pk AND (a.is_inline = 0 OR COALESCE(a.text, '') <> '')), '')) AS attachment_text
+    FROM items i LEFT JOIN bodies b ON b.item_pk = i.item_pk;
+"#;
+
+/// Письма, у которых представление версии 22 отдаёт не то, что прежнее: в индексе, со встроенным
+/// вложением с текстом.
+const V22_REINDEX_SQL: &str = "SELECT DISTINCT a.item_pk FROM attachments a JOIN items i ON i.item_pk = a.item_pk
+  WHERE a.is_inline = 1 AND a.text IS NOT NULL AND a.text <> '' AND i.fts_indexed = 1";
+
+/// Версия 22, таблицы.
+///
+/// `attachments.parent_pk` (колонка добавляется в `migrate`) — вложение вложенного письма: строка
+/// вложения-письма (`.eml`), из которого оно вынуто. На сервере такого вложения нет: строка и файл
+/// в кэше появляются, когда агент читает вложенное письмо, и исчезают вместе с ним.
+///
+/// `item_meetings` — сведения письма о встрече (приглашение, отмена, ответ): время и место,
+/// организатор, ответы — как их отдал сервер (`MeetingRequestInfo`, JSON) и когда.
+const V22_TABLES: &str = r#"
+CREATE INDEX IF NOT EXISTS attachments_parent ON attachments(parent_pk);
+CREATE TABLE IF NOT EXISTS item_meetings (
+  item_pk    INTEGER PRIMARY KEY REFERENCES items(item_pk) ON DELETE CASCADE,
+  json       TEXT NOT NULL,
+  fetched_at INTEGER NOT NULL
+);
 "#;
 
 /// Индексы версии 15.
@@ -716,6 +766,35 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         conn.pragma_update(None, "user_version", 21)?;
         info!("схема базы обновлена до версии 21: фоновая очередь распознавания сканов");
     }
+    if version < 22 {
+        let started = std::time::Instant::now();
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let result = (|| -> rusqlite::Result<usize> {
+            add_column_if_missing(conn, "attachments", "parent_pk", "INTEGER REFERENCES attachments(attachment_pk) ON DELETE CASCADE")?;
+            conn.execute_batch(V22_TABLES)?;
+            // Снять с индекса по прежнему представлению, сменить его, записать по новому.
+            let reindex: Vec<i64> = conn.prepare(V22_REINDEX_SQL)?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            for pk in &reindex {
+                conn.execute(FTS_DELETE_SQL, [pk])?;
+            }
+            conn.execute_batch(V22_VIEW)?;
+            for pk in &reindex {
+                conn.execute(FTS_INSERT_SQL, [pk])?;
+            }
+            conn.pragma_update(None, "user_version", 22)?;
+            Ok(reindex.len())
+        })();
+        match result {
+            Ok(reindexed) => {
+                conn.execute_batch("COMMIT;")?;
+                info!(reindexed, elapsed_s = started.elapsed().as_secs_f32(), "схема базы обновлена до версии 22: текст картинок письма в поиске, вложения вложенных писем, сведения о встречах");
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(e);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1106,6 +1185,63 @@ mod tests {
         assert_eq!(v, CURRENT_VERSION);
         let (mark, pages): (Option<i64>, Option<i64>) = conn.query_row("SELECT ocr_at, pages_total FROM attachments WHERE server_id = 'A'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!((mark, pages), (None, Some(2)));
+    }
+
+    /// Версия 22: текст встроенной картинки, распознанный до обновления, после него ищется; индекс
+    /// не пересобирается и остаётся согласованным с новым представлением.
+    #[test]
+    fn v22_indexes_text_of_inline_pictures_without_rebuild() {
+        let conn = Connection::open_in_memory().unwrap();
+        register_functions(&conn).unwrap();
+        migrate(&conn).unwrap();
+        // База версии 21: прежнее представление, без таблицы сведений о встречах.
+        conn.execute_batch("DROP TABLE item_meetings; DROP INDEX attachments_parent; DROP VIEW items_fts_src;").unwrap();
+        conn.execute_batch(V15_VIEW).unwrap();
+        conn.pragma_update(None, "user_version", 21).unwrap();
+        conn.execute_batch(
+            "INSERT INTO accounts(account_id, host, login, created_at) VALUES (1, 'h', 'u', 0);
+             INSERT INTO folders(folder_pk, account_id, server_id, display_name, updated_at) VALUES (1, 1, 'F', 'Входящие', 0);
+             INSERT INTO items(item_pk, account_id, server_id, folder_pk, subject, updated_at)
+               VALUES (1, 1, 'A', 1, 'Фото разъёма', 0), (2, 1, 'B', 1, 'Счёт', 0), (3, 1, 'C', 1, 'Удалённое', 0);
+             -- Порядок вложений в индексе — по идентификатору сервера, а не по номеру строки.
+             INSERT INTO attachments(item_pk, server_id, name, text, text_state, is_inline)
+               VALUES (1, 'z-file', 'паспорт.pdf', 'Паспорт изделия', 1, 0),
+                      (1, 'm-photo', 'image001.png', 'Маркировка на корпусе 2РМ', 1, 1),
+                      (1, 'a-logo', 'image002.png', NULL, 2, 1),
+                      (1, 'b-file', 'схема.pdf', 'Схема подключения', 1, 0),
+                      (2, 'x', 'счёт.pdf', 'Итого к оплате', 1, 0),
+                      (3, 'y', 'image003.png', 'Текст удалённого письма', 1, 1);
+             UPDATE items SET deleted = 1 WHERE item_pk = 3;",
+        )
+        .unwrap();
+        for pk in [1i64, 2] {
+            conn.execute(FTS_INSERT_SQL, [pk]).unwrap();
+            conn.execute("UPDATE items SET fts_indexed = 1 WHERE item_pk = ?1", [pk]).unwrap();
+        }
+        let found = |q: &str| -> Vec<i64> { conn.prepare("SELECT rowid FROM items_fts WHERE items_fts MATCH ?1 ORDER BY rowid").unwrap().query_map([q], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap() };
+        assert_eq!((found("паспорт"), found("маркировка"), found("оплате")), (vec![1], vec![], vec![2]));
+
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, CURRENT_VERSION);
+        assert_eq!((found("паспорт"), found("маркировка"), found("оплате")), (vec![1], vec![1], vec![2]), "текст картинки ищется сразу после обновления");
+        assert!(found("image001").is_empty() && found("image002").is_empty(), "имя встроенной картинки в поиск не идёт");
+        assert!(found("удаленного").is_empty(), "удалённое письмо в индекс не попало");
+        // Порядок вложений в источнике прежний — по идентификатору сервера.
+        let text: String = conn.query_row("SELECT attachment_text FROM items_fts_src WHERE item_pk = 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(text, "схема.pdf\nСхема подключения\nМаркировка на корпусе 2РМ\nпаспорт.pdf\nПаспорт изделия");
+        // Письмо снимается с индекса и записывается заново без остатков.
+        conn.execute(FTS_DELETE_SQL, [1i64]).unwrap();
+        assert!(found("маркировка").is_empty() && found("паспорт").is_empty() && found("схема").is_empty());
+        conn.execute("UPDATE attachments SET text = 'Другая надпись' WHERE server_id = 'm-photo'", []).unwrap();
+        conn.execute(FTS_INSERT_SQL, [1i64]).unwrap();
+        assert_eq!((found("надпись"), found("маркировка")), (vec![1], vec![]));
+        // Новые таблица и колонка на месте; у вложений вложенного письма есть индекс по родителю.
+        assert!(has_column(&conn, "attachments", "parent_pk").unwrap());
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM item_meetings", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        let plan: String = conn.query_row("EXPLAIN QUERY PLAN SELECT attachment_pk FROM attachments WHERE parent_pk = 5", [], |r| r.get(3)).unwrap();
+        assert!(plan.contains("attachments_parent"), "{plan}");
     }
 
     #[test]
