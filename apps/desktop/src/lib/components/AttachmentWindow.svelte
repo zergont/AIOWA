@@ -4,6 +4,9 @@
    * Внутри — тот же просмотр (`AttachmentPreview` в режиме окна): картинка, PDF, текст или вложенное
    * письмо, «Открыть», «Сохранить как…», стрелки по вложениям письма. Бэкенд поднимает это окно и
    * присылает `attachment-show`, когда в главном окне щёлкают другое вложение того же письма.
+   *
+   * То же окно показывает файлы вложенного письма (п. 55, `parentPk`): вложение письма, пересланного
+   * вложением, открывается так же, как вложение письма ящика, — на любом уровне вложенности.
    */
   import { onMount } from "svelte";
   import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
@@ -13,8 +16,10 @@
   interface Props {
     itemPk: number;
     attachmentPk: number;
+    /** Вложенное письмо, чьи файлы листает окно; без него — вложения письма `itemPk`. */
+    parentPk?: number | null;
   }
-  let { itemPk, attachmentPk }: Props = $props();
+  let { itemPk, attachmentPk, parentPk = null }: Props = $props();
 
   let files = $state<Attachment[]>([]);
   let index = $state(0);
@@ -31,7 +36,8 @@
   /** Вложения письма заново (после события о другом вложении — вдруг список изменился) и вложение `pk` открытым. */
   async function load(pk: number) {
     try {
-      const list = (await api.itemAttachments(itemPk)).filter((a) => !isInlinePicture(a));
+      const all = parentPk != null ? await api.partAttachments(parentPk) : await api.itemAttachments(itemPk);
+      const list = all.filter((a) => !isInlinePicture(a));
       files = list;
       const i = list.findIndex((a) => a.attachment_pk === pk);
       index = i >= 0 ? i : 0;

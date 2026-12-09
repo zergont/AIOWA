@@ -7,11 +7,13 @@
 //! Окна закрываются вместе с главным (`lib.rs`), размер и место последнего закрытого окна каждого
 //! вида запоминаются (`remember_geometry`) и при открытии вписываются в свой монитор.
 //!
-//! Имена окон: `att-<письмо>-<номер>`, `msg-<беседа>-<номер>`, `cmp-<номер>-<локальный черновик>`.
+//! Имена окон: `att-<письмо>-<номер>`, `att-n<письмо-вложение>-<номер>` (файлы вложенного письма,
+//! п. 55), `msg-<беседа>-<номер>`, `cmp-<номер>-<локальный черновик>`.
 //! Проверка навигации помнит окна по имени и повторную загрузку страницы в то же имя отменяет,
 //! поэтому новое окно — всегда новое имя, а уже открытое находится по началу имени и поднимается.
 
 use crate::{err, prepare_attachments, AppState, AttachmentDto, CmdResult};
+use aiowa_store::AttachmentRow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -96,16 +98,44 @@ impl Geometry {
 /// Запомненное окно на мониторе, где лежит его полоса заголовка: размер не больше монитора, низ не
 /// за краем. Полоса ни на одном мониторе (монитор отключили) — `None`, окно откроется по центру.
 fn on_screen(app: &AppHandle, g: Geometry) -> Option<Geometry> {
+    Some(fit(g, monitor_of(app, g)?))
+}
+
+/// Монитор `(x, y, ширина, высота)` в логических пикселях, на котором лежит полоса заголовка окна.
+fn monitor_of(app: &AppHandle, g: Geometry) -> Option<(f64, f64, f64, f64)> {
     let monitors = app.available_monitors().ok()?;
     let rects = monitors.iter().map(|m| {
         let scale = m.scale_factor();
         (m.position().x as f64 / scale, m.position().y as f64 / scale, m.size().width as f64 / scale, m.size().height as f64 / scale)
     });
-    let found = rects.into_iter().find(|&(mx, my, mw, mh)| {
+    rects.into_iter().find(|&(mx, my, mw, mh)| {
         let (px, py) = (g.x + 80.0, g.y + 16.0);
         px >= mx && px < mx + mw && py >= my && py < my + mh
-    })?;
-    Some(fit(g, found))
+    })
+}
+
+/// На сколько окно, открытое из другого окна, сдвинуто от него: видны оба заголовка.
+const CASCADE: f64 = 32.0;
+
+/// Место окна, открытого из окна `from` (п. 55): тот же размер со сдвигом вправо и вниз, а у края
+/// монитора — влево и вверх. Без сдвига новое окно легло бы точно поверх прежнего, как будто
+/// содержимое подменили.
+fn cascade(from: Geometry, monitor: (f64, f64, f64, f64)) -> Geometry {
+    let moved = |g: Geometry| (g.x - from.x).abs() >= CASCADE / 2.0 || (g.y - from.y).abs() >= CASCADE / 2.0;
+    let down = fit(Geometry { x: from.x + CASCADE, y: from.y + CASCADE, maximized: false, ..from }, monitor);
+    if moved(down) {
+        return down;
+    }
+    fit(Geometry { x: from.x - CASCADE, y: from.y - CASCADE, maximized: false, ..from }, monitor)
+}
+
+/// Размер и место окна сейчас; у развёрнутого окна их нет.
+fn current(window: &tauri::Window) -> Option<Geometry> {
+    if window.is_maximized().unwrap_or(false) {
+        return None;
+    }
+    let (Ok(scale), Ok(pos), Ok(size)) = (window.scale_factor(), window.outer_position(), window.inner_size()) else { return None };
+    Some(Geometry { x: pos.x as f64 / scale, y: pos.y as f64 / scale, w: size.width as f64 / scale, h: size.height as f64 / scale, maximized: false })
 }
 
 /// Окно в пределах монитора `(x, y, ширина, высота)`: не больше его и не ниже его нижнего края.
@@ -132,8 +162,13 @@ fn raise_where(app: &AppHandle, pred: impl Fn(&str) -> bool) -> Option<String> {
 /// Создать окно вида `kind` с именем `label` на странице `query` (`index.html?…`), размер и место —
 /// запомненные для этого вида.
 fn open(app: &AppHandle, state: &AppState, kind: Kind, label: &str, query: &str, title: &str) -> CmdResult<()> {
+    open_at(app, state, kind, label, query, title, None)
+}
+
+/// То же, но с готовым местом `place` (окно, открытое из другого окна); без него — запомненное.
+fn open_at(app: &AppHandle, state: &AppState, kind: Kind, label: &str, query: &str, title: &str, place: Option<Geometry>) -> CmdResult<()> {
     let url = WebviewUrl::App(format!("index.html?{query}").into());
-    let saved = state.store.get_state(state.account, kind.geometry_key()).ok().flatten().as_deref().and_then(Geometry::parse).and_then(|g| on_screen(app, g));
+    let saved = place.or_else(|| state.store.get_state(state.account, kind.geometry_key()).ok().flatten().as_deref().and_then(Geometry::parse).and_then(|g| on_screen(app, g)));
     let (w, h) = saved.map(|g| (g.w, g.h)).unwrap_or(kind.default_size());
     let mut builder = WebviewWindowBuilder::new(app, label, url).title(title).decorations(false).inner_size(w, h).min_inner_size(MIN_SIZE.0, MIN_SIZE.1).disable_drag_drop_handler();
     builder = match saved {
@@ -165,6 +200,28 @@ pub(crate) async fn attachment_window(item_pk: i64, attachment_pk: i64, app: App
     open(&app, &state, Kind::Attachments, &label, &format!("view=attachments&item={item_pk}&att={attachment_pk}"), row.name.as_deref().unwrap_or("Вложение"))?;
     info!(item_pk, attachment_pk, "окно просмотра вложения открыто");
     Ok(())
+}
+
+/// Открыть (или поднять уже открытое) окно просмотра файлов вложенного письма `parent_pk` на его
+/// вложении `row` (п. 55). Окно то же, что у вложений письма ящика, но листает файлы вложенного
+/// письма; имя начинается с `att-n<письмо-вложение>-`, чтобы не спутать с окном самого письма.
+/// `from` — окно, в котором щёлкнули вложение: новое окно встаёт рядом со сдвигом (`cascade`).
+pub(crate) fn part_window(app: &AppHandle, state: &AppState, parent_pk: i64, row: &AttachmentRow, from: &tauri::Window) -> CmdResult<()> {
+    let prefix = part_prefix(parent_pk);
+    if let Some(label) = raise(app, &prefix) {
+        return app.emit_to(label.as_str(), SHOW_EVENT, row.attachment_pk).map_err(err);
+    }
+    let label = format!("{prefix}{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    let query = format!("view=attachments&item={}&parent={parent_pk}&att={}", row.item_pk, row.attachment_pk);
+    let place = current(from).and_then(|g| monitor_of(app, g).map(|m| cascade(g, m)));
+    open_at(app, state, Kind::Attachments, &label, &query, row.name.as_deref().unwrap_or("Вложение"), place)?;
+    info!(item_pk = row.item_pk, parent_pk, attachment_pk = row.attachment_pk, "окно просмотра вложения вложенного письма открыто");
+    Ok(())
+}
+
+/// Начало имени окна с файлами вложенного письма `parent_pk`.
+fn part_prefix(parent_pk: i64) -> String {
+    format!("{}n{parent_pk}-", Kind::Attachments.prefix())
 }
 
 /// Открыть (или поднять уже открытое) окно беседы `conversation_pk` (п. 32): кнопка в области чтения
@@ -278,8 +335,8 @@ pub(crate) fn remember_geometry(window: &tauri::Window) {
             None => return,
         }
     } else {
-        let (Ok(scale), Ok(pos), Ok(size)) = (window.scale_factor(), window.outer_position(), window.inner_size()) else { return };
-        Geometry { x: pos.x as f64 / scale, y: pos.y as f64 / scale, w: size.width as f64 / scale, h: size.height as f64 / scale, maximized: false }
+        let Some(g) = current(window) else { return };
+        g
     };
     if let Err(e) = state.store.set_state(state.account, key, Some(&g.format())) {
         warn!(error = %e, "размер отдельного окна не записан");
@@ -314,8 +371,30 @@ mod tests {
     }
 
     #[test]
+    fn window_opened_from_a_window_stands_beside_it() {
+        let monitor = (0.0, 0.0, 1920.0, 1080.0);
+        let g = |x: f64, y: f64| Geometry { x, y, w: 1000.0, h: 760.0, maximized: false };
+        // Обычно — вправо и вниз, размер тот же.
+        assert_eq!(cascade(g(100.0, 100.0), monitor), g(132.0, 132.0));
+        // У правого края сдвиг остаётся только вниз, у нижнего — только вправо: заголовки всё равно врозь.
+        assert_eq!(cascade(g(920.0, 100.0), monitor), g(920.0, 132.0));
+        assert_eq!(cascade(g(100.0, 320.0), monitor), g(132.0, 320.0));
+        // В правом нижнем углу — влево и вверх.
+        assert_eq!(cascade(g(920.0, 320.0), monitor), g(888.0, 288.0));
+        // Второй монитор слева от основного: счёт от его края.
+        assert_eq!(cascade(g(-1800.0, 50.0), (-1920.0, 0.0, 1920.0, 1080.0)), g(-1768.0, 82.0));
+        // Окно во весь монитор сдвинуть некуда: остаётся на месте, но не уходит за край.
+        let full = Geometry { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0, maximized: false };
+        assert_eq!(cascade(full, monitor), full);
+    }
+
+    #[test]
     fn window_kinds_and_local_ids() {
         assert_eq!(Kind::of_label("att-5-1"), Some(Kind::Attachments));
+        // Окно файлов вложенного письма — тоже окно вложений, но окно письма с тем же номером его не находит.
+        assert_eq!(Kind::of_label(&format!("{}1", part_prefix(5))), Some(Kind::Attachments));
+        assert_eq!(part_prefix(5), "att-n5-");
+        assert!(!format!("{}1", part_prefix(5)).starts_with("att-5-") && !format!("{}1", part_prefix(57)).starts_with(&part_prefix(5)));
         assert_eq!(Kind::of_label("msg-77-2"), Some(Kind::Message));
         assert_eq!(Kind::of_label("cmp-3-1b2c-9f"), Some(Kind::Compose));
         assert_eq!(Kind::of_label("main"), None);

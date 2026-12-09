@@ -908,6 +908,8 @@ pub fn run() {
             preview::attachment_preview_url,
             embedded::attachment_message,
             embedded::attachment_message_part,
+            embedded::attachment_part_window,
+            embedded::part_attachments,
             child_windows::attachment_window,
             child_windows::message_window,
             child_windows::compose_window,

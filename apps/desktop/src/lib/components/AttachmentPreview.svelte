@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { api, errorMessage, formatSize, fullDate, personLabel, type Attachment, type EmbeddedMessage, type EmbeddedPerson, type PreviewDto } from "../api";
+  import { api, errorMessage, formatSize, fullDate, isPreviewable, personLabel, type Attachment, type EmbeddedMessage, type EmbeddedPerson, type PreviewDto } from "../api";
   import { hint, isTopLayer, layer } from "../hotkeys";
   import BodyFrame from "./BodyFrame.svelte";
   import WindowControls from "./WindowControls.svelte";
@@ -85,6 +85,26 @@
     try {
       const path = await api.attachmentMessagePart(p, index, save);
       if (p === pk && path) partNote = { text: "Сохранено:", failed: false, path };
+    } catch (e) {
+      if (p === pk) partNote = { text: errorMessage(e), failed: true };
+    } finally {
+      partBusy = null;
+    }
+  }
+
+  /**
+   * Щелчок по вложению вложенного письма — как по вложению письма ящика (п. 55): картинка, PDF,
+   * текст и письмо внутри письма открываются своим окном просмотра, остальное — системным
+   * приложением. Письмо, вложенное глубже предела, своего окна не получает и тоже уходит системе.
+   */
+  async function openPart(part: EmbeddedMessage["attachments"][number]) {
+    if (!isPreviewable(part)) return partAction(part.index, false);
+    const p = pk;
+    if (p == null || partBusy != null) return;
+    partBusy = part.index;
+    partNote = null;
+    try {
+      if (!(await api.attachmentPartWindow(p, part.index))) await api.attachmentMessagePart(p, part.index, false);
     } catch (e) {
       if (p === pk) partNote = { text: errorMessage(e), failed: true };
     } finally {
@@ -298,7 +318,7 @@
                 {#each message.attachments as part (part.index)}
                   {@const partName = part.name ?? "вложение"}
                   <span class="eml-file">
-                    <button class="eml-open" onclick={() => partAction(part.index, false)} disabled={partBusy != null} title="Открыть в системном приложении">
+                    <button class="eml-open" onclick={() => void openPart(part)} disabled={partBusy != null} title={isPreviewable(part) ? "Открыть в окне просмотра" : "Открыть в системном приложении"}>
                       {#if partBusy === part.index}<span class="spinner" aria-hidden="true"></span>{/if}
                       <span class="eml-file-name">{partName}</span>
                       <span class="caption">{formatSize(part.size)}</span>

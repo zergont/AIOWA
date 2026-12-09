@@ -4,10 +4,14 @@
 //!
 //! Вложение вложенного письма на сервере отдельно не лежит: оно внутри файла письма-родителя.
 //! Когда агент читает вложенное письмо, его вложения вынимаются в кэш и получают строки в базе
-//! (`Store::save_nested_attachment`, схема v22). В списке вложений самого письма их нет, окно их
-//! не видит; имя и текст такого вложения идут в поиск, как у любого файла письма. Письмо внутри
-//! вложенного письма — такое же вложение `kind: message` и читается тем же способом; вложения писем
-//! глубже `DEPTH_MAX` не вынимаются.
+//! (`Store::save_nested_attachment`, схема v22). В списке вложений самого письма их нет; имя и
+//! текст такого вложения идут в поиск, как у любого файла письма. Письмо внутри вложенного письма —
+//! такое же вложение `kind: message` и читается тем же способом; вложения писем глубже `DEPTH_MAX`
+//! не вынимаются.
+//!
+//! Окно пользуется тем же (п. 55): когда во вложенном письме щёлкают его вложение, файлы письма
+//! вынимаются так же (`file_parts`), и вложение открывается своим окном просмотра, как вложение
+//! письма ящика, — на любой глубине до `DEPTH_MAX`.
 //!
 //! Разбирается письмо в MIME (`.eml`, `message/rfc822`). Формат Outlook `.msg` не разбирается.
 
@@ -87,35 +91,58 @@ fn materialize(store: &Store, parent: &AttachmentRow, index: usize, part: &Messa
     store.save_nested_attachment(parent, index, part.name.as_deref(), part.content_type.as_deref(), part.content_id.as_deref(), part.inline, &part.bytes, text)
 }
 
+/// Вложения письма `row` (разобранного в `m`), которые отбирает `want`, — строками в базе и файлами
+/// в кэше, с номерами частей в письме. Вынутое раньше и лежащее на диске не трогается. Второе
+/// значение — сколько вложений вынуть не удалось или не стали (их больше `PARTS_MAX`).
+fn rows_of(store: &Store, row: &AttachmentRow, m: &ParsedMessage, want: impl Fn(&MessageAttachment) -> bool) -> CmdResult<(Vec<(usize, AttachmentRow)>, usize)> {
+    let known: HashMap<usize, AttachmentRow> = store.attachments_of_parent(row.attachment_pk).map_err(err)?.into_iter().filter_map(|r| r.nested_index().map(|index| (index, r))).collect();
+    let mut rows = Vec::new();
+    let mut left = 0;
+    for (index, part) in m.attachments.iter().enumerate().filter(|(_, part)| want(part)) {
+        if index >= PARTS_MAX {
+            left += 1;
+            continue;
+        }
+        if let Some(found) = known.get(&index).filter(|r| r.local_path.as_deref().is_some_and(Path::is_file)) {
+            rows.push((index, found.clone()));
+            continue;
+        }
+        match materialize(store, row, index, part) {
+            Ok(saved) => rows.push((index, saved)),
+            Err(e) => {
+                warn!(attachment_pk = row.attachment_pk, index, error = %e, "вложение вложенного письма не вынуто");
+                left += 1;
+            }
+        }
+    }
+    Ok((rows, left))
+}
+
+/// Файлы вложенного письма `row` для окна (docs/obkatka.md п. 55): его вложения без картинок
+/// текста — строками в базе и файлами в кэше, с теми же номерами частей, что у
+/// `attachment_message`. `None` — письмо лежит глубже `DEPTH_MAX`, его вложения не вынимаются.
+/// Работа блокирующая.
+pub(crate) fn file_parts(store: &Store, row: &AttachmentRow, path: &Path) -> CmdResult<Option<Vec<(usize, AttachmentRow)>>> {
+    if depth(store, row) > DEPTH_MAX {
+        return Ok(None);
+    }
+    let m = parse(path)?;
+    let (rows, _) = rows_of(store, row, &m, |part| !part.inline)?;
+    Ok(Some(rows))
+}
+
 /// Прочитать вложенное письмо `row` из файла `path`: шапка, текст с метками картинок, вложения.
 /// Вложения письма при первом чтении вынимаются в кэш; работа блокирующая.
 pub(crate) fn read(store: &Store, account: AccountId, row: &AttachmentRow, path: &Path) -> CmdResult<Nested> {
     let m = parse(path)?;
     let depth = depth(store, row);
     let too_deep = depth > DEPTH_MAX;
-    let mut rows = Vec::new();
-    let mut left = 0;
-    if !too_deep {
-        let known: HashMap<usize, AttachmentRow> = store.attachments_of_parent(row.attachment_pk).map_err(err)?.into_iter().filter_map(|r| r.nested_index().map(|index| (index, r))).collect();
-        for (index, part) in m.attachments.iter().enumerate() {
-            if index >= PARTS_MAX {
-                left += 1;
-                continue;
-            }
-            // Вынутое раньше и лежащее на диске не трогается.
-            if let Some(found) = known.get(&index).filter(|r| r.local_path.as_deref().is_some_and(Path::is_file)) {
-                rows.push(found.clone());
-                continue;
-            }
-            match materialize(store, row, index, part) {
-                Ok(saved) => rows.push(saved),
-                Err(e) => {
-                    warn!(attachment_pk = row.attachment_pk, index, error = %e, "вложение вложенного письма не вынуто");
-                    left += 1;
-                }
-            }
-        }
-    }
+    let (rows, left) = if too_deep {
+        (Vec::new(), 0)
+    } else {
+        let (rows, left) = rows_of(store, row, &m, |_| true)?;
+        (rows.into_iter().map(|(_, r)| r).collect::<Vec<_>>(), left)
+    };
     let mut reading = match (m.html.as_deref(), m.text) {
         // Отправитель не передаётся: повторы картинок подписи считаются по письмам ящика, а это
         // письмо в нём не лежит; подписью здесь считается только мелкая картинка.
@@ -309,6 +336,89 @@ mod tests {
         assert!(read(&store, acc, &row, &path).is_err());
         std::fs::write(&path, [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1, 0, 0]).unwrap();
         assert!(read(&store, acc, &row, &path).is_err_and(|e| e.contains(".msg")));
+    }
+
+    #[test]
+    fn window_takes_out_only_files_of_a_nested_letter() {
+        let (store, acc, row) = store_with_eml("window");
+        let path = row.local_path.clone().unwrap();
+        // Окно вынимает файлы письма без картинки текста, с номерами частей, как их отдаёт разбор.
+        let parts = file_parts(&store, &row, &path).unwrap().unwrap();
+        assert_eq!(parts.iter().map(|(i, r)| (*i, r.name.as_deref(), r.content_type.as_deref())).collect::<Vec<_>>(), [(0, Some("notes.txt"), Some("text/plain")), (1, Some("Inner letter.eml"), Some("message/rfc822"))]);
+        assert!(parts.iter().all(|(_, r)| r.parent_pk == Some(row.attachment_pk) && !r.is_inline && r.local_path.as_deref().is_some_and(Path::is_file)));
+        assert_eq!(store.attachments_of_parent(row.attachment_pk).unwrap().len(), 2, "картинка текста окну не нужна");
+        assert_eq!(store.attachments_of_item(row.item_pk).unwrap().len(), 1, "в списке вложений самого письма ничего не прибавилось");
+
+        // Повторный щелчок строк не заводит; чтение агентом добирает картинку и держит те же ключи.
+        let again = file_parts(&store, &row, &path).unwrap().unwrap();
+        assert_eq!(again.iter().map(|(_, r)| r.attachment_pk).collect::<Vec<_>>(), parts.iter().map(|(_, r)| r.attachment_pk).collect::<Vec<_>>());
+        let n = read(&store, acc, &row, &path).unwrap();
+        assert_eq!(n.reading.listed.len(), 3);
+        assert!(parts.iter().all(|(_, r)| n.reading.listed.iter().any(|l| l.row.attachment_pk == r.attachment_pk)));
+
+        // Письмо внутри письма — второй уровень: его файлы вынимаются тем же способом.
+        let inner = parts[1].1.clone();
+        let deep = file_parts(&store, &inner, inner.local_path.as_deref().unwrap()).unwrap().unwrap();
+        assert_eq!(deep.iter().map(|(i, r)| (*i, r.name.as_deref())).collect::<Vec<_>>(), [(0, Some("deep.txt"))]);
+        assert_eq!(depth(&store, &deep[0].1), 3);
+        assert_eq!(store.search(acc, "switchgear", 5).unwrap().len(), 1, "текст файла второго уровня ищется");
+
+        // Файл вынутого вложения пропал из кэша — следующий щелчок кладёт его заново под тем же ключом.
+        std::fs::remove_file(parts[0].1.local_path.as_deref().unwrap()).unwrap();
+        let third = file_parts(&store, &row, &path).unwrap().unwrap();
+        assert_eq!(third[0].1.attachment_pk, parts[0].1.attachment_pk);
+        assert!(third[0].1.local_path.as_deref().is_some_and(Path::is_file));
+
+        // Глубже предела вложения не вынимаются: окно отдаст их системе.
+        let mut parent = row.clone();
+        for _ in 0..DEPTH_MAX {
+            parent = store.save_nested_attachment(&parent, 50, Some("Letter.eml"), Some("message/rfc822"), None, false, OUTER.as_bytes(), AttachmentText::Unsupported).unwrap();
+        }
+        assert!(file_parts(&store, &parent, &path).unwrap().is_none());
+        assert!(store.attachments_of_parent(parent.attachment_pk).unwrap().is_empty());
+    }
+
+    /// Проверка на настоящем письме из кэша вложений (не в CI):
+    /// `cargo test -p aiowa-desktop live_eml_window_parts -- --ignored --nocapture`.
+    /// `AIOWA_LIVE_EML` — путь к файлу письма `.eml`. Письмо кладётся во временную базу, его файлы
+    /// вынимаются уровень за уровнем, как это делает окно; печатаются только счётчики, типы и
+    /// размеры: ни тем, ни имён, ни адресов.
+    #[test]
+    #[ignore]
+    fn live_eml_window_parts() {
+        let Some(file) = std::env::var("AIOWA_LIVE_EML").ok().filter(|v| !v.trim().is_empty()) else {
+            eprintln!("нужна AIOWA_LIVE_EML");
+            return;
+        };
+        let bytes = std::fs::read(&file).expect("файл письма читается");
+        let (store, _, row) = store_with_eml("live");
+        store.save_attachment(&row.todo(), &bytes, None, AttachmentText::Unsupported).unwrap();
+        let mut level = vec![store.attachment(row.attachment_pk).unwrap().unwrap()];
+        for depth_now in 1..=DEPTH_MAX + 1 {
+            let mut letters = Vec::new();
+            for letter in &level {
+                let path = letter.local_path.clone().expect("письмо лежит в кэше");
+                let Some(parts) = file_parts(&store, letter, &path).expect("письмо разбирается") else {
+                    eprintln!("уровень {depth_now}: глубже предела, файлы не вынимаются");
+                    continue;
+                };
+                let types: Vec<String> = parts.iter().map(|(_, r)| r.content_type.clone().unwrap_or_default()).collect();
+                let sizes: Vec<i64> = parts.iter().map(|(_, r)| r.size.unwrap_or(0)).collect();
+                eprintln!("уровень {depth_now}: файлов {}, типы {types:?}, размеры {sizes:?}", parts.len());
+                for (_, part) in parts {
+                    let on_disk = part.local_path.clone().filter(|p| p.is_file()).expect("файл вынут в кэш");
+                    if crate::embedded::is_message_file(part.name.as_deref(), part.content_type.as_deref(), &on_disk) {
+                        let m = parse(&on_disk).expect("письмо внутри письма читается");
+                        eprintln!("  письмо внутри: тема есть {}, от кого {}, кому {}, текст {} симв., частей {}", m.subject.is_some(), m.from.len(), m.to.len(), m.html.or(m.text).map(|t| t.chars().count()).unwrap_or(0), m.attachments.len());
+                        letters.push(part);
+                    }
+                }
+            }
+            if letters.is_empty() {
+                break;
+            }
+            level = letters;
+        }
     }
 
     #[test]

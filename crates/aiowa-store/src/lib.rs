@@ -1529,8 +1529,9 @@ impl Store {
         })
     }
 
-    /// Вложения самого письма. Вложения его вложенных писем (`parent_pk`) сюда не входят: окно и
-    /// сервер о них не знают, их отдаёт `attachments_of_parent`.
+    /// Вложения самого письма. Вложения его вложенных писем (`parent_pk`) сюда не входят: сервер
+    /// о них не знает, в списке файлов письма их нет; их отдаёт `attachments_of_parent` — агенту
+    /// и окну просмотра файлов вложенного письма.
     pub fn attachments_of_item(&self, item_pk: i64) -> Result<Vec<AttachmentRow>> {
         self.with_conn(|c| {
             let mut st = c.prepare_cached(&format!("SELECT {ATTACHMENT_COLUMNS} FROM attachments WHERE item_pk = ?1 AND parent_pk IS NULL ORDER BY attachment_pk"))?;

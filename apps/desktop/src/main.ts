@@ -27,7 +27,8 @@ const attachmentPk = num("att");
 const conversationPk = num("conv");
 const localId = query.get("local");
 if (view === "attachments" && itemPk != null && attachmentPk != null) {
-  mount(AttachmentWindow, { target, props: { itemPk, attachmentPk } });
+  // parent — окно листает файлы вложенного письма (п. 55), а не вложения самого письма.
+  mount(AttachmentWindow, { target, props: { itemPk, attachmentPk, parentPk: num("parent") } });
 } else if (view === "message" && conversationPk != null) {
   mount(MessageWindow, { target, props: { conversationPk } });
 } else if (view === "compose" && localId) {

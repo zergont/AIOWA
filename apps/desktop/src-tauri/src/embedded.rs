@@ -5,11 +5,19 @@
 //! «Открыть» системным приложением или «Сохранить как…». Вложения, скачанные до п. 30, письмом не
 //! помечены (имя-тема без расширения, тип `application/octet-stream`): их узнаёт содержимое
 //! (`aiowa_extract::looks_like_message`).
+//!
+//! Вложение вложенного письма, которое окно умеет показать (картинка, PDF, текст и письмо внутри
+//! письма), открывается своим окном просмотра, как вложение письма ящика (п. 55,
+//! `attachment_part_window`): системе письмо `.eml` не отдаётся — программы для него на компьютере
+//! может не быть. Для этого файлы вложенного письма получают строки в базе (`nested::file_parts`),
+//! и дальше с ними работают те же команды, что с любым вложением; так открывается письмо любого
+//! уровня вложенности до `nested::DEPTH_MAX`.
 
 use crate::ondemand::{ensure_cached, is_unsafe_to_open, OnDemand};
 use crate::sync::SyncState;
-use crate::{err, mail_dark, normalize_cid, sanitize_html, AppState, CmdResult};
+use crate::{err, mail_dark, normalize_cid, sanitize_html, AppState, AttachmentDto, CmdResult};
 use aiowa_extract::{MessagePerson, ParsedMessage};
+use aiowa_store::AttachmentRow;
 use base64::Engine as _;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -127,6 +135,37 @@ pub(crate) async fn attachment_message(attachment_pk: i64, state: State<'_, AppS
         dark_tag,
         attachments: m.attachments.iter().enumerate().filter(|(_, a)| !a.inline).map(|(index, a)| EmbeddedPartDto { index, name: a.name.clone(), content_type: a.content_type.clone(), size: a.bytes.len() }).collect(),
     })
+}
+
+/// Файлы вложенного письма `attachment_pk` (без картинок его текста) строками в базе, с номерами
+/// частей; `None` — письмо вложено глубже предела, его вложения отдельно не вынимаются.
+async fn file_rows(state: &AppState, sync: &SyncState, od: &OnDemand, attachment_pk: i64) -> CmdResult<Option<Vec<(usize, AttachmentRow)>>> {
+    let row = state.store.attachment_of_account(state.account, attachment_pk).map_err(err)?.ok_or_else(|| "Вложение не найдено".to_string())?;
+    let path = ensure_cached(state, sync, od, attachment_pk).await?;
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || crate::nested::file_parts(&store, &row, &path)).await.map_err(err)?
+}
+
+/// Вложение `index` вложенного письма `attachment_pk` — своим окном просмотра, как вложение письма
+/// ящика (п. 55): картинка, PDF, текст или письмо внутри письма. `false` — окно не открыто: письмо
+/// вложено глубже предела, вложение остаётся открыть системным приложением.
+#[tauri::command]
+pub(crate) async fn attachment_part_window(attachment_pk: i64, index: usize, app: AppHandle, window: tauri::Window, state: State<'_, AppState>, sync: State<'_, Arc<SyncState>>, od: State<'_, OnDemand>) -> CmdResult<bool> {
+    let Some(parts) = file_rows(&state, &sync, &od, attachment_pk).await? else { return Ok(false) };
+    let row = parts.into_iter().find(|(i, _)| *i == index).map(|(_, row)| row).ok_or_else(|| "Вложение письма не найдено".to_string())?;
+    crate::child_windows::part_window(&app, &state, attachment_pk, &row, &window)?;
+    Ok(true)
+}
+
+/// Файлы вложенного письма `parent_pk` для его окна просмотра: то же, что `item_attachments` у
+/// письма ящика.
+#[tauri::command]
+pub(crate) async fn part_attachments(parent_pk: i64, state: State<'_, AppState>, sync: State<'_, Arc<SyncState>>, od: State<'_, OnDemand>) -> CmdResult<Vec<AttachmentDto>> {
+    let parts = file_rows(&state, &sync, &od, parent_pk).await?.unwrap_or_default();
+    Ok(parts
+        .into_iter()
+        .map(|(_, a)| AttachmentDto { attachment_pk: a.attachment_pk, name: a.name, content_type: a.content_type, size: a.size, is_inline: a.is_inline, cached: a.local_path.is_some(), content_id: a.content_id })
+        .collect())
 }
 
 /// Вложение вложенного письма: `save = false` — открыть системным приложением (файл кладётся рядом

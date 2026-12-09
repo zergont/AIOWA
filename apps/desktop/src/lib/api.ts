@@ -427,7 +427,7 @@ export interface EmbeddedMessage {
   body_html: string | null;
   dark_colors: string[] | null;
   dark_tag: string | null;
-  /** Вложения письма; index — номер для attachmentMessagePart. */
+  /** Вложения письма; index — номер для attachmentMessagePart и attachmentPartWindow. */
   attachments: { index: number; name: string | null; content_type: string | null; size: number }[];
 }
 
@@ -1193,6 +1193,13 @@ export const api = {
   attachmentMessage: (attachmentPk: number) => invoke<EmbeddedMessage>("attachment_message", { attachmentPk }),
   /** Вложение вложенного письма: открыть (save = false) или «Сохранить как…» (путь, null — отмена). */
   attachmentMessagePart: (attachmentPk: number, index: number, save: boolean) => invoke<string | null>("attachment_message_part", { attachmentPk, index, save }),
+  /**
+   * Вложение вложенного письма — своим окном просмотра, как вложение письма ящика (п. 55): картинка,
+   * PDF, текст или письмо внутри письма. false — окно не открыто (письмо вложено слишком глубоко).
+   */
+  attachmentPartWindow: (attachmentPk: number, index: number) => invoke<boolean>("attachment_part_window", { attachmentPk, index }),
+  /** Файлы вложенного письма для его окна просмотра (как itemAttachments у письма ящика). */
+  partAttachments: (parentPk: number) => invoke<Attachment[]>("part_attachments", { parentPk }),
   /** Скачать при необходимости и показать диалог «Сохранить как»; null — пользователь отменил. */
   attachmentSaveAs: (attachmentPk: number) => invoke<string | null>("attachment_save_as", { attachmentPk }),
   /** Показать в Проводнике файл, только что сохранённый «Сохранить как…» (п. 44 обкатки): папка с выделенным файлом. */
