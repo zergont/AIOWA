@@ -3,6 +3,8 @@
    * Результаты поиска (docs/ai-layer-design.md § 5.2–5.3): над письмами — как понят запрос на
    * обычном языке (чипы условий и тот же запрос операторами), полоса доводки запроса моделью и
    * панель «Кратко по найденному». Правка чипа — правка текста запроса: скрытого состояния нет.
+   * Рамка папки (п. 56) в текст запроса не входит — папку задаёт номер, а не имя, — поэтому она
+   * видна отдельной полосой под заголовком и снимается там же.
    */
   import { listDate, peopleLabel, personLabel, type AiPlace, type SearchAiStatus, type SearchChip, type SearchHit, type SearchInfo, type SearchRefineState } from "../api";
   import { ICON } from "../actions";
@@ -13,6 +15,10 @@
     searching: boolean;
     query: string;
     info: SearchInfo | null;
+    /** Рамка поиска: папка (и вложенные, если они есть), в которой искали; null — вся почта. */
+    scope?: { name: string; nested: boolean } | null;
+    /** Снять рамку: тот же запрос во всей почте. */
+    onscopeclear?: () => void;
     refine: SearchRefineState | null;
     /** Что из ИИ доступно поиску; null — ещё не известно или ИИ не настроен. */
     ai: SearchAiStatus | null;
@@ -28,7 +34,7 @@
     /** Убрать предложение модели. */
     onrefineclose: () => void;
   }
-  let { hits, searching, query, info, refine, ai, selectedPk, onopen, onopenwindow, onclear, onedit, onoperators, onrefineclose }: Props = $props();
+  let { hits, searching, query, info, scope = null, onscopeclear, refine, ai, selectedPk, onopen, onopenwindow, onclear, onedit, onoperators, onrefineclose }: Props = $props();
 
   const PLACE: Record<AiPlace, string> = { local: "этот компьютер", own_server: "свой сервер", cloud: "облако" };
   const refineModel = $derived(ai?.refine.available ? `ИИ · ${ai.refine.place ? PLACE[ai.refine.place] : ""} · ${ai.refine.profile_name}${ai.refine.model ? ` (${ai.refine.model})` : ""}` : "ИИ");
@@ -100,6 +106,14 @@
   <button class="clear" onclick={onclear}>Закрыть</button>
 </div>
 
+{#if scope}
+  <div class="scope caption" role="status">
+    <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d={ICON.folder} fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" /></svg>
+    <span class="scope-text" title={scope.name}>В папке «{scope.name}»{scope.nested ? " и вложенных" : ""}</span>
+    <button class="link" onclick={() => onscopeclear?.()}>Искать во всей почте</button>
+  </div>
+{/if}
+
 {#if info && info.chips.length}
   <div class="understood" bind:this={chipsEl} role="group" aria-label="Как понят запрос">
     {#each info.chips as c, i (`${c.start}:${c.kind}`)}
@@ -166,7 +180,7 @@
 <div class="scroller" role="listbox" aria-label="Результаты поиска">
   {#if !searching && hits.length === 0}
     <div class="empty">
-      <p>Ничего не найдено по запросу «{query}».</p>
+      <p>Ничего не найдено по запросу «{query}»{scope ? ` в папке «${scope.name}»${scope.nested ? " и вложенных" : ""}` : ""}.</p>
       <p class="caption">Можно писать обычными словами: «письма от Иванова про ремонт за октябрь», «что прислал Вася на прошлой неделе с вложением». Слово в кавычках ищется буквально.</p>
       <p class="caption">Операторы: от:, кому:, переписка:, тема:, вложение:, папка:, после:, до:, дата:, прочитано:нет, флаг:да</p>
     </div>
@@ -233,6 +247,28 @@
   }
   .link:hover {
     text-decoration: underline;
+  }
+
+  /* Рамка поиска: в какой папке искали. */
+  .scope {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    padding: var(--space-2) var(--space-4);
+    border-bottom: 1px solid var(--stroke-1);
+    background: var(--bg-layer-alt);
+    color: var(--fg-2);
+  }
+  .scope svg {
+    flex: none;
+    color: var(--fg-3);
+  }
+  .scope-text {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   /* Как понят запрос: чипы условий и тот же запрос операторами. */

@@ -61,6 +61,15 @@
   let searching = $state(false);
   /** Как понят запрос, по которому показаны результаты поиска. */
   let searchInfo = $state<SearchInfo | null>(null);
+  /**
+   * Рамка поиска (п. 56): папка, в которой (и во вложенных) ищется запрос; null — вся почта. Ставится
+   * строкой подсказки «Искать … в папке», видна полосой над результатами и живёт, пока они открыты.
+   */
+  let searchFolder = $state<Folder | null>(null);
+  const searchScope = $derived.by(() => {
+    const f = searchFolder;
+    return f ? { name: f.name, nested: folders.some((x) => x.parent_pk === f.folder_pk) } : null;
+  });
   /** Доводка запроса моделью (только по Enter и только при включённых ИИ-функциях). */
   let searchRefine = $state<SearchRefineState | null>(null);
   /** Что из ИИ доступно поиску; перечитывается не чаще раза в полминуты. */
@@ -1191,6 +1200,8 @@
   function hideSearch() {
     searchHits = null;
     searchInfo = null;
+    // Результаты закрыты — рамки больше не видно, и действовать она не должна.
+    searchFolder = null;
   }
 
   let searchAiAt = 0;
@@ -1219,7 +1230,7 @@
     searchTimer = setTimeout(async () => {
       searching = true;
       try {
-        const r = await api.search(q, 100);
+        const r = await api.search(q, 100, searchFolder?.folder_pk ?? null);
         if (seq === searchSeq) showSearch(q, r);
       } catch (e) {
         if (seq === searchSeq) error = errorMessage(e);
@@ -1237,7 +1248,7 @@
     resetSuggestions();
   }
 
-  /** Поиск сразу, без паузы ввода: Enter, выбор подсказки, «Искать во всей почте». */
+  /** Поиск сразу, без паузы ввода: Enter, выбор подсказки, «Искать во всей почте» или «в папке». */
   function runSearchNow() {
     cancelSearch();
     const q = query.trim();
@@ -1248,7 +1259,7 @@
     const seq = searchSeq;
     searching = true;
     api
-      .search(q, 100)
+      .search(q, 100, searchFolder?.folder_pk ?? null)
       .then((r) => {
         if (seq !== searchSeq) return;
         showSearch(q, r);
@@ -1275,7 +1286,7 @@
     if (seq !== searchSeq || !ai?.refine.available) return;
     searchRefine = { state: "running" };
     try {
-      const data = await api.searchRefine(q, 100);
+      const data = await api.searchRefine(q, 100, searchFolder?.folder_pk ?? null);
       if (seq !== searchSeq) return;
       if (!data) {
         searchRefine = null;
@@ -1442,8 +1453,21 @@
     query = q;
     finishPick();
   }
+  /** «Искать … во всей почте»: рамка папки снимается. */
   function searchAll() {
+    searchFolder = null;
     finishPick();
+  }
+  /** «Искать … в папке»: рамка — открытая папка со всеми вложенными (п. 56). */
+  function searchInFolder() {
+    if (!selectedFolder) return;
+    searchFolder = selectedFolder;
+    finishPick();
+  }
+  /** Полоса рамки над результатами, «Искать во всей почте»: тот же запрос без рамки. */
+  function searchEverywhere() {
+    searchFolder = null;
+    runSearchNow();
   }
   /**
    * Убрать подсказки людей и погасить запросы, что ещё идут (FindPeople с паузой): их ответы после
@@ -1481,7 +1505,8 @@
   function onSearchKey(e: KeyboardEvent) {
     if (e.key === "Enter") {
       e.preventDefault();
-      searchAll();
+      // Enter ищет там же, где сейчас: во всей почте или в выбранной рамке папки.
+      finishPick();
     }
   }
 
@@ -2216,7 +2241,7 @@
         <button type="button" class="search-clear" onmousedown={(e) => e.preventDefault()} onclick={clearSearch} aria-label="Очистить поиск" title={hint("Очистить поиск", "search-clear")}><svg width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" /></svg></button>
       {/if}
       {#if suggestVisible}
-        <SearchSuggest {query} people={suggestPeople} recent={recentQueries} loading={suggestLoading} primary={suggestTo ? "to" : "from"} onfrom={pickFrom} onto={pickTo} oncard={suggestCard} onrecent={pickRecent} onall={searchAll} />
+        <SearchSuggest {query} people={suggestPeople} recent={recentQueries} loading={suggestLoading} primary={suggestTo ? "to" : "from"} folder={selectedFolder?.name ?? null} onfrom={pickFrom} onto={pickTo} oncard={suggestCard} onrecent={pickRecent} onall={searchAll} onfolder={searchInFolder} />
       {/if}
     </div>
     <div class="top-right">
@@ -2250,7 +2275,7 @@
 
   <section class="list" class:off={section !== "mail"} aria-label="Список бесед">
     {#if searchHits !== null}
-      <SearchResults hits={searchHits} {searching} {query} info={searchInfo} refine={searchRefine} ai={searchAi} onopen={openConversationByPk} onopenwindow={(pk, subject) => void openMessageWindow(pk, subject)} onclear={clearSearch} onedit={editSearchQuery} onoperators={searchByOperators} onrefineclose={() => (searchRefine = null)} selectedPk={selected?.conversation_pk ?? null} />
+      <SearchResults hits={searchHits} {searching} {query} info={searchInfo} scope={searchScope} onscopeclear={searchEverywhere} refine={searchRefine} ai={searchAi} onopen={openConversationByPk} onopenwindow={(pk, subject) => void openMessageWindow(pk, subject)} onclear={clearSearch} onedit={editSearchQuery} onoperators={searchByOperators} onrefineclose={() => (searchRefine = null)} selectedPk={selected?.conversation_pk ?? null} />
     {:else}
       <ConversationList folder={selectedFolder} {conversations} {selected} {selectedPks} loading={loadingList} {hasMore} onselect={openConversation} onselection={onMultiSelection} onmore={loadMore} {folders} archiveFolderPk={archiveFolder?.folder_pk ?? null} onaction={onListAction} oncompose={composeFromConversation} onopendraft={openDraftFromConversation} onopenwindow={(c, drafts) => void openConversationWindow(c, drafts)} />
     {/if}

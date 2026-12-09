@@ -149,12 +149,13 @@ fn limit_of(limit: Option<usize>) -> usize {
     limit.unwrap_or(50).clamp(1, 200)
 }
 
-/// Поиск по локальной базе: письма и то, как понят запрос. Модель здесь не участвует.
+/// Поиск по локальной базе: письма и то, как понят запрос. Модель здесь не участвует. `folder` —
+/// рамка поиска (п. 56): папка, открытая в окне; ищется в ней и во вложенных. Без неё — весь ящик.
 #[tauri::command(async)]
-pub(crate) fn search(state: State<'_, AppState>, query: String, limit: Option<usize>) -> CmdResult<SearchDto> {
+pub(crate) fn search(state: State<'_, AppState>, query: String, limit: Option<usize>, folder: Option<i64>) -> CmdResult<SearchDto> {
     let started = Instant::now();
-    let outcome = state.store.search_understood(state.account, &query, limit_of(limit)).map_err(err)?;
-    info!(hits = outcome.hits.len(), chips = outcome.understood.chips.len(), unknown = outcome.understood.unknown.len(), relaxed = outcome.relaxed_note.is_some(), ms = started.elapsed().as_millis(), "поиск");
+    let outcome = state.store.search_understood_in(state.account, &query, limit_of(limit), folder).map_err(err)?;
+    info!(hits = outcome.hits.len(), chips = outcome.understood.chips.len(), unknown = outcome.understood.unknown.len(), relaxed = outcome.relaxed_note.is_some(), in_folder = folder.is_some(), ms = started.elapsed().as_millis(), "поиск");
     Ok(search_dto(&state, outcome))
 }
 
@@ -259,9 +260,10 @@ fn model_fields(p: &nlsearch::Parsed) -> ModelFields {
 
 /// Довести запрос быстрой моделью. `None` — модель ничего не добавила к разбору без неё (те же
 /// письма) или запрос ей не отдаётся (пустой, слишком длинный). Отказ — текстом: ИИ выключен,
-/// модель не назначена, сервер не ответил.
+/// модель не назначена, сервер не ответил. `folder` — та же рамка поиска, что у `search`: модель
+/// о ней не знает, в рамке ищутся и её условия, и запрос как он набран.
 #[tauri::command]
-pub(crate) async fn search_refine(query: String, limit: Option<usize>, state: State<'_, AppState>, ai: State<'_, AiState>) -> CmdResult<Option<RefinedDto>> {
+pub(crate) async fn search_refine(query: String, limit: Option<usize>, folder: Option<i64>, state: State<'_, AppState>, ai: State<'_, AiState>) -> CmdResult<Option<RefinedDto>> {
     let q = query.trim().to_string();
     if q.is_empty() || q.chars().count() > nlsearch::QUERY_MAX {
         return Ok(None);
@@ -304,9 +306,9 @@ pub(crate) async fn search_refine(query: String, limit: Option<usize>, state: St
     if composed.operators.trim().is_empty() {
         return Ok(None);
     }
-    let refined = store.search_at(state.account, &composed.operators, limit, today, tz.clone()).map_err(err)?;
+    let refined = store.search_at_in(state.account, &composed.operators, limit, today, tz.clone(), folder).map_err(err)?;
     // Те же письма, что нашёл разбор без модели, — предлагать нечего.
-    let plain = store.search_at(state.account, &q, limit, today, tz).map_err(err)?;
+    let plain = store.search_at_in(state.account, &q, limit, today, tz, folder).map_err(err)?;
     let ids = |o: &SearchOutcome| o.hits.iter().map(|h| h.item_pk).collect::<Vec<_>>();
     let same = ids(&plain) == ids(&refined);
     info!(cached, same, labels = composed.labels.len(), hits = refined.hits.len(), plain_hits = plain.hits.len(), ms = started.elapsed().as_millis(), "доводка запроса моделью");

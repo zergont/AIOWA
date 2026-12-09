@@ -1,11 +1,13 @@
 <script lang="ts">
   import type { SuggestPerson } from "../api";
+  import { ICON } from "../actions";
   import { primePhotos } from "../photos.svelte";
   import Avatar from "./Avatar.svelte";
 
   /**
    * Выпадающие подсказки под строкой поиска, как в OWA (п. 9 обкатки): раздел «От» с людьми
-   * (частые корреспонденты из базы, затем справочник), недавние запросы и «Искать … во всей почте».
+   * (частые корреспонденты из базы, затем справочник), недавние запросы, «Искать … в папке» — в
+   * открытой папке и вложенных (п. 56) — и «Искать … во всей почте».
    * В папках своих писем («Отправленные», «Черновики», «Исходящие») раздел называется «Кому», и
    * нажатие на человека ищет письма ему (п. 47): там ищут, кому писали, а не от кого пришло.
    * Нажатия внутри панели не уводят фокус из поля (pointerdown без действия по умолчанию).
@@ -17,13 +19,16 @@
     loading: boolean;
     /** Что ставит нажатие на человека: письма от него или письма ему. Второе — кнопкой рядом. */
     primary?: "from" | "to";
+    /** Имя открытой папки: строка «Искать … в папке»; null — папка не открыта, строки нет. */
+    folder?: string | null;
     onfrom: (p: SuggestPerson) => void;
     onto: (p: SuggestPerson) => void;
     oncard: (p: SuggestPerson, anchor: HTMLElement) => void;
     onrecent: (q: string) => void;
     onall: () => void;
+    onfolder?: () => void;
   }
-  let { query, people, recent, loading, primary = "from", onfrom, onto, oncard, onrecent, onall }: Props = $props();
+  let { query, people, recent, loading, primary = "from", folder = null, onfrom, onto, oncard, onrecent, onall, onfolder }: Props = $props();
 
   const text = $derived(query.trim());
   const showRecent = $derived(!text && recent.length > 0);
@@ -64,6 +69,12 @@
         <span class="recent-text">{r}</span>
       </button>
     {/each}
+  {/if}
+  {#if text && folder && onfolder}
+    <button type="button" class="row pick all" onclick={onfolder} title="В этой папке и во всех вложенных в неё">
+      <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d={ICON.folder} fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" /></svg>
+      <span class="recent-text">Искать «{text}» в папке «{folder}»</span>
+    </button>
   {/if}
   {#if text}
     <button type="button" class="row pick all" onclick={onall}>

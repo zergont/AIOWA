@@ -1160,10 +1160,11 @@ export const api = {
   /** Дешёвый ключ беседы: один запрос без тел и картинок. */
   conversationKey: (conversationPk: number) => invoke<MessageKey[]>("conversation_key", { conversationPk }),
   /** Поиск по локальной базе: письма и то, как понят запрос. Модель не участвует. */
-  search: (query: string, limit = 50) => invoke<SearchResult>("search", { query, limit }),
+  /** Поиск; `folder` — номер папки-рамки (п. 56): ищется в ней и во вложенных, без него — весь ящик. */
+  search: (query: string, limit = 50, folder: number | null = null) => invoke<SearchResult>("search", { query, limit, folder }),
   searchAiStatus: () => invoke<SearchAiStatus>("search_ai_status"),
   /** Доводка запроса быстрой моделью; `null` — модель ничего не добавила к разбору без неё. */
-  searchRefine: (query: string, limit = 50) => invoke<SearchRefined | null>("search_refine", { query, limit }),
+  searchRefine: (query: string, limit = 50, folder: number | null = null) => invoke<SearchRefined | null>("search_refine", { query, limit, folder }),
   searchRefineCancel: () => invoke<void>("search_refine_cancel"),
   searchDigestPreview: (req: DigestRequest) => invoke<DigestPreview>("search_digest_preview", { req }),
   /** «Кратко по найденному»: события (догрузка, контекст, куски ответа, итог) — в `onEvent`. */

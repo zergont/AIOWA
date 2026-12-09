@@ -1907,25 +1907,39 @@ impl Store {
 
     /// Поиск и то, как понят запрос; «сегодня» — по системным часам и поясу.
     pub fn search_understood(&self, account: AccountId, user_query: &str, limit: usize) -> Result<SearchOutcome> {
+        self.search_understood_in(account, user_query, limit, None)
+    }
+
+    /// Тот же поиск в рамке одной папки (п. 56): `folder` — папка, открытая в окне; ищется в ней и
+    /// во всех вложенных. `None` — весь ящик. Рамка задаётся номером папки, а не именем: папок с
+    /// одним именем («2025», «Архив») в ящике бывает несколько, и оператор `папка:` взял бы все.
+    pub fn search_understood_in(&self, account: AccountId, user_query: &str, limit: usize, folder: Option<i64>) -> Result<SearchOutcome> {
         let tz = jiff::tz::TimeZone::system();
         let today = Timestamp::now().to_zoned(tz.clone()).date();
-        self.search_at(account, user_query, limit, today, tz)
+        self.search_at_in(account, user_query, limit, today, tz, folder)
     }
 
     /// Поиск с заданным «сегодня» (тесты и замеры не зависят от календаря).
     pub fn search_at(&self, account: AccountId, user_query: &str, limit: usize, today: jiff::civil::Date, tz: jiff::tz::TimeZone) -> Result<SearchOutcome> {
+        self.search_at_in(account, user_query, limit, today, tz, None)
+    }
+
+    /// Поиск с заданным «сегодня» в рамке папки `folder` и вложенных в неё (см. `search_understood_in`).
+    pub fn search_at_in(&self, account: AccountId, user_query: &str, limit: usize, today: jiff::civil::Date, tz: jiff::tz::TimeZone, folder: Option<i64>) -> Result<SearchOutcome> {
         let understood = self.understand_query(account, user_query, today, tz)?;
         if understood.query.is_empty() {
             return Ok(SearchOutcome { hits: Vec::new(), understood, strict: 0, relaxed_note: None });
         }
-        let mut hits = self.search_query(account, &understood.query, limit)?;
+        let scope = folder.map(|pk| self.folder_subtree(account, pk)).transpose()?;
+        let scope = scope.as_deref();
+        let mut hits = self.search_query_in(account, &understood.query, limit, scope)?;
         let strict = hits.len();
         let mut relaxed_note = None;
         if strict < RELAX_BELOW
             && let Some((relaxed, note)) = &understood.relaxed
         {
             let seen: HashSet<i64> = hits.iter().map(|h| h.item_pk).collect();
-            let more: Vec<SearchHit> = self.search_query(account, relaxed, limit)?.into_iter().filter(|h| !seen.contains(&h.item_pk)).collect();
+            let more: Vec<SearchHit> = self.search_query_in(account, relaxed, limit, scope)?.into_iter().filter(|h| !seen.contains(&h.item_pk)).collect();
             if !more.is_empty() {
                 relaxed_note = Some(note.clone());
                 hits.extend(more);
@@ -1998,13 +2012,28 @@ impl Store {
     /// (тысячи писем у частого слова), ради одного письма вычитывал текст всех его вложений и
     /// разбирал большой текст заново на каждое вхождение слова — почти всё время поиска.
     pub fn search_query(&self, account: AccountId, q: &query::SearchQuery, limit: usize) -> Result<Vec<SearchHit>> {
+        self.search_query_in(account, q, limit, None)
+    }
+
+    /// Папка `folder_pk` и все вложенные в неё на любую глубину; удалённые вложенные не входят.
+    /// Папки с таким номером у ящика нет или она сама удалена — пусто.
+    pub fn folder_subtree(&self, account: AccountId, folder_pk: i64) -> Result<Vec<i64>> {
+        self.with_conn(|c| {
+            let mut st = c.prepare_cached(FOLDER_SUBTREE_SQL)?;
+            Ok(st.query_map(params![account.0, folder_pk], |r| r.get::<_, i64>(0))?.collect::<std::result::Result<Vec<_>, _>>()?)
+        })
+    }
+
+    /// `search_query` в рамке папок `scope` (номера): письма вне их не находятся. Условие `папка:`
+    /// из запроса действует внутри рамки; рамка без единой папки ничего не находит.
+    pub fn search_query_in(&self, account: AccountId, q: &query::SearchQuery, limit: usize, scope: Option<&[i64]>) -> Result<Vec<SearchHit>> {
         if q.is_empty() {
             return Ok(Vec::new());
         }
         let fts = q.fts_match();
         self.with_conn(|c| {
             // Папка — по служебному имени, по имени или по его началу.
-            let folders: Option<Vec<i64>> = match &q.folder {
+            let named: Option<Vec<i64>> = match &q.folder {
                 Some(name) => {
                     let mut st = c.prepare_cached(
                         "SELECT folder_pk FROM folders f WHERE f.account_id = ?1 AND f.deleted = 0
@@ -2013,6 +2042,11 @@ impl Store {
                     Some(st.query_map(params![account.0, name], |r| r.get::<_, i64>(0))?.collect::<std::result::Result<Vec<_>, _>>()?)
                 }
                 None => None,
+            };
+            let folders: Option<Vec<i64>> = match (scope, named) {
+                (Some(scope), Some(named)) => Some(named.into_iter().filter(|pk| scope.contains(pk)).collect()),
+                (Some(scope), None) => Some(scope.to_vec()),
+                (None, named) => named,
             };
             if folders.as_ref().is_some_and(Vec::is_empty) {
                 return Ok(Vec::new());
@@ -2339,6 +2373,15 @@ impl Store {
         })
     }
 }
+
+/// Папка `?2` ящика `?1` и вложенные в неё на любую глубину (`folder_subtree`). `UNION` без `ALL`:
+/// папка, записанная вложенной в саму себя, не зациклит обход. Вложенные ищутся по индексу родителя.
+const FOLDER_SUBTREE_SQL: &str = "WITH RECURSIVE sub(folder_pk, server_id) AS (
+        SELECT folder_pk, server_id FROM folders WHERE account_id = ?1 AND folder_pk = ?2 AND deleted = 0
+        UNION
+        SELECT f.folder_pk, f.server_id FROM folders f JOIN sub s ON f.parent_server_id = s.server_id
+         WHERE f.account_id = ?1 AND f.deleted = 0)
+ SELECT folder_pk FROM sub";
 
 /// Строки результата поиска. Номера писем — JSON-массивом; текст письма — тот же, что в индексе
 /// (`items_fts_src`): загруженный текст или начало письма.
@@ -3503,6 +3546,137 @@ mod tests {
         let only = s.search(acc, "после:2026-10-01", 10).unwrap();
         assert_eq!(ids(only).len(), 2);
         assert!(s.search(acc, "", 10).unwrap().is_empty());
+    }
+
+    /// Поиск в открытой папке (п. 56): рамка — папка и вложенные в неё, по номеру, а не по имени.
+    #[test]
+    fn search_in_folder_covers_nested_folders() {
+        let s = tmp_store("search-in-folder");
+        let acc = s.account("h", "u").unwrap();
+        // Две папки «2025» у разных родителей: по имени их не различить.
+        let mut second_2025 = folder_with("2025", None, Some("IPF.Note"), Some("Счета"), 10);
+        second_2025.id = FolderId { id: "F-Счета-2025".into(), change_key: Some("ck".into()) };
+        s.upsert_folders(
+            acc,
+            &[
+                folder("Входящие", Some("inbox")),
+                folder("Проекты", None),
+                folder_with("2025", None, Some("IPF.Note"), Some("Проекты"), 10),
+                folder_with("Январь", None, Some("IPF.Note"), Some("2025"), 10),
+                folder("Счета", None),
+                second_2025,
+            ],
+        )
+        .unwrap();
+        let pk = |server_id: &str| -> i64 { s.debug_query(&format!("SELECT folder_pk FROM folders WHERE server_id = '{server_id}'")).unwrap()[1].parse().unwrap() };
+        let (inbox, projects, y2025, january, bills, bills_2025) = (pk("F-Входящие"), pk("F-Проекты"), pk("F-2025"), pk("F-Январь"), pk("F-Счета"), pk("F-Счета-2025"));
+        for (folder_pk, id) in [(inbox, "IN"), (projects, "P"), (y2025, "P25"), (january, "P25J"), (bills, "B"), (bills_2025, "B25")] {
+            s.apply_item_changes(acc, folder_pk, &[ItemChange::Create(meta_at(id, "Договор поставки", "2026-10-10T10:00:00Z", Some(id)))]).unwrap();
+        }
+        let item = |id: &str| -> i64 { s.debug_query(&format!("SELECT item_pk FROM items WHERE server_id = '{id}'")).unwrap()[1].parse().unwrap() };
+        let found = |query: &str, folder: Option<i64>| -> Vec<i64> {
+            let mut pks: Vec<i64> = s.search_understood_in(acc, query, 10, folder).unwrap().hits.into_iter().map(|h| h.item_pk).collect();
+            pks.sort();
+            pks
+        };
+        let of = |ids: &[&str]| -> Vec<i64> {
+            let mut pks: Vec<i64> = ids.iter().map(|id| item(id)).collect();
+            pks.sort();
+            pks
+        };
+
+        let mut tree = s.folder_subtree(acc, projects).unwrap();
+        tree.sort();
+        let mut expect = vec![projects, y2025, january];
+        expect.sort();
+        assert_eq!(tree, expect, "папка и вложенные на любую глубину");
+        assert_eq!(s.folder_subtree(acc, january).unwrap(), [january]);
+        assert!(s.folder_subtree(acc, 9_999).unwrap().is_empty());
+
+        assert_eq!(found("договор", None).len(), 6, "без рамки — весь ящик");
+        assert_eq!(found("договор", Some(projects)), of(&["P", "P25", "P25J"]), "папка с вложенными");
+        assert_eq!(found("договор", Some(y2025)), of(&["P25", "P25J"]), "тёзка «2025» в «Счетах» не захвачена");
+        assert_eq!(found("договор", Some(bills_2025)), of(&["B25"]));
+        assert_eq!(found("договор", Some(inbox)), of(&["IN"]));
+        // Условие «папка:» действует внутри рамки: вне её тёзки не находятся, чужая папка — пусто.
+        assert_eq!(found("договор папка:2025", None), of(&["P25", "B25"]), "по имени — обе «2025»");
+        assert_eq!(found("договор папка:2025", Some(projects)), of(&["P25"]));
+        assert!(found("договор папка:входящие", Some(projects)).is_empty());
+        // Одни условия без слов — тоже в рамке; пустой запрос и несуществующая папка — ничего.
+        assert_eq!(found("после:2026-10-01", Some(bills)), of(&["B", "B25"]));
+        assert!(found("", Some(projects)).is_empty());
+        assert!(found("договор", Some(9_999)).is_empty(), "папки нет — ничего, а не весь ящик");
+
+        // Удалённая вложенная папка из рамки выпадает.
+        s.with_conn(|c| Ok(c.execute("UPDATE folders SET deleted = 1 WHERE folder_pk = ?1", params![january])?)).unwrap();
+        assert_eq!(found("договор", Some(projects)), of(&["P", "P25"]));
+        assert!(s.folder_subtree(acc, january).unwrap().is_empty(), "удалённая папка рамкой не бывает");
+
+        // Вложенные читаются по индексу родителя, без перебора папок.
+        let plan = s
+            .with_conn(|c| {
+                let mut st = c.prepare(&format!("EXPLAIN QUERY PLAN {FOLDER_SUBTREE_SQL}"))?;
+                let rows = st.query_map(params![1, 1], |r| r.get::<_, String>("detail"))?;
+                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .unwrap()
+            .join("\n");
+        assert!(plan.contains("USING INDEX folders_parent"), "{plan}");
+    }
+
+    /// Живая проверка на КОПИИ настоящей базы (п. 56): поиск в папке с вложенными. Без переменных
+    /// окружения тест ничего не делает. Печатаются только счётчики — ни имён папок, ни тем.
+    /// `AIOWA_LIVE_DB` — копия `mail.db` в каталоге `live-copy`, `AIOWA_LIVE_HOST` и
+    /// `AIOWA_LIVE_USER` — учётная запись.
+    #[test]
+    #[ignore = "живая проверка на копии базы, запускается вручную"]
+    fn live_copy_folder_scope() {
+        let var = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+        let (Some(db), Some(host), Some(user)) = (var("AIOWA_LIVE_DB"), var("AIOWA_LIVE_HOST"), var("AIOWA_LIVE_USER")) else {
+            eprintln!("нужны AIOWA_LIVE_DB, AIOWA_LIVE_HOST и AIOWA_LIVE_USER");
+            return;
+        };
+        assert!(db.replace('\\', "/").contains("/live-copy/"), "только копия базы в каталоге live-copy");
+        let s = Store::open(&db).unwrap();
+        let acc = s.account(&host, &user).unwrap();
+        // Папки, в которых есть вложенные, — у них рамка шире самой папки; самые людные первыми.
+        let parents: Vec<i64> = s
+            .with_conn(|c| {
+                let mut st = c.prepare(
+                    "SELECT p.folder_pk FROM folders p WHERE p.account_id = ?1 AND p.deleted = 0
+                        AND EXISTS (SELECT 1 FROM folders k WHERE k.account_id = ?1 AND k.deleted = 0 AND k.parent_server_id = p.server_id)
+                      ORDER BY p.total_count DESC LIMIT 8",
+                )?;
+                Ok(st.query_map(params![acc.0], |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .unwrap();
+        let folders_total: i64 = s.with_conn(|c| Ok(c.query_row("SELECT count(*) FROM folders WHERE account_id = ?1 AND deleted = 0", params![acc.0], |r| r.get(0))?)).unwrap();
+        println!("папок в ящике: {folders_total}, из них с вложенными (до 8 самых людных): {}", parents.len());
+        for query in ["после:2000-01-01", "вложение:"] {
+            let everywhere = s.search_understood_in(acc, query, 200, None).unwrap().hits.len();
+            println!("запрос «{query}»: во всей почте {everywhere} (предел 200)");
+            for (n, folder) in parents.iter().enumerate() {
+                let tree = s.folder_subtree(acc, *folder).unwrap();
+                let started = std::time::Instant::now();
+                let hits = s.search_understood_in(acc, query, 200, Some(*folder)).unwrap().hits;
+                let ms = started.elapsed().as_millis();
+                let pks = serde_json::to_string(&hits.iter().map(|h| h.item_pk).collect::<Vec<_>>()).unwrap();
+                let marks = serde_json::to_string(&tree).unwrap();
+                // Сколько найденных лежит вне рамки (должно быть 0) и сколько — не в самой папке, а во вложенных.
+                let (outside, nested): (i64, i64) = s
+                    .with_conn(|c| {
+                        Ok(c.query_row(
+                            "SELECT COALESCE(SUM(i.folder_pk NOT IN (SELECT value FROM json_each(?2))), 0), COALESCE(SUM(i.folder_pk <> ?3), 0)
+                               FROM items i WHERE i.item_pk IN (SELECT value FROM json_each(?1))",
+                            params![pks, marks, folder],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )?)
+                    })
+                    .unwrap();
+                assert_eq!(outside, 0, "письмо вне рамки папки");
+                println!("  папка {}: в рамке папок {}, найдено {}, из них во вложенных {nested}, вне рамки {outside}; {ms} мс", n + 1, tree.len(), hits.len());
+            }
+        }
     }
 
     #[test]
