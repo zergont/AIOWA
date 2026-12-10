@@ -387,6 +387,12 @@ export interface DraftAttachment {
   content_type: string | null;
 }
 
+/** Запись вложения в локальной базе: ею оно открывается как вложение письма (окно просмотра или системное приложение). */
+export interface StoredAttachment {
+  item_pk: number;
+  attachment_pk: number;
+}
+
 /** Открытый черновик в заготовке композера: откуда он и какие вложения уже на сервере. */
 export interface DraftInfo {
   item_pk: number | null;
@@ -1325,6 +1331,14 @@ export const api = {
    * (или скачивает) и отдаёт копию как выбранный файл.
    */
   attachmentToCompose: (attachmentPk: number) => invoke<PickedFile>("attachment_to_compose", { attachmentPk }),
+  /** Открыть системным приложением файл, приложенный к письму и ещё не загруженный на сервер (п. 57 обкатки). */
+  composeFileOpen: (path: string) => invoke<void>("compose_file_open", { path }),
+  /**
+   * Вложение черновика, записи которого у окна нет (п. 57): запись в базе, если черновик уже
+   * синхронизирован, — дальше окно открывает его как вложение письма; иначе бэкенд сам скачал файл и
+   * отдал его системному приложению (null).
+   */
+  composeAttachmentOpen: (draftServerId: string, attachmentServerId: string) => invoke<StoredAttachment | null>("compose_attachment_open", { draftServerId, attachmentServerId }),
   /** Содержимое копии, сохранённой attachmentDrop: по нему окно показывает картинку текста после восстановления письма. */
   attachmentDroppedRead: (path: string) => invoke<ArrayBuffer>("attachment_dropped_read", { path }),
   attachmentDrop: async (file: File) => {

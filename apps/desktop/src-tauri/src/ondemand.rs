@@ -157,7 +157,7 @@ pub(crate) fn is_unsafe_to_open(name: Option<&str>) -> bool {
 }
 
 /// Лимит вложения по клику: не меньше лимита синхронизации из настроек.
-fn click_limit(store: &Store, account: aiowa_core::AccountId) -> u64 {
+pub(crate) fn click_limit(store: &Store, account: aiowa_core::AccountId) -> u64 {
     ATTACHMENT_MAX_BYTES.max(crate::settings::Prefs::load(store, account).max_attachment_bytes())
 }
 

@@ -33,7 +33,7 @@
 //! адресата. Цитату оригинала (и вложения оригинала у пересылки) при создании добавляет сервер,
 //! клиент передаёт только новую часть.
 
-use crate::ondemand::{describe_transport, is_stale_object, timed_out};
+use crate::ondemand::{click_limit, describe_transport, is_stale_object, is_unsafe_to_open, timed_out};
 use crate::sync::SyncState;
 use crate::{build_message, err, prepare_attachments, AppState, CmdResult, ComposeRecipientDto, InlineMap, MessageDto, ParticipantDto, RecipientDto};
 use aiowa_core::{AccountId, AttachmentMeta, BodyType, ComposeKind, DistinguishedFolder, DraftContent, FolderRef, Importance, ItemId, MessageFull, MessageMeta, OutgoingAttachment, OutgoingMessage, Participant};
@@ -44,7 +44,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::ipc::Channel;
@@ -2363,6 +2363,8 @@ pub(crate) async fn attachments_pick(app: AppHandle) -> CmdResult<Vec<PickedFile
     }
     let Some(chosen) = dialog.pick_files().await else { return Ok(vec![]) };
     let paths: Vec<std::path::PathBuf> = chosen.iter().map(|f| f.path().to_path_buf()).collect();
+    // Выбранные файлы можно будет открыть щелчком по чипу вложения (`compose_file_open`).
+    remember_picked(&paths);
     tauri::async_runtime::spawn_blocking(move || {
         Ok(paths
             .into_iter()
@@ -2399,12 +2401,17 @@ pub(crate) fn dropped_file_name(raw: &str) -> String {
     if clean.is_empty() { "вложение".into() } else { clean }
 }
 
+/// Файл — копия в `dropped/<каталог>/<имя>`. Путь с `..` не годится: по составу он похож на
+/// копию, а указывает наружу (`dropped/../файл` — это файл рядом с базой).
+fn is_dropped_copy(store: &Store, file: &Path) -> bool {
+    !file.components().any(|c| matches!(c, std::path::Component::ParentDir)) && file.parent().and_then(Path::parent) == Some(dropped_dir(store).as_path())
+}
+
 /// Убрать копии файлов отправленного письма (только те, что лежат в `dropped`).
 fn forget_dropped(store: &Store, paths: &[String]) {
-    let root = dropped_dir(store);
     for p in paths {
-        let Some(dir) = Path::new(p.trim()).parent() else { continue };
-        if dir.parent() == Some(root.as_path())
+        let file = Path::new(p.trim());
+        if let Some(dir) = file.parent().filter(|_| is_dropped_copy(store, file))
             && let Err(e) = std::fs::remove_dir_all(dir)
         {
             warn!(error = %e, "копия перетащенного файла не убрана");
@@ -2498,12 +2505,176 @@ pub(crate) async fn stage_attachment(state: &AppState, sync: &SyncState, od: &cr
 #[tauri::command(async)]
 pub(crate) fn attachment_dropped_read(path: String, state: State<'_, AppState>) -> CmdResult<tauri::ipc::Response> {
     let file = Path::new(path.trim());
-    if file.parent().and_then(Path::parent) != Some(dropped_dir(&state.store).as_path()) {
+    if !is_dropped_copy(&state.store, file) {
         return Err("Файл не из копий вложений письма".into());
     }
     let bytes = std::fs::read(file).map_err(|_| "Копия картинки письма не найдена".to_string())?;
     check_sizes(&[("картинка".into(), bytes.len() as u64)])?;
     Ok(tauri::ipc::Response::new(bytes))
+}
+
+// --- открыть вложение письма, которое пишется (п. 57 обкатки) ---------------------------------
+// Чип вложения в письме, которое пишется, открывает файл, как в карточке письма. Вложение с записью
+// в базе (черновик, открытый из «Черновиков»; вложение пересылаемого письма) окно открывает теми
+// же командами, что и в карточке. Здесь — два случая без записи: файл, приложенный с диска, и
+// вложение черновика, о котором пока знает только сервер.
+
+/// Сколько путей из диалога «Вложить файлы» помнить.
+const PICKED_KEEP: usize = 256;
+
+/// Файлы, выбранные диалогом «Вложить файлы» в этом запуске: `compose_file_open` отдаёт системе
+/// только их, копии из `dropped` и файлы локальных черновиков, а не любой путь, присланный окном.
+static PICKED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+fn remember_picked(paths: &[PathBuf]) {
+    let mut picked = PICKED.lock().unwrap_or_else(|p| p.into_inner());
+    for p in paths {
+        picked.retain(|x| x != p);
+        picked.push(p.clone());
+    }
+    let excess = picked.len().saturating_sub(PICKED_KEEP);
+    picked.drain(..excess);
+}
+
+/// Файл принадлежит письму, которое пишется: копия в `dropped` (брошенный файл, вложение другого
+/// письма, файл от агента), выбран диалогом в этом запуске или записан во вложениях локального
+/// черновика (письмо восстановлено после перезапуска — диалог был в прошлом запуске).
+fn is_letter_file(store: &Store, account: AccountId, file: &Path) -> bool {
+    if is_dropped_copy(store, file) {
+        return true;
+    }
+    if PICKED.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|p| p == file) {
+        return true;
+    }
+    store.local_drafts(account).is_ok_and(|drafts| drafts.iter().any(|d| serde_json::from_str::<Vec<PickedFile>>(&d.attachments_json).is_ok_and(|files| files.iter().any(|f| Path::new(f.path.trim()) == file))))
+}
+
+/// Можно ли отдать файл письма системному приложению; текст отказа — для пользователя.
+fn letter_file_openable(store: &Store, account: AccountId, file: &Path) -> CmdResult<()> {
+    if !is_letter_file(store, account, file) {
+        return Err("Этот файл не из вложений письма".into());
+    }
+    if !file.is_file() {
+        return Err("Файла уже нет на диске — приложите его заново".into());
+    }
+    if is_unsafe_to_open(file.file_name().and_then(|n| n.to_str())) {
+        return Err("Файлы такого типа открывать небезопасно".into());
+    }
+    Ok(())
+}
+
+fn open_in_system(file: &Path) -> CmdResult<()> {
+    open::that_detached(file).map_err(|e| {
+        warn!(error = %e, "системное приложение не открыло файл письма");
+        "Не удалось открыть файл системным приложением".to_string()
+    })
+}
+
+/// Открыть системным приложением файл, приложенный к письму и ещё не загруженный на сервер.
+#[tauri::command]
+pub(crate) async fn compose_file_open(path: String, state: State<'_, AppState>) -> CmdResult<()> {
+    let file = PathBuf::from(path.trim());
+    let (store, account) = (state.store.clone(), state.account);
+    tauri::async_runtime::spawn_blocking(move || {
+        letter_file_openable(&store, account, &file)?;
+        open_in_system(&file)
+    })
+    .await
+    .map_err(err)?
+}
+
+/// Запись вложения в локальной базе: по ней окно открывает его теми же командами, что вложение письма.
+#[derive(Serialize, Debug, PartialEq, Eq)]
+pub(crate) struct StoredAttachmentDto {
+    item_pk: i64,
+    attachment_pk: i64,
+}
+
+/// Запись вложения черновика в базе по серверным номерам письма и вложения — если синхронизация
+/// уже принесла черновик с этим вложением.
+fn stored_draft_attachment(store: &Store, account: AccountId, draft_server_id: &str, attachment_server_id: &str) -> CmdResult<Option<StoredAttachmentDto>> {
+    let Some((item_pk, false)) = store.item_pk_by_server_id(account, draft_server_id).map_err(err)? else { return Ok(None) };
+    let rows = store.attachments_of_item(item_pk).map_err(err)?;
+    Ok(rows.into_iter().find(|r| r.server_id == attachment_server_id).map(|r| StoredAttachmentDto { item_pk, attachment_pk: r.attachment_pk }))
+}
+
+/// Сколько скачанных копий вложений черновика помнить.
+const FETCHED_KEEP: usize = 64;
+
+/// Копии вложений черновика, скачанные `compose_attachment_open` в этом запуске (номер вложения на
+/// сервере → файл): повторный щелчок не качает файл заново.
+static FETCHED: std::sync::Mutex<Vec<(String, PathBuf)>> = std::sync::Mutex::new(Vec::new());
+
+fn fetched_copy(attachment_server_id: &str) -> Option<PathBuf> {
+    FETCHED.lock().unwrap_or_else(|p| p.into_inner()).iter().find(|(id, _)| id == attachment_server_id).map(|(_, p)| p.clone()).filter(|p| p.is_file())
+}
+
+fn remember_fetched(attachment_server_id: &str, path: &Path) {
+    let mut fetched = FETCHED.lock().unwrap_or_else(|p| p.into_inner());
+    fetched.retain(|(id, _)| id != attachment_server_id);
+    fetched.push((attachment_server_id.to_string(), path.to_path_buf()));
+    let excess = fetched.len().saturating_sub(FETCHED_KEEP);
+    fetched.drain(..excess);
+}
+
+/// Открыть вложение черновика, записи которого у окна нет: черновик сохранён этим композером
+/// (сохранение с файлами, неудачная отправка, «Развернуть») или перенесён в окно. Если
+/// синхронизация уже принесла черновик в базу — возвращает запись, и окно открывает вложение как
+/// вложение письма (окно просмотра или системное приложение). Иначе файл скачивается с сервера
+/// копией в `dropped` и отдаётся системному приложению (`None`): окну просмотра нужна запись в
+/// базе. Имя, тип и размер берутся у сервера, а не у окна: по имени решается, можно ли открывать.
+#[tauri::command]
+pub(crate) async fn compose_attachment_open(draft_server_id: String, attachment_server_id: String, state: State<'_, AppState>, sync: State<'_, Arc<SyncState>>, cs: State<'_, ComposeState>) -> CmdResult<Option<StoredAttachmentDto>> {
+    let (draft_id, att_id) = (draft_server_id.trim().to_string(), attachment_server_id.trim().to_string());
+    let (store, account, d, a) = (state.store.clone(), state.account, draft_id.clone(), att_id.clone());
+    if let Some(found) = tauri::async_runtime::spawn_blocking(move || stored_draft_attachment(&store, account, &d, &a)).await.map_err(err)?? {
+        return Ok(Some(found));
+    }
+    if let Some(copy) = fetched_copy(&att_id) {
+        tauri::async_runtime::spawn_blocking(move || open_in_system(&copy)).await.map_err(err)??;
+        return Ok(None);
+    }
+    let started = Instant::now();
+    let transport = sync.transport().await.map_err(|e| e.to_string())?;
+    let draft = step(&sync, "GetItem", REREAD_TIMEOUT, transport.get_draft(&cs.item_id(&draft_id))).await.map_err(|f| f.message)?;
+    let meta = draft.file_attachments().find(|m| m.id == att_id).cloned().ok_or_else(|| "Этого вложения в черновике уже нет".to_string())?;
+    // Имя, под которым файл ляжет на диск: по нему и по имени с сервера решается, можно ли открывать.
+    let name = dropped_file_name(meta.name.as_deref().unwrap_or(""));
+    if is_unsafe_to_open(meta.name.as_deref()) || is_unsafe_to_open(Some(&name)) {
+        return Err("Файлы такого типа открывать небезопасно".into());
+    }
+    let limit = click_limit(&state.store, state.account);
+    if meta.size.is_some_and(|s| s.max(0) as u64 > limit) {
+        return Err(format!("Файл больше лимита {} МБ", limit / (1024 * 1024)));
+    }
+    let content = step(&sync, "GetAttachment", ATTACH_TIMEOUT, transport.get_attachment(&att_id, limit)).await.map_err(|f| f.message)?;
+    let dir = dropped_dir(&state.store).join(uuid::Uuid::new_v4().simple().to_string());
+    let declared = meta.content_type.clone().or(content.content_type);
+    let bytes = content.bytes;
+    let size = bytes.len();
+    let path = tauri::async_runtime::spawn_blocking(move || -> CmdResult<PathBuf> {
+        let path = dir.join(&name);
+        std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, &bytes)).map_err(|e| {
+            warn!(error = %e, bytes = bytes.len(), "вложение черновика не сохранено для просмотра");
+            let _ = std::fs::remove_dir_all(&dir);
+            "Не удалось сохранить файл вложения".to_string()
+        })?;
+        if let Err(e) = aiowa_store::mark_from_internet(&path) {
+            warn!(error = %e, "не удалось поставить метку Zone.Identifier на вложение черновика");
+        }
+        // Вложенное письмо системе не отдаётся (п. 30), а окну просмотра нужна запись в базе.
+        if crate::embedded::is_message_file(Some(&name), declared.as_deref(), &path) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err("Это вложенное письмо: оно откроется в окне просмотра, когда черновик дойдёт до локальной базы — после ближайшей синхронизации".into());
+        }
+        Ok(path)
+    })
+    .await
+    .map_err(err)??;
+    info!(bytes = size, ms = started.elapsed().as_millis() as u64, "вложение черновика скачано для просмотра");
+    remember_fetched(&att_id, &path);
+    tauri::async_runtime::spawn_blocking(move || open_in_system(&path)).await.map_err(err)??;
+    Ok(None)
 }
 
 /// Для сквозных тестов сервера (`mcp.rs`): то, что делает окно с письмом агента.
@@ -2687,6 +2858,44 @@ mod tests {
         let on_server = [meta("image.png", true, Some("<A1@aiowa>"))];
         let left = filter_new_files(vec![file("image.png", Some("a1@aiowa")), file("image.png", Some("c3@aiowa")), file("image.png", None)], &on_server);
         assert_eq!(left.iter().map(|f| f.content_id.as_deref()).collect::<Vec<_>>(), vec![Some("c3@aiowa"), None]);
+    }
+
+    #[test]
+    fn fetched_draft_attachment_is_reused_while_its_copy_exists() {
+        // П. 57: вложение черновика, скачанное для просмотра, второй щелчок не качает заново.
+        let dir = std::env::temp_dir().join(format!("aiowa-p57-fetched-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("смета.pdf");
+        std::fs::write(&file, b"pdf").unwrap();
+        remember_fetched("P57-ATT-1", &file);
+        assert_eq!(fetched_copy("P57-ATT-1"), Some(file.clone()));
+        assert_eq!(fetched_copy("P57-ATT-другое"), None);
+        // Копию убрали (письмо отправлено, `forget_dropped`) — качать заново, а не открывать пустоту.
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(fetched_copy("P57-ATT-1"), None);
+        // Память ограничена: старые записи вытесняются.
+        for i in 0..FETCHED_KEEP + 5 {
+            remember_fetched(&format!("P57-MANY-{i}"), &dir.join("нет.pdf"));
+        }
+        let kept = FETCHED.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(kept.len() <= FETCHED_KEEP, "записей {}", kept.len());
+        assert!(!kept.iter().any(|(id, _)| id == "P57-ATT-1" || id == "P57-MANY-0"));
+        assert!(kept.iter().any(|(id, _)| *id == format!("P57-MANY-{}", FETCHED_KEEP + 4)));
+        drop(kept);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_name_of_a_draft_attachment_is_checked_before_opening() {
+        // П. 57: имя с сервера чистится перед записью на диск — запрет открытия смотрит и на итог.
+        for raw in ["запуск.bat", "запуск.bat.", "запуск.bat  ", "отчёт.pdf.exe", "папка/запуск.cmd", "a:b.vbs"] {
+            let disk = dropped_file_name(raw);
+            assert!(is_unsafe_to_open(Some(raw)) || is_unsafe_to_open(Some(&disk)), "{raw:?} ляжет как {disk:?}");
+        }
+        for raw in ["смета.pdf", "таблица.xlsx", "фото.JPG", "без расширения", ""] {
+            assert!(!is_unsafe_to_open(Some(raw)) && !is_unsafe_to_open(Some(&dropped_file_name(raw))), "{raw:?}");
+        }
     }
 
     #[test]
@@ -3302,6 +3511,89 @@ mod tests {
             assert!(local_draft(&store, pks[1]).unwrap().body_html.is_none());
             assert_eq!(local_draft(&store, pks[2]).err().as_deref(), Some("Это письмо не черновик"));
             assert_eq!(local_draft(&store, 999_999).err().as_deref(), Some("Черновик удалён"));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn draft_attachment_is_found_in_the_local_base_by_server_ids() {
+            // П. 57: вложение черновика, которое синхронизация уже принесла, окно открывает как вложение письма.
+            let messages = [full("D1", true, "<p>текст</p>", None, vec![att("f1", "смета.pdf", false), att("f2", "акт.pdf", false)]), full("D2", true, "<p>другой</p>", None, vec![att("g1", "план.pdf", false)])];
+            let (store, dir, pks) = setup("p57-stored", &messages);
+            let acc = store.account("h", "u").unwrap();
+
+            let found = stored_draft_attachment(&store, acc, "D1", "f2").unwrap().unwrap();
+            assert_eq!(found.item_pk, pks[0]);
+            let row = store.attachment(found.attachment_pk).unwrap().unwrap();
+            assert_eq!((row.item_pk, row.server_id.as_str(), row.name.as_deref()), (pks[0], "f2", Some("акт.pdf")));
+            // Вложение другого письма по номеру этого черновика не находится, как и неизвестные номера.
+            assert_eq!(stored_draft_attachment(&store, acc, "D1", "g1").unwrap(), None);
+            assert_eq!(stored_draft_attachment(&store, acc, "D1", "нет такого").unwrap(), None);
+            assert_eq!(stored_draft_attachment(&store, acc, "нет такого", "f1").unwrap(), None);
+            // Черновик, удалённый в базе, записью не считается: дальше решает сервер.
+            store.mark_items_deleted(acc, &[ItemId { id: "D1".into(), change_key: None }]).unwrap();
+            assert_eq!(stored_draft_attachment(&store, acc, "D1", "f2").unwrap(), None);
+            assert!(stored_draft_attachment(&store, acc, "D2", "g1").unwrap().is_some());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn only_files_of_the_letter_are_given_to_the_system() {
+            // П. 57: файл письма открывается системным приложением, только если приложение само его выдало.
+            let (store, dir, _) = setup("p57-files", &[]);
+            let acc = store.account("h", "u").unwrap();
+            let refusal = |file: &Path| letter_file_openable(&store, acc, file).err();
+
+            // Копия в `dropped/<uuid>/` — брошенный файл, вложение другого письма, файл от агента.
+            let copies = dropped_dir(&store).join("0123abcd");
+            std::fs::create_dir_all(&copies).unwrap();
+            let copy = copies.join("смета.pdf");
+            std::fs::write(&copy, b"pdf").unwrap();
+            assert_eq!(refusal(&copy), None);
+
+            // Посторонние пути: файл рядом с базой, сама база, файл прямо в `dropped` и глубже копии.
+            let outside = dir.join("посторонний.pdf");
+            std::fs::write(&outside, b"x").unwrap();
+            let flat = dropped_dir(&store).join("прямо.pdf");
+            std::fs::write(&flat, b"x").unwrap();
+            let deep = copies.join("глубже");
+            std::fs::create_dir_all(&deep).unwrap();
+            std::fs::write(deep.join("файл.pdf"), b"x").unwrap();
+            // Путь с `..` по составу похож на копию, а указывает на файл рядом с базой.
+            let escaped = dropped_dir(&store).join("..").join("посторонний.pdf");
+            assert!(escaped.is_file() && !is_dropped_copy(&store, &escaped) && is_dropped_copy(&store, &copy));
+            for foreign in [outside.clone(), dir.join("mail.db"), flat, deep.join("файл.pdf"), escaped.clone(), copies.join("..").join("..").join("mail.db")] {
+                assert_eq!(refusal(&foreign).as_deref(), Some("Этот файл не из вложений письма"), "{}", foreign.display());
+            }
+            // И уборка копий отправленного письма по такому пути не трогает каталог базы.
+            forget_dropped(&store, &[escaped.to_string_lossy().into_owned()]);
+            assert!(outside.is_file() && copy.is_file());
+
+            // Выбран диалогом «Вложить файлы» в этом запуске.
+            remember_picked(std::slice::from_ref(&outside));
+            assert_eq!(refusal(&outside), None);
+
+            // Записан во вложениях локального черновика: письмо восстановлено после перезапуска.
+            let restored = dir.join("из прошлого запуска.docx");
+            std::fs::write(&restored, b"x").unwrap();
+            assert_eq!(refusal(&restored).as_deref(), Some("Этот файл не из вложений письма"));
+            let req = request(r#"{"kind":"new","reference_item_pk":null}"#);
+            let picked = vec![PickedFile { path: restored.to_string_lossy().into_owned(), name: "из прошлого запуска.docx".into(), size: 1, cid: None }];
+            store.local_draft_save(acc, &LocalDraftDto::sending("L57", &req, "SRV", picked).to_row().unwrap()).unwrap();
+            assert_eq!(refusal(&restored), None);
+
+            // Исполняемое не открывается, даже если это файл письма; пропавший файл — понятный отказ.
+            let script = copies.join("запуск.bat");
+            std::fs::write(&script, b"echo").unwrap();
+            assert_eq!(refusal(&script).as_deref(), Some("Файлы такого типа открывать небезопасно"));
+            std::fs::remove_file(&copy).unwrap();
+            assert_eq!(refusal(&copy).as_deref(), Some("Файла уже нет на диске — приложите его заново"));
+
+            // Память диалога ограничена: давние пути вытесняются, свежие остаются.
+            let many: Vec<PathBuf> = (0..PICKED_KEEP + 5).map(|i| dir.join(format!("p{i}.txt"))).collect();
+            remember_picked(&many);
+            assert!(!is_letter_file(&store, acc, &outside));
+            assert!(is_letter_file(&store, acc, &many[PICKED_KEEP + 4]) && !is_letter_file(&store, acc, &many[0]));
+            assert!(PICKED.lock().unwrap_or_else(|p| p.into_inner()).len() <= PICKED_KEEP);
             let _ = std::fs::remove_dir_all(&dir);
         }
 

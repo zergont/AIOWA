@@ -959,6 +959,8 @@ pub fn run() {
             compose::attachments_pick,
             compose::attachment_drop,
             compose::attachment_dropped_read,
+            compose::compose_file_open,
+            compose::compose_attachment_open,
             compose::attachment_to_compose,
             directory::directory_search,
             directory::contact_card,

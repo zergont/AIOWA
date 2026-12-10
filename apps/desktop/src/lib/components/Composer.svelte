@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount, tick, untrack } from "svelte";
-  import { api, draftAgent, errorMessage, failNetwork, failOriginalGone, failRetryable, formatSize, fullDate, isInlinePicture, messageNeedsFetch, onSyncProgress, personLabel, type ComposeContext, type ComposeRecipient, type ComposeRequest, type DraftAttachment, type DraftRef, type Importance, type LocalDraft, type Message, type PickedFile, type SignatureDto, type UploadProgress } from "../api";
+  import { api, draftAgent, errorMessage, failNetwork, failOriginalGone, failRetryable, formatSize, fullDate, isInlinePicture, isPreviewable, messageNeedsFetch, onSyncProgress, personLabel, type Attachment, type ComposeContext, type ComposeRecipient, type ComposeRequest, type DraftAttachment, type DraftRef, type Importance, type LocalDraft, type Message, type PickedFile, type SignatureDto, type UploadProgress } from "../api";
   import { COMPOSE_TITLE, ICON } from "../actions";
   import { isValidEmail, mergeRecipients } from "../addresses";
   import { cleanDraftHtml, dropInlineImage, htmlToText, inlineImageHtml, restoreDraftHtml, showInlineImages } from "../html";
@@ -1161,6 +1161,58 @@
     attachments = attachments.filter((a) => a.path !== path);
   }
 
+  // --- открыть вложение письма (п. 57 обкатки) ------------------------------------------------
+  // Щелчок по имени вложения открывает его и в письме, которое пишется. Вложение с записью в базе
+  // (черновик из «Черновиков», вложение пересылаемого письма) — как в карточке письма: картинка,
+  // PDF, текст и письмо своим окном просмотра, остальное системным приложением. Файл, приложенный
+  // с диска, и вложение черновика, которого в базе ещё нет, — системным приложением.
+
+  /** Чип, вложение которого сейчас открывается: файл с сервера качается секунды, второй щелчок ждёт. */
+  let openingFile = $state<string | null>(null);
+  const OPEN_FAILED = "Вложение не открылось: ";
+
+  async function openFile(key: string, run: () => Promise<unknown>) {
+    if (openingFile) return;
+    openingFile = key;
+    // Прошлый отказ открыть вложение больше не о том: новый щелчок его снимает.
+    if (error?.startsWith(OPEN_FAILED)) error = null;
+    try {
+      await run();
+    } catch (e) {
+      if (!alive) return;
+      error = OPEN_FAILED + errorMessage(e);
+      lastAction = null;
+    } finally {
+      if (alive) openingFile = null;
+    }
+  }
+
+  /** Вложение из локальной базы — тем же способом, что в карточке письма. */
+  async function openStored(itemPk: number, a: Pick<Attachment, "attachment_pk" | "name" | "content_type">) {
+    if (isPreviewable(a)) return api.attachmentWindow(itemPk, a.attachment_pk);
+    // Вложенное письмо, узнанное по содержимому, системе не отдаётся: его показывает окно просмотра.
+    if (await api.attachmentOpen(a.attachment_pk)) await api.attachmentWindow(itemPk, a.attachment_pk);
+  }
+
+  function openServerFile(f: DraftAttachment) {
+    return openFile(`server:${f.server_id}`, async () => {
+      const itemPk = draftRef?.item_pk ?? null;
+      if (f.attachment_pk != null && itemPk != null) return openStored(itemPk, { attachment_pk: f.attachment_pk, name: f.name, content_type: f.content_type });
+      if (!draftRef) throw new Error("черновик ещё не сохранён");
+      const stored = await api.composeAttachmentOpen(draftRef.server_id, f.server_id);
+      if (stored) await openStored(stored.item_pk, { attachment_pk: stored.attachment_pk, name: f.name, content_type: f.content_type });
+    });
+  }
+  function openLocalFile(a: PickedFile) {
+    return openFile(`local:${a.path}`, () => api.composeFileOpen(a.path));
+  }
+  function openOriginalFile(a: Attachment) {
+    return openFile(`original:${a.attachment_pk}`, async () => {
+      if (!original) throw new Error("исходного письма уже нет");
+      await openStored(original.item_pk, a);
+    });
+  }
+
   // --- файлы, перетащенные в письмо (п. 37 обкатки) ------------------------------------------
   // Файл из Проводника, брошенный в любое место письма, становится вложением. Слушаем сам
   // композер на фазе перехвата: иначе файл, брошенный на текст, браузер вставил бы картинкой.
@@ -1433,17 +1485,21 @@
   {#if attachments.length || keptServerFiles.length || originalFiles.length || dropSaving > 0}
     <div class="files" aria-label="Вложения">
       {#each keptServerFiles as f (f.server_id)}
-        <span class="file server" title={[f.content_type ?? "", "Вложение черновика уже на сервере"].filter(Boolean).join("\n")}>
-          <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d={ICON.attach} fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" /></svg>
-          <span class="file-name">{f.name ?? "вложение"}</span>
+        <span class="file server" class:opening={openingFile === `server:${f.server_id}`} title={[f.content_type ?? "", "Вложение черновика уже на сервере", "Щелчок по имени — открыть"].filter(Boolean).join("\n")}>
+          <button type="button" class="file-open" onclick={() => void openServerFile(f)} disabled={openingFile != null} aria-label="Открыть вложение {f.name ?? 'без имени'}">
+            <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d={ICON.attach} fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" /></svg>
+            <span class="file-name">{f.name ?? "вложение"}</span>
+          </button>
           <span class="caption file-size">{formatSize(f.size)}</span>
           <button class="file-x" onclick={() => removeServerFile(f.server_id)} disabled={busy != null} aria-label="Убрать вложение {f.name ?? 'без имени'}">×</button>
         </span>
       {/each}
       {#each attachments as a (a.path)}
-        <span class="file" title="{a.path}&#10;Файл прикрепится при сохранении черновика или отправке">
-          <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d={ICON.attach} fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" /></svg>
-          <span class="file-name">{a.name}</span>
+        <span class="file" class:opening={openingFile === `local:${a.path}`} title="{a.path}&#10;Файл прикрепится при сохранении черновика или отправке&#10;Щелчок по имени — открыть">
+          <button type="button" class="file-open" onclick={() => void openLocalFile(a)} disabled={openingFile != null} aria-label="Открыть вложение {a.name}">
+            <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d={ICON.attach} fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" /></svg>
+            <span class="file-name">{a.name}</span>
+          </button>
           <span class="caption file-size">{formatSize(a.size)}</span>
           <button class="file-x" onclick={() => removeFile(a.path)} disabled={busy != null} aria-label="Убрать вложение {a.name}">×</button>
         </span>
@@ -1455,9 +1511,11 @@
         </span>
       {/if}
       {#each originalFiles as a (a.attachment_pk)}
-        <span class="file inherited" title="Вложение исходного письма: уйдёт с пересылкой. Крестик — не пересылать">
-          <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d={ICON.attach} fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" /></svg>
-          <span class="file-name">{a.name ?? "вложение"}</span>
+        <span class="file inherited" class:opening={openingFile === `original:${a.attachment_pk}`} title="Вложение исходного письма: уйдёт с пересылкой. Крестик — не пересылать&#10;Щелчок по имени — открыть">
+          <button type="button" class="file-open" onclick={() => void openOriginalFile(a)} disabled={openingFile != null} aria-label="Открыть вложение {a.name ?? 'без имени'}">
+            <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d={ICON.attach} fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" /></svg>
+            <span class="file-name">{a.name ?? "вложение"}</span>
+          </button>
           <span class="caption file-size">{formatSize(a.size)}</span>
           <button class="file-x" onclick={() => removeOriginalFile(a.attachment_pk)} disabled={busy != null} aria-label="Не пересылать вложение {a.name ?? 'без имени'}">×</button>
         </span>
@@ -1814,6 +1872,30 @@
     color: var(--fg-3);
     border-style: dashed;
     padding-right: 10px;
+  }
+  /* Имя вложения — кнопка: щелчок открывает файл (п. 57). */
+  .file-open {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    height: 100%;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+  }
+  .file-open:hover:not(:disabled) .file-name {
+    text-decoration: underline;
+  }
+  .file-open:disabled {
+    cursor: default;
+  }
+  .file-open svg {
+    flex: none;
+  }
+  /* Файл открывается (с сервера он качается секунды). */
+  .file.opening {
+    opacity: 0.6;
   }
   .file-name {
     overflow: hidden;
