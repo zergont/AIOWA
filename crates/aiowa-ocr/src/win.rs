@@ -132,6 +132,12 @@ fn render(doc: &PdfDocument, index: u32, dpi: u32, max_side: u32) -> WinResult<S
 
 /// Файл из памяти: PDF или картинка, и сколько в нём страниц (кадров).
 fn open_source(kind: SourceKind, bytes: &[u8]) -> Result<(Source, u32), OcrError> {
+    // Запись команд рисования (EMF, WMF) декодеры не читают: сначала она рисуется в картинку.
+    let drawn = match kind {
+        SourceKind::Image if crate::is_metafile(bytes) => Some(crate::metafile::to_bmp(bytes, MAX_SIDE).ok_or_else(|| OcrError::Failed("рисунок EMF/WMF не отрисован".into()))?),
+        _ => None,
+    };
+    let bytes = drawn.as_deref().unwrap_or(bytes);
     let stream = stream_of(bytes).map_err(|e| failed("файл не прочитан", e))?;
     Ok(match kind {
         SourceKind::Pdf => {

@@ -13,7 +13,11 @@
 //! вынимаются так же (`file_parts`), и вложение открывается своим окном просмотра, как вложение
 //! письма ящика, — на любой глубине до `DEPTH_MAX`.
 //!
-//! Разбирается письмо в MIME (`.eml`, `message/rfc822`). Формат Outlook `.msg` не разбирается.
+//! Письмо разбирается в любой упаковке (`aiowa_extract::read_letter`, п. 53, этап 4): MIME (`.eml`,
+//! `message/rfc822`), файл Outlook `.msg`, `winmail.dat` и подписанное или зашифрованное
+//! `smime.p7m`. Два последних — контейнеры: у письма ящика в них лежит оно само, и агенту вместо
+//! контейнера идёт его содержимое (`mcp_tools`), а строки и файлы заводятся так же, как у вложенного
+//! письма.
 
 use crate::inline::{self, Reading};
 use crate::ondemand::OnDemand;
@@ -21,7 +25,7 @@ use crate::sync::SyncState;
 use crate::{err, AppState, CmdResult};
 use aiowa_ai::mailtext::strip_invisible;
 use aiowa_core::AccountId;
-use aiowa_extract::{Extraction, MessageAttachment, MessagePerson, ParsedMessage};
+use aiowa_extract::{Extraction, Letter, LetterFormat, MessageAttachment, MessagePerson, ParsedMessage};
 use aiowa_store::{AttachmentRow, AttachmentText, Store};
 use std::collections::HashMap;
 use std::future::Future;
@@ -53,6 +57,14 @@ pub(crate) struct Nested {
     pub too_deep: bool,
     /// Сколько вложений вынуть не удалось или не стали (их больше `PARTS_MAX`).
     pub left: usize,
+    /// Упаковка письма: MIME, файл Outlook или `winmail.dat`.
+    pub format: LetterFormat,
+    /// Письмо подписано (S/MIME); подпись не проверялась.
+    pub signed: bool,
+    /// Письмо зашифровано (S/MIME).
+    pub encrypted: bool,
+    /// Зашифровано и не расшифровано: ключа на этом компьютере нет, содержимого нет.
+    pub locked: bool,
 }
 
 /// Глубина вложенности вложения: 1 — вложение письма ящика.
@@ -67,18 +79,39 @@ pub(crate) fn depth(store: &Store, row: &AttachmentRow) -> usize {
     depth
 }
 
-fn parse(path: &Path) -> CmdResult<ParsedMessage> {
+const NOT_A_LETTER: &str = "Вложение не читается как письмо: читайте файл по path";
+
+/// Файл письма целиком в памяти.
+fn letter_bytes(path: &Path) -> CmdResult<Vec<u8>> {
     let len = std::fs::metadata(path).map(|m| m.len()).map_err(|_| "Файл вложения недоступен".to_string())?;
     if len > MESSAGE_MAX_BYTES {
         return Err("Письмо слишком большое для разбора: читайте файл по path".into());
     }
-    let bytes = std::fs::read(path).map_err(|_| "Файл вложения недоступен".to_string())?;
-    // Файл Outlook (.msg) — составной документ OLE, а не MIME.
-    if bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0]) {
-        return Err("Письмо в формате Outlook (.msg) не разбирается: читайте файл по path".into());
+    std::fs::read(path).map_err(|_| "Файл вложения недоступен".to_string())
+}
+
+/// У письма есть хоть что-то из шапки.
+fn headless(m: &ParsedMessage) -> bool {
+    m.from.is_empty() && m.to.is_empty() && m.subject.is_none() && m.date_ms.is_none()
+}
+
+/// Письмо в MIME простым разбором — как его читает окно. Номера вложений у него те же, что у
+/// `parse`: раскрытые файлы `winmail.dat` тот ставит в конец списка.
+fn parse_mime(path: &Path) -> CmdResult<ParsedMessage> {
+    let bytes = letter_bytes(path)?;
+    // Разбор снисходителен и к файлу, который письмом не является.
+    aiowa_extract::parse_message(&bytes).filter(|m| !headless(m)).ok_or_else(|| NOT_A_LETTER.to_string())
+}
+
+fn parse(path: &Path) -> CmdResult<Letter> {
+    let bytes = letter_bytes(path)?;
+    let letter = aiowa_extract::read_letter(&bytes, &crate::smime_key::decrypt).ok_or_else(|| NOT_A_LETTER.to_string())?;
+    // Разбор MIME снисходителен и к файлу, который письмом не является: у письма есть хоть что-то
+    // из шапки. У содержимого подписи и у `winmail.dat` шапки может не быть — она у письма снаружи.
+    if headless(&letter.message) && letter.format == LetterFormat::Mime && !letter.signed && !letter.encrypted {
+        return Err(NOT_A_LETTER.into());
     }
-    // Разбор снисходителен и к файлу, который письмом не является: у письма есть хоть что-то из шапки.
-    aiowa_extract::parse_message(&bytes).filter(|m| !(m.from.is_empty() && m.to.is_empty() && m.subject.is_none() && m.date_ms.is_none())).ok_or_else(|| "Вложение не читается как письмо: читайте файл по path".to_string())
+    Ok(letter)
 }
 
 /// Вложение `index` письма `parent` — строкой в базе и файлом в кэше, с извлечённым текстом.
@@ -91,14 +124,15 @@ fn materialize(store: &Store, parent: &AttachmentRow, index: usize, part: &Messa
     store.save_nested_attachment(parent, index, part.name.as_deref(), part.content_type.as_deref(), part.content_id.as_deref(), part.inline, &part.bytes, text)
 }
 
-/// Вложения письма `row` (разобранного в `m`), которые отбирает `want`, — строками в базе и файлами
-/// в кэше, с номерами частей в письме. Вынутое раньше и лежащее на диске не трогается. Второе
-/// значение — сколько вложений вынуть не удалось или не стали (их больше `PARTS_MAX`).
-fn rows_of(store: &Store, row: &AttachmentRow, m: &ParsedMessage, want: impl Fn(&MessageAttachment) -> bool) -> CmdResult<(Vec<(usize, AttachmentRow)>, usize)> {
+/// Вложения письма `row` (разобранного в `m`), которые отбирает `want` (по номеру части и самому
+/// вложению), — строками в базе и файлами в кэше, с номерами частей в письме. Вынутое раньше и
+/// лежащее на диске не трогается. Второе значение — сколько вложений вынуть не удалось или не стали
+/// (их больше `PARTS_MAX`).
+fn rows_of(store: &Store, row: &AttachmentRow, m: &ParsedMessage, want: impl Fn(usize, &MessageAttachment) -> bool) -> CmdResult<(Vec<(usize, AttachmentRow)>, usize)> {
     let known: HashMap<usize, AttachmentRow> = store.attachments_of_parent(row.attachment_pk).map_err(err)?.into_iter().filter_map(|r| r.nested_index().map(|index| (index, r))).collect();
     let mut rows = Vec::new();
     let mut left = 0;
-    for (index, part) in m.attachments.iter().enumerate().filter(|(_, part)| want(part)) {
+    for (index, part) in m.attachments.iter().enumerate().filter(|(index, part)| want(*index, part)) {
         if index >= PARTS_MAX {
             left += 1;
             continue;
@@ -126,21 +160,27 @@ pub(crate) fn file_parts(store: &Store, row: &AttachmentRow, path: &Path) -> Cmd
     if depth(store, row) > DEPTH_MAX {
         return Ok(None);
     }
-    let m = parse(path)?;
-    let (rows, _) = rows_of(store, row, &m, |part| !part.inline)?;
+    // Окно нумерует вложения письма простым разбором MIME (`embedded.rs`), и здесь он же: файлы,
+    // которые добавляет раскрытый `winmail.dat`, окну не показываются и ради него не вынимаются.
+    let m = parse_mime(path)?;
+    let (rows, _) = rows_of(store, row, &m, |_, part| !part.inline)?;
     Ok(Some(rows))
 }
 
 /// Прочитать вложенное письмо `row` из файла `path`: шапка, текст с метками картинок, вложения.
 /// Вложения письма при первом чтении вынимаются в кэш; работа блокирующая.
 pub(crate) fn read(store: &Store, account: AccountId, row: &AttachmentRow, path: &Path) -> CmdResult<Nested> {
-    let m = parse(path)?;
+    let letter = parse(path)?;
+    let (format, signed, encrypted, locked) = (letter.format, letter.signed, letter.encrypted, letter.locked);
+    // Раскрытый `winmail.dat` и файл подписи читателю не показываются и в кэш не вынимаются.
+    let hidden = letter.hidden;
+    let m = letter.message;
     let depth = depth(store, row);
     let too_deep = depth > DEPTH_MAX;
     let (rows, left) = if too_deep {
         (Vec::new(), 0)
     } else {
-        let (rows, left) = rows_of(store, row, &m, |_| true)?;
+        let (rows, left) = rows_of(store, row, &m, |index, _| !hidden.contains(&index))?;
         (rows.into_iter().map(|(_, r)| r).collect::<Vec<_>>(), left)
     };
     let mut reading = match (m.html.as_deref(), m.text) {
@@ -153,7 +193,7 @@ pub(crate) fn read(store: &Store, account: AccountId, row: &AttachmentRow, path:
         (None, text) => inline::read_plain(text.unwrap_or_default(), rows),
     };
     reading.text = crate::advice::tidy(&strip_invisible(&reading.text));
-    Ok(Nested { subject: m.subject, from: m.from, to: m.to, cc: m.cc, date_ms: m.date_ms, reading, depth, parts: m.attachments.len(), too_deep, left })
+    Ok(Nested { subject: m.subject, from: m.from, to: m.to, cc: m.cc, date_ms: m.date_ms, reading, depth, parts: m.attachments.len() - hidden.len(), too_deep, left, format, signed, encrypted, locked })
 }
 
 /// Файл письма-родителя. Тип будущего назван явно: `ensure_cached` и `restore` зовут друг друга.
@@ -170,7 +210,7 @@ pub(crate) async fn restore(state: &AppState, sync: &SyncState, od: &OnDemand, r
     let parent_path = parent_file(state, sync, od, parent_pk).await?;
     let store = state.store.clone();
     tauri::async_runtime::spawn_blocking(move || -> CmdResult<PathBuf> {
-        let m = parse(&parent_path)?;
+        let m = parse(&parent_path)?.message;
         let part = m.attachments.get(index).ok_or_else(|| GONE.to_string())?;
         let saved = materialize(&store, &parent, index, part).map_err(err)?;
         saved.local_path.filter(|p| p.is_file()).ok_or_else(|| GONE.to_string())
@@ -307,7 +347,9 @@ mod tests {
         // В списке вложений самого письма ничего не прибавилось, а поиск по письму видит вынутое.
         assert_eq!(store.attachments_of_item(row.item_pk).unwrap().len(), 1);
         let found = |q: &str| store.search(acc, q, 5).unwrap().len();
-        assert_eq!((found("notes"), found("transformer"), found("switchgear")), (1, 1, 0), "глубже — после чтения письма внутри");
+        // Текст письма, лежащего внутри, идёт вместе с текстом его файлов (этап 4): файл уровнем
+        // глубже находится сразу, ещё до чтения того письма.
+        assert_eq!((found("notes"), found("transformer"), found("switchgear")), (1, 1, 1));
 
         // Повторное чтение новых строк не заводит.
         let again = read(&store, acc, &row, &path).unwrap();
@@ -331,11 +373,59 @@ mod tests {
         assert_eq!(third.reading.listed[0].row.attachment_pk, notes.attachment_pk);
         assert_eq!(std::fs::read_to_string(third.reading.listed[0].row.local_path.as_deref().unwrap()).unwrap().trim(), "Transformer protocol");
 
-        // Не письмо и письмо Outlook — отказ с объяснением.
+        // Не письмо и составной файл, который письмом Outlook не является, — отказ с объяснением.
         std::fs::write(&path, b"%PDF-1.7 not a letter").unwrap();
         assert!(read(&store, acc, &row, &path).is_err());
         std::fs::write(&path, [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1, 0, 0]).unwrap();
-        assert!(read(&store, acc, &row, &path).is_err_and(|e| e.contains(".msg")));
+        assert!(read(&store, acc, &row, &path).is_err_and(|e| e.contains("не читается как письмо")));
+    }
+
+    /// Этап 4: у подписанного письма с `winmail.dat` внутри окно и агент нумеруют вложения
+    /// одинаково — строки в базе у них общие. Агенту не показываются подпись и сам `winmail.dat`,
+    /// а файлы из него стоят после собственных вложений письма.
+    #[test]
+    fn window_and_agent_number_the_parts_of_a_letter_alike() {
+        use base64::Engine as _;
+        let (store, acc, row) = store_with_eml("numbers");
+        let path = row.local_path.clone().unwrap();
+        let packed = base64::engine::general_purpose::STANDARD.encode(aiowa_extract::samples::tnef());
+        let eml = format!(
+            concat!(
+                "From: Sokolov <sokolov@northwind.example>\r\nSubject: Signed with winmail\r\nMIME-Version: 1.0\r\n",
+                "Content-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; micalg=sha-256; boundary=\"s\"\r\n\r\n",
+                "--s\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n",
+                "--b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nOwn text of the letter\r\n",
+                "--b\r\nContent-Type: text/plain; name=\"first.txt\"\r\nContent-Disposition: attachment; filename=\"first.txt\"\r\n\r\nfirst\r\n",
+                "--b\r\nContent-Type: application/ms-tnef; name=\"winmail.dat\"\r\nContent-Disposition: attachment; filename=\"winmail.dat\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",
+                "--b\r\nContent-Type: text/plain; name=\"last.txt\"\r\nContent-Disposition: attachment; filename=\"last.txt\"\r\n\r\nlast\r\n",
+                "--b--\r\n",
+                "--s\r\nContent-Type: application/pkcs7-signature; name=\"smime.p7s\"\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=\"smime.p7s\"\r\n\r\nMIIB\r\n",
+                "--s--\r\n"
+            ),
+            packed
+        );
+        std::fs::write(&path, eml).unwrap();
+
+        // Окно: простой разбор письма — все его части по порядку.
+        let parts = file_parts(&store, &row, &path).unwrap().unwrap();
+        assert_eq!(parts.iter().map(|(i, r)| (*i, r.name.as_deref().unwrap())).collect::<Vec<_>>(), [(0, "first.txt"), (1, "winmail.dat"), (2, "last.txt"), (3, "smime.p7s")]);
+        // Агент: подписи и winmail.dat нет, файлы из него — в конце; текст — свой, а не из winmail.dat.
+        let n = read(&store, acc, &row, &path).unwrap();
+        assert_eq!((n.signed, n.encrypted, n.parts, n.left, n.format), (true, false, 5, 0, LetterFormat::Mime));
+        assert_eq!(n.reading.listed.iter().map(|l| (l.row.name.as_deref().unwrap(), l.kind)).collect::<Vec<_>>(), [("first.txt", "file"), ("last.txt", "file"), ("протокол.txt", "file"), ("Акт осмотра.eml", "message"), ("Смета.docx", "file")]);
+        assert_eq!(n.reading.text.trim(), "Own text of the letter");
+        // Строки общих частей — одни и те же, номера частей — те же.
+        let window: HashMap<usize, i64> = parts.iter().map(|(i, r)| (*i, r.attachment_pk)).collect();
+        let agent: HashMap<usize, i64> = n.reading.listed.iter().map(|l| (l.row.nested_index().unwrap(), l.row.attachment_pk)).collect();
+        assert_eq!((agent[&0], agent[&2]), (window[&0], window[&2]));
+        let mut numbers: Vec<usize> = agent.keys().copied().collect();
+        numbers.sort_unstable();
+        assert_eq!(numbers, [0, 2, 4, 5, 6], "части 1 и 3 — winmail.dat и подпись");
+        // Файл, вынутый из winmail.dat, после вытеснения из кэша достаётся по тому же номеру.
+        let moved = n.reading.listed.iter().find(|l| l.row.name.as_deref() == Some("протокол.txt")).unwrap();
+        assert_eq!(std::fs::read_to_string(moved.row.local_path.as_deref().unwrap()).unwrap(), "Трансформатор Т-1: норма");
+        let again = parse(&path).unwrap();
+        assert_eq!(again.message.attachments[moved.row.nested_index().unwrap()].name.as_deref(), Some("протокол.txt"));
     }
 
     #[test]
@@ -408,7 +498,7 @@ mod tests {
                 for (_, part) in parts {
                     let on_disk = part.local_path.clone().filter(|p| p.is_file()).expect("файл вынут в кэш");
                     if crate::embedded::is_message_file(part.name.as_deref(), part.content_type.as_deref(), &on_disk) {
-                        let m = parse(&on_disk).expect("письмо внутри письма читается");
+                        let m = parse(&on_disk).expect("письмо внутри письма читается").message;
                         eprintln!("  письмо внутри: тема есть {}, от кого {}, кому {}, текст {} симв., частей {}", m.subject.is_some(), m.from.len(), m.to.len(), m.html.or(m.text).map(|t| t.chars().count()).unwrap_or(0), m.attachments.len());
                         letters.push(part);
                     }

@@ -97,6 +97,7 @@ mod reminders;
 mod search;
 mod settings;
 mod setup;
+mod smime_key;
 mod staged;
 mod storage;
 mod sync;

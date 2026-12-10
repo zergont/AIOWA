@@ -31,19 +31,46 @@ use tracing::warn;
 /// Сколько картинок `data:` вынимается из одного письма.
 const EMBEDDED_PER_MESSAGE: usize = 30;
 
-/// Вид вложения для агента: `image`, `message` (вложенное письмо) или `file`.
+/// Вид вложения для агента: `image`, `message` (вложенное письмо: `.eml`, `.msg`), `calendar`
+/// (`.ics`), `audio`, `video`, `ole` (превью встроенного объекта, файл которого вынуть не удалось),
+/// контейнеры `tnef` (`winmail.dat`) и `smime` (`smime.p7m`) или `file`.
 pub(crate) fn kind_of(name: Option<&str>, content_type: Option<&str>) -> &'static str {
+    // Превью встроенного объекта помечено в типе (`aiowa_extract::OLE_PREVIEW_TYPE`).
+    if content_type.is_some_and(|c| c.contains("x-aiowa-ole=1")) {
+        return "ole";
+    }
     let declared = content_type.map(|c| c.split(';').next().unwrap_or(c).trim().to_ascii_lowercase()).unwrap_or_default();
     let ext = name.and_then(|n| n.rsplit_once('.')).map(|(_, e)| e.trim().to_ascii_lowercase()).unwrap_or_default();
     // Имя решает, только когда тип общий или неизвестен.
     let generic = declared.is_empty() || declared == "application/octet-stream" || declared == "*/*";
-    if declared.starts_with("image/") || (generic && matches!(ext.as_str(), "jpg" | "jpeg" | "jpe" | "png" | "gif" | "bmp" | "tif" | "tiff" | "webp" | "heic")) {
+    if declared.starts_with("image/") || (generic && matches!(ext.as_str(), "jpg" | "jpeg" | "jpe" | "png" | "gif" | "bmp" | "tif" | "tiff" | "webp" | "heic" | "emf" | "wmf")) {
         "image"
-    } else if declared == crate::embedded::MESSAGE_RFC822 || matches!(ext.as_str(), "eml" | "msg") {
+    } else if declared == crate::embedded::MESSAGE_RFC822 || declared == "application/vnd.ms-outlook" || matches!(ext.as_str(), "eml" | "msg") {
         "message"
+    } else if matches!(declared.as_str(), "application/ms-tnef" | "application/vnd.ms-tnef") || name.is_some_and(|n| n.trim().eq_ignore_ascii_case("winmail.dat")) {
+        "tnef"
+    } else if matches!(declared.as_str(), "application/pkcs7-mime" | "application/x-pkcs7-mime" | "multipart/signed") || ext == "p7m" {
+        "smime"
+    } else if matches!(declared.as_str(), "text/calendar" | "application/ics") || (matches!(ext.as_str(), "ics" | "vcs") && (generic || declared == "text/plain")) {
+        "calendar"
+    } else if declared.starts_with("audio/") || declared == "application/ogg" || (generic && matches!(ext.as_str(), "mp3" | "wav" | "m4a" | "ogg" | "oga" | "opus" | "flac" | "aac" | "amr" | "wma")) {
+        "audio"
+    } else if declared.starts_with("video/") || (generic && matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "avi" | "mkv" | "webm" | "3gp" | "wmv")) {
+        "video"
     } else {
         "file"
     }
+}
+
+/// Контейнер: вложение, в котором лежит само письмо, — `winmail.dat` и `smime.p7m`. Агенту вместо
+/// него идёт его содержимое.
+pub(crate) fn is_container(kind: &str) -> bool {
+    matches!(kind, "tnef" | "smime")
+}
+
+/// Вложение читается как письмо: вложенное письмо или контейнер.
+pub(crate) fn is_letter(kind: &str) -> bool {
+    kind == "message" || is_container(kind)
 }
 
 /// Вложение письма, как его видит агент.
@@ -517,6 +544,23 @@ mod tests {
         assert_eq!(kind_of(Some("переписка.MSG"), Some("application/octet-stream")), "message");
         assert_eq!(kind_of(Some("смета.xlsx"), None), "file");
         assert_eq!(kind_of(None, None), "file");
+        // Этап 4: письма Outlook, календарь, звук и видео, контейнеры, встроенные объекты.
+        assert_eq!(kind_of(Some("Письмо"), Some("application/vnd.ms-outlook")), "message");
+        assert_eq!(kind_of(Some("таблица.EMF"), None), "image");
+        assert_eq!(kind_of(Some("WinMail.dat"), Some("application/octet-stream")), "tnef");
+        assert_eq!(kind_of(Some("вложение"), Some("application/ms-tnef")), "tnef");
+        assert_eq!(kind_of(Some("smime.p7m"), Some("application/pkcs7-mime; smime-type=enveloped-data")), "smime");
+        assert_eq!(kind_of(Some("smime.p7m"), Some("multipart/signed")), "smime");
+        assert_eq!(kind_of(Some("smime.p7s"), Some("application/pkcs7-signature")), "file", "подпись рядом с письмом — просто файл");
+        assert_eq!(kind_of(Some("invite.ics"), Some("text/calendar; method=REQUEST")), "calendar");
+        assert_eq!(kind_of(Some("Встреча.ICS"), Some("text/plain")), "calendar");
+        assert_eq!(kind_of(Some("встреча.ics"), Some("application/pdf")), "file", "тип важнее имени");
+        assert_eq!(kind_of(Some("голосовое.ogg"), Some("application/ogg")), "audio");
+        assert_eq!(kind_of(Some("запись"), Some("audio/mpeg")), "audio");
+        assert_eq!(kind_of(Some("ролик.MP4"), None), "video");
+        assert_eq!(kind_of(Some("ролик.mp4"), Some("video/mp4")), "video");
+        assert_eq!(kind_of(Some("Формула.wmf"), Some(aiowa_extract::OLE_PREVIEW_TYPE)), "ole");
+        assert!(is_container("tnef") && is_container("smime") && !is_container("message") && is_letter("message") && is_letter("smime") && !is_letter("file"));
     }
 
     #[test]

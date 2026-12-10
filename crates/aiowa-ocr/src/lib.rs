@@ -12,6 +12,8 @@
 //! проход английским движком — по рамкам слов (`refine_latin`).
 
 #[cfg(windows)]
+mod metafile;
+#[cfg(windows)]
 mod win;
 
 /// Разрешение, в котором рисуется страница PDF перед распознаванием, точек на дюйм.
@@ -30,7 +32,22 @@ pub enum OcrError {
     Failed(String),
 }
 
-/// Что распознаётся: PDF (страницы рисуются) или картинка (кадры многостраничного TIFF — страницы).
+/// Начало «размещаемого» WMF: заголовок с размером рисунка.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const WMF_PLACEABLE: [u8; 4] = [0xD7, 0xCD, 0xC6, 0x9A];
+
+pub(crate) fn is_emf(bytes: &[u8]) -> bool {
+    bytes.len() > 44 && bytes[..4] == [1, 0, 0, 0] && &bytes[40..44] == b" EMF"
+}
+
+/// Файл — запись команд рисования EMF или WMF (по содержимому): такие картинки перед показом и
+/// распознаванием рисуются (docs/obkatka.md п. 53, этап 4).
+pub fn is_metafile(bytes: &[u8]) -> bool {
+    is_emf(bytes) || bytes.starts_with(&WMF_PLACEABLE) || (bytes.len() > 18 && matches!(bytes[..6], [1 | 2, 0, 9, 0, 0, 1 | 3]))
+}
+
+/// Что распознаётся: PDF (страницы рисуются) или картинка (кадры многостраничного TIFF — страницы;
+/// запись EMF или WMF рисуется на белом листе).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceKind {
     Pdf,
@@ -49,12 +66,12 @@ pub fn source_kind(name: Option<&str>, content_type: Option<&str>) -> Option<Sou
     let (ext, ct) = ext_and_type(name, content_type);
     match ext.as_str() {
         "pdf" => return Some(SourceKind::Pdf),
-        "jpg" | "jpeg" | "jpe" | "png" | "tif" | "tiff" | "bmp" => return Some(SourceKind::Image),
+        "jpg" | "jpeg" | "jpe" | "png" | "tif" | "tiff" | "bmp" | "emf" | "wmf" => return Some(SourceKind::Image),
         _ => {}
     }
     match ct.as_str() {
         "application/pdf" => Some(SourceKind::Pdf),
-        "image/jpeg" | "image/pjpeg" | "image/png" | "image/tiff" | "image/bmp" => Some(SourceKind::Image),
+        "image/jpeg" | "image/pjpeg" | "image/png" | "image/tiff" | "image/bmp" | "image/emf" | "image/x-emf" | "image/wmf" | "image/x-wmf" => Some(SourceKind::Image),
         _ => None,
     }
 }
@@ -526,6 +543,60 @@ mod tests {
         assert!(reduced.height == 800 && (560..=570).contains(&reduced.width), "{}x{}", reduced.width, reduced.height);
         let same = image.jpeg(1, 150, 4000, 80).unwrap();
         assert_eq!((same.width, same.height), (page.width, page.height), "меньше предела — размер тот же");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn emf_and_wmf_are_pictures() {
+        assert_eq!(source_kind(Some("таблица.EMF"), None), Some(SourceKind::Image));
+        assert_eq!(source_kind(Some("объект.wmf"), Some("image/x-wmf; x-aiowa-ole=1")), Some(SourceKind::Image));
+        assert_eq!(source_kind(None, Some("image/x-emf")), Some(SourceKind::Image));
+        let mut raw_wmf = vec![1, 0, 9, 0, 0, 3];
+        raw_wmf.resize(32, 0);
+        assert!(is_metafile(&[0xD7, 0xCD, 0xC6, 0x9A, 0, 0]) && is_metafile(&raw_wmf));
+        assert!(!is_metafile(b"\x89PNG\r\n\x1a\n and some more bytes of a picture") && !is_metafile(&[]));
+
+        // Запись рисуется на белом листе и дальше идёт как обычная картинка.
+        let emf = metafile::tests::sample_emf();
+        assert!(is_metafile(&emf));
+        let pictures = match Pictures::open(SourceKind::Image, &emf) {
+            Ok(p) => p,
+            // На сборочном сервере средств Windows для картинок может не быть.
+            Err(e) if std::env::var_os("CI").is_some() => {
+                eprintln!("картинки недоступны, тест пропущен: {e}");
+                return;
+            }
+            Err(e) => panic!("EMF не открылся: {e}"),
+        };
+        assert_eq!(pictures.page_count(), 1);
+        let page = pictures.jpeg(1, 150, 1600, 80).unwrap();
+        assert_eq!((&page.jpeg[..3], page.width, page.height), (&[0xFF, 0xD8, 0xFF][..], 600, 300));
+        // Запись, которую нарисовать нельзя, — ошибка, а не пустая картинка.
+        assert!(matches!(Pictures::open(SourceKind::Image, &raw_wmf), Err(OcrError::Failed(_))));
+    }
+
+    /// Проверка на настоящей картинке (не в CI):
+    /// `cargo test -p aiowa-ocr live_picture_file -- --ignored --nocapture`.
+    /// `AIOWA_LIVE_PICTURE` — путь к картинке (EMF, WMF и любой другой); рядом кладётся
+    /// `<имя>.page.jpg`. Печатаются размеры и число распознанных знаков, текст — только с
+    /// `AIOWA_LIVE_PRINT=1`.
+    #[test]
+    #[ignore]
+    fn live_picture_file() {
+        let Some(file) = std::env::var("AIOWA_LIVE_PICTURE").ok().filter(|v| !v.trim().is_empty()) else {
+            eprintln!("нужна AIOWA_LIVE_PICTURE");
+            return;
+        };
+        let bytes = std::fs::read(&file).expect("файл читается");
+        eprintln!("файл {} байт, запись EMF/WMF: {}", bytes.len(), is_metafile(&bytes));
+        let page = Pictures::open(SourceKind::Image, &bytes).expect("картинка открывается").jpeg(1, 150, 1600, 85).expect("страница рисуется");
+        std::fs::write(format!("{file}.page.jpg"), &page.jpeg).unwrap();
+        eprintln!("страница {}x{}, JPEG {} байт", page.width, page.height, page.jpeg.len());
+        let text = Document::open(SourceKind::Image, &bytes).and_then(|d| d.recognize(1)).expect("распознавание работает");
+        eprintln!("распознано знаков: {}, строк: {}", text.chars().count(), text.lines().count());
+        if std::env::var_os("AIOWA_LIVE_PRINT").is_some() {
+            eprintln!("{text}");
+        }
     }
 
     /// GIF в одну точку с заданным числом кадров.

@@ -60,9 +60,14 @@ tracing-appender = "0.2"
 # только свои команды `updates_*`.
 tauri-plugin-updater = { version = "2.14", default-features = false, features = ["native-tls", "system-proxy"] }
 
+[dev-dependencies]
+# Образцы писем Outlook, winmail.dat и S/MIME для тестов сервера MCP.
+aiowa-extract = { workspace = true, features = ["samples"] }
+
 # Выключение браузерных клавиш WebView2 в главном окне (`lib.rs`, `disable_browser_accelerator_keys`).
 # Версии — те же, что у wry и tauri в Cargo.lock: `PlatformWebview::controller` отдаёт тип webview2-com.
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39"
-# Реестр и SendInput — раскладки Snap у своей кнопки «Развернуть» (`window_chrome.rs`).
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_UI_Input_KeyboardAndMouse"] }
+# Реестр и SendInput — раскладки Snap у своей кнопки «Развернуть» (`window_chrome.rs`); расшифровка
+# писем S/MIME ключом из хранилища сертификатов Windows (`smime_key.rs`).
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Registry", "Win32_UI_Input_KeyboardAndMouse"] }

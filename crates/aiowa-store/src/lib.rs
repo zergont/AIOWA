@@ -228,6 +228,15 @@ pub struct AttachmentTodo {
     pub size: Option<i64>,
 }
 
+/// Скачанное вложение: что это и где лежит его файл в кэше.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedAttachment {
+    pub attachment_pk: i64,
+    pub name: Option<String>,
+    pub content_type: Option<String>,
+    pub path: PathBuf,
+}
+
 /// Строка вложения для показа.
 #[derive(Debug, Clone)]
 pub struct AttachmentRow {
@@ -1347,6 +1356,36 @@ impl Store {
             )?;
             let rows = st.query_map(params![account.0, TEXT_UNSUPPORTED], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?, PathBuf::from(r.get::<_, String>(2)?))))?;
             rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+        })
+    }
+
+    /// Скачанные вложения, текст которых научились извлекать в docs/obkatka.md п. 53, этап 4:
+    /// письма (`.eml`, `.msg`, `winmail.dat`, `smime.p7m`) и календари (`.ics`). Возвращает ключ
+    /// вложения, имя, тип и путь файла в кэше. `LIKE` в SQLite не различает регистр латиницы.
+    pub fn letter_like_attachments(&self, account: AccountId) -> Result<Vec<CachedAttachment>> {
+        self.with_conn(|c| {
+            let mut st = c.prepare(
+                "SELECT a.attachment_pk, a.name, a.content_type, a.local_path FROM attachments a JOIN items i ON i.item_pk = a.item_pk
+                 WHERE i.account_id = ?1 AND i.deleted = 0 AND a.local_path IS NOT NULL
+                   AND (a.name LIKE '%.eml' OR a.name LIKE '%.msg' OR a.name LIKE '%.p7m' OR a.name LIKE '%.ics' OR a.name LIKE '%.vcs' OR trim(a.name) LIKE 'winmail.dat'
+                     OR trim(a.content_type) LIKE 'message/rfc822%' OR trim(a.content_type) LIKE 'application/vnd.ms-outlook%' OR trim(a.content_type) LIKE 'application/ms-tnef%'
+                     OR trim(a.content_type) LIKE 'application/vnd.ms-tnef%' OR trim(a.content_type) LIKE 'application/pkcs7-mime%' OR trim(a.content_type) LIKE 'application/x-pkcs7-mime%'
+                     OR trim(a.content_type) LIKE 'multipart/signed%' OR trim(a.content_type) LIKE 'text/calendar%')",
+            )?;
+            let rows = st.query_map(params![account.0], |r| Ok(CachedAttachment { attachment_pk: r.get(0)?, name: r.get(1)?, content_type: r.get(2)?, path: PathBuf::from(r.get::<_, String>(3)?) }))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+        })
+    }
+
+    /// Текст вложения, извлечённый заново (после обновления извлечение умеет больше): в запись и в
+    /// поисковый индекс письма.
+    pub fn set_attachment_text(&self, attachment_pk: i64, text: &str) -> Result<()> {
+        self.with_tx(|tx| {
+            let item_pk: i64 = tx.query_row("SELECT item_pk FROM attachments WHERE attachment_pk = ?1", params![attachment_pk], |r| r.get(0))?;
+            fts_delete(tx, item_pk)?;
+            tx.execute("UPDATE attachments SET text = ?2, text_state = ?3 WHERE attachment_pk = ?1", params![attachment_pk, text, TEXT_OK])?;
+            fts_insert(tx, item_pk)?;
+            Ok(())
         })
     }
 
@@ -3847,6 +3886,47 @@ mod tests {
         assert_eq!(subjects(&run("от:ods@x.ru за сентябрь")), ["Ремонт крыши"]);
         assert_eq!(run("переписка:sidorov@y.ru,ods@x.ru").hits.len(), 4);
         assert!(run("").hits.is_empty() && run("   ").hits.is_empty());
+    }
+
+    /// Письма и календари, скачанные до п. 53, этап 4 (текста у них не было или он был неполон):
+    /// кандидаты на повторное чтение — по имени или типу; новый текст попадает в поиск.
+    #[test]
+    fn downloaded_letters_and_calendars_are_read_again() {
+        let s = tmp_store("reread");
+        let acc = s.account("h", "u").unwrap();
+        s.upsert_folders(acc, &[folder("Входящие", Some("inbox"))]).unwrap();
+        let (fpk, _) = s.folder_by_distinguished(acc, "inbox").unwrap().unwrap();
+        let att = |id: &str, name: &str, content_type: Option<&str>| AttachmentMeta { id: id.into(), name: Some(name.into()), content_type: content_type.map(String::from), size: Some(900), is_inline: false, content_id: None };
+        let list = vec![
+            att("a1", "Заявка.MSG", None),
+            att("a2", "встреча.ics", Some("text/calendar; method=REQUEST")),
+            att("a3", "winmail.dat", Some("application/ms-tnef")),
+            att("a4", "smime.p7m", Some("application/pkcs7-mime")),
+            att("a5", "пересылка", Some("message/rfc822")),
+            att("a6", "смета.xlsx", None),
+            att("a7", "ещё не скачано.msg", None),
+        ];
+        let mut msg = full(meta("A", "Разное"), "<p>см. вложения</p>", list);
+        msg.meta.has_attachments = true;
+        s.store_full_messages(acc, fpk, std::slice::from_ref(&msg)).unwrap();
+        let todo = s.attachments_to_fetch(acc, fpk, None, i64::MAX, 10).unwrap();
+        for t in todo.iter().filter(|t| t.server_id != "a7") {
+            s.save_attachment(t, b"bytes", None, AttachmentText::Unsupported).unwrap();
+        }
+
+        let found = s.letter_like_attachments(acc).unwrap();
+        let mut names: Vec<&str> = found.iter().map(|a| a.name.as_deref().unwrap()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["smime.p7m", "winmail.dat", "Заявка.MSG", "встреча.ics", "пересылка"], "таблица и нескачанное — не кандидаты");
+        assert!(found.iter().all(|a| a.path.is_file()));
+        let calendar = found.iter().find(|a| a.name.as_deref() == Some("встреча.ics")).unwrap();
+        assert_eq!(calendar.content_type.as_deref(), Some("text/calendar; method=REQUEST"));
+
+        assert!(s.search(acc, "переговорная", 10).unwrap().is_empty());
+        s.set_attachment_text(calendar.attachment_pk, "Встреча: планёрка\nГде: переговорная").unwrap();
+        let hits = s.search(acc, "переговорная", 10).unwrap();
+        assert_eq!((hits.len(), hits[0].attachment_name.as_deref()), (1, Some("встреча.ics")));
+        assert_eq!(s.attachment(calendar.attachment_pk).unwrap().unwrap().text_state, TEXT_OK);
     }
 
     /// Вложенное письмо, скачанное до п. 30 (тема без `.eml`, `application/octet-stream`, текста

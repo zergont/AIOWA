@@ -59,6 +59,8 @@ encoding_rs = "0.8"
 # Разбор вложенных писем .eml (docs/obkatka.md п. 30): MIME, кодировки заголовков и тел.
 mail-parser = "1"
 base64 = "0.23"
+# Составные файлы OLE: письма Outlook .msg и встроенные в них объекты (docs/obkatka.md п. 53).
+cfb = "0.14"
 
 # интерфейс
 tauri = { version = "2.12", features = [] }

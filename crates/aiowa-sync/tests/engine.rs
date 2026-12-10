@@ -446,6 +446,43 @@ async fn full_then_incremental_sync() {
     assert_eq!(store.stats(account).unwrap().items, 2);
 }
 
+/// Замечание 53, этап 4: календарь, скачанный прежней версией (текста у него нет), после
+/// обновления один раз читается заново — и письмо находится по тому, что в нём написано.
+#[tokio::test]
+async fn letters_downloaded_before_the_update_are_read_again() {
+    let store = test_store("reread");
+    let account = store.account("fake", "u").unwrap();
+    let engine = Engine::new(Fake::new(), store.clone(), account, Arc::new(AtomicBool::new(false)));
+    // Сначала — только письма: прохода по вложениям ещё не было, как у базы прежней версии.
+    let letters_only = SyncOptions { folders: FolderSelection::Named(vec!["inbox".into()]), fetch_bodies: false, fetch_attachments: false, ..SyncOptions::default() };
+    engine.run(&letters_only).await.unwrap();
+    assert!(store.get_state(account, "letters_reread.v1").unwrap().is_none());
+    // Файл календаря в кэше есть, текста у него нет.
+    let (inbox_pk, _) = store.folder_by_distinguished(account, "inbox").unwrap().unwrap();
+    let mut m = meta("ics-letter", "Приглашение файлом", 2);
+    m.has_attachments = true;
+    let invite = MessageFull {
+        meta: m,
+        to: vec![],
+        cc: vec![],
+        bcc: vec![],
+        reply_to: vec![],
+        body: Some(MessageBody { body_type: BodyType::Html, unique_body: Some("<p>Во вложении</p>".into()), full_body: None, is_truncated: false }),
+        attachments: vec![AttachmentMeta { id: "att-ics".into(), name: Some("invite.ics".into()), content_type: Some("text/calendar".into()), size: Some(200), is_inline: false, content_id: None }],
+    };
+    store.store_full_messages(account, inbox_pk, &[invite]).unwrap();
+    let todo = store.attachments_to_fetch(account, inbox_pk, None, i64::MAX, 10).unwrap().into_iter().find(|t| t.server_id == "att-ics").unwrap();
+    let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nSUMMARY:Планёрка\r\nLOCATION:Переговорная на третьем\r\nDTSTART:20261214T070000Z\r\nDTEND:20261214T080000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    store.save_attachment(&todo, ics.as_bytes(), None, aiowa_store::AttachmentText::Unsupported).unwrap();
+    assert!(store.search(account, "переговорная", 10).unwrap().is_empty());
+
+    let opts = SyncOptions { folders: FolderSelection::Named(vec!["inbox".into()]), body_days: Some(30), body_batch: 10, ..SyncOptions::default() };
+    engine.run(&opts).await.unwrap();
+    let hits = store.search(account, "переговорная", 10).unwrap();
+    assert_eq!((hits.len(), hits[0].attachment_name.as_deref()), (1, Some("invite.ics")), "{hits:?}");
+    assert!(store.get_state(account, "letters_reread.v1").unwrap().is_some(), "проход отмечен: второй раз файлы не читаются");
+}
+
 #[tokio::test]
 async fn all_mail_folders_skip_service_ones() {
     let store = test_store("all");

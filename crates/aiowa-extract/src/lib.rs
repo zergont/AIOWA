@@ -5,8 +5,57 @@
 use std::io::{Cursor, Read};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
+/// Образцы файлов для тестов — своих и других крейтов (признак `samples`): письмо Outlook,
+/// `winmail.dat`, конверты S/MIME, приглашение календаря. Собраны в памяти, настоящих писем в них нет.
+#[cfg(any(test, feature = "samples"))]
+pub mod samples {
+    /// Письмо Outlook `.msg`: адресаты, HTML с таблицей и картинкой, файл, вложенное письмо со своим
+    /// файлом, встроенный документ Word и объект без файла (остаётся превью).
+    pub fn msg() -> Vec<u8> {
+        crate::msg::tests::sample_msg()
+    }
+
+    /// `winmail.dat`: тело в RTF, файл, письмо внутри и встроенный документ.
+    pub fn tnef() -> Vec<u8> {
+        crate::tnef::tests::sample_tnef()
+    }
+
+    /// Подписанный конверт S/MIME вокруг `content` (подпись ненастоящая: разбору она не нужна).
+    pub fn signed(content: &[u8]) -> Vec<u8> {
+        crate::smime::tests::signed(content)
+    }
+
+    /// Зашифрованный конверт S/MIME без содержимого.
+    pub fn enveloped() -> Vec<u8> {
+        crate::smime::tests::enveloped()
+    }
+
+    /// Приглашение на встречу, как его пишет Outlook.
+    pub const INVITE: &str = crate::ics::tests::INVITE;
+}
+
+mod civil;
+mod codepage;
+mod ics;
+mod letter;
+mod mapi;
+mod media;
 mod message;
+mod mime_out;
+mod msg;
+mod ole;
+pub mod rtf;
+mod smime;
+mod tnef;
+pub use ics::{calendar_text, parse_calendar, when_text, Calendar, CalendarAttendee, CalendarEvent, CalendarTime, CivilTime};
+pub use letter::{no_key, read_letter, Decrypt, Letter, LetterFormat};
+pub use mapi::OLE_PREVIEW_TYPE;
+pub use media::media_duration_ms;
 pub use message::{looks_like_message, parse_message, MessageAttachment, MessagePerson, ParsedMessage};
+pub use mime_out::to_eml;
+pub use msg::{parse_msg, OLE_MAGIC};
+pub use ole::{extract_from_bytes as ole_file, OleFile};
+pub use tnef::{parse_tnef, TNEF_MAGIC};
 
 /// Тип вложения по имени файла и MIME-типу.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,8 +66,11 @@ pub enum Kind {
     Spreadsheet,
     /// TXT, CSV, MD, LOG и прочий простой текст.
     PlainText,
-    /// Вложенное письмо `.eml` (`message/rfc822`, docs/obkatka.md п. 30).
+    /// Вложенное письмо: `.eml` (`message/rfc822`, docs/obkatka.md п. 30), файл Outlook `.msg`,
+    /// `winmail.dat` и подписанное `smime.p7m` (п. 53, этап 4).
     Message,
+    /// Файл календаря `.ics` (`text/calendar`).
+    Calendar,
     Unsupported,
 }
 
@@ -47,27 +99,38 @@ pub fn kind_of(name: Option<&str>, content_type: Option<&str>) -> Kind {
         "docx" | "docm" | "dotx" => return Kind::Docx,
         "xlsx" | "xlsm" | "xls" | "xlsb" | "ods" => return Kind::Spreadsheet,
         "txt" | "csv" | "tsv" | "md" | "log" | "json" | "xml" | "ini" | "cfg" => return Kind::PlainText,
-        "eml" => return Kind::Message,
+        "eml" | "msg" | "p7m" => return Kind::Message,
+        "ics" | "vcs" => return Kind::Calendar,
         _ => {}
+    }
+    if name.is_some_and(|n| n.trim().eq_ignore_ascii_case("winmail.dat")) {
+        return Kind::Message;
     }
     match ct.as_str() {
         "application/pdf" => Kind::Pdf,
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => Kind::Docx,
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" | "application/vnd.ms-excel" | "application/vnd.oasis.opendocument.spreadsheet" => Kind::Spreadsheet,
         "text/plain" | "text/csv" | "text/markdown" => Kind::PlainText,
-        "message/rfc822" => Kind::Message,
+        "message/rfc822" | "application/vnd.ms-outlook" | "application/ms-tnef" | "application/vnd.ms-tnef" | "application/pkcs7-mime" | "application/x-pkcs7-mime" | "multipart/signed" => Kind::Message,
+        "text/calendar" => Kind::Calendar,
         _ => Kind::Unsupported,
     }
 }
 
 /// Извлекает текст по типу. Панику библиотек разбора превращает в `Failed`.
 pub fn extract(kind: Kind, bytes: &[u8], max_chars: usize) -> Extraction {
+    extract_at(kind, bytes, max_chars, 0)
+}
+
+/// `depth` — сколько писем снаружи: письмо в письме отдаёт текст своих файлов не на любую глубину.
+fn extract_at(kind: Kind, bytes: &[u8], max_chars: usize, depth: usize) -> Extraction {
     let result = catch_unwind(AssertUnwindSafe(|| match kind {
         Kind::Pdf => pdf(bytes),
         Kind::Docx => docx(bytes),
         Kind::Spreadsheet => spreadsheet(bytes),
         Kind::PlainText => Ok(plain_text(bytes)),
-        Kind::Message => message::message_text(bytes),
+        Kind::Message => message::message_text(bytes, depth),
+        Kind::Calendar => ics::parse_calendar(bytes).map(|c| ics::calendar_text(&c)).ok_or_else(|| "ics: не календарь".to_string()),
         Kind::Unsupported => return Extraction::Unsupported,
     }
     .map(|t| Extraction::Text(limit_chars(normalize_ws(&t), max_chars)))
@@ -82,12 +145,16 @@ pub fn extract(kind: Kind, bytes: &[u8], max_chars: usize) -> Extraction {
 /// по содержимому: так узнаётся вложенное письмо, скачанное до п. 30 с именем-темой (в теме бывают
 /// точки) и типом `application/octet-stream` (`looks_like_message`).
 pub fn extract_text(name: Option<&str>, content_type: Option<&str>, bytes: &[u8], max_chars: usize) -> Extraction {
+    extract_text_at(name, content_type, bytes, max_chars, 0)
+}
+
+pub(crate) fn extract_text_at(name: Option<&str>, content_type: Option<&str>, bytes: &[u8], max_chars: usize, depth: usize) -> Extraction {
     let generic = content_type.is_none_or(|c| c.trim().is_empty() || c.trim().eq_ignore_ascii_case("application/octet-stream"));
     let kind = match kind_of(name, content_type) {
-        Kind::Unsupported if generic && looks_like_message(bytes) => Kind::Message,
+        Kind::Unsupported if generic && (looks_like_message(bytes) || bytes.starts_with(&TNEF_MAGIC)) => Kind::Message,
         k => k,
     };
-    extract(kind, bytes, max_chars)
+    extract_at(kind, bytes, max_chars, depth)
 }
 
 /// Текст PDF по страницам: по нему видно, на каких страницах есть текстовый слой, а какие — скан

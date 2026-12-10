@@ -40,13 +40,30 @@ pub struct ParsedMessage {
     pub attachments: Vec<MessageAttachment>,
 }
 
+impl ParsedMessage {
+    /// Письмо не из MIME (Outlook): недостающий вид тела строится из имеющегося, как у `.eml`.
+    pub(crate) fn completed(mut self) -> Self {
+        let filled = |s: &Option<String>| s.as_deref().is_some_and(|t| !t.trim().is_empty());
+        match (filled(&self.html), filled(&self.text)) {
+            (true, false) => self.text = self.html.as_deref().map(mail_parser::decoders::html::html_to_text),
+            (false, true) => self.html = self.text.as_deref().map(mail_parser::decoders::html::text_to_html),
+            _ => {}
+        }
+        self
+    }
+}
+
 fn people(list: Option<AddressList<'_>>) -> Vec<MessagePerson> {
     list.map(|l| l.mailboxes().map(|m| MessagePerson { name: m.name().map(String::from), email: m.address().map(String::from) }).collect()).unwrap_or_default()
 }
 
 /// Разобрать письмо RFC 822; `None` — это не письмо (нет шапки).
 pub fn parse_message(bytes: &[u8]) -> Option<ParsedMessage> {
-    let m = MessageParser::default().parse(bytes)?;
+    MessageParser::default().parse(bytes).map(|m| of_parsed(&m))
+}
+
+/// Письмо из уже разобранного MIME.
+pub(crate) fn of_parsed(m: &mail_parser::Message<'_>) -> ParsedMessage {
     let html = m.body_html(0).map(|h| h.into_owned());
     let referenced = |cid: &str| html.as_deref().is_some_and(|h| h.contains(&format!("cid:{cid}")));
     // Вложения письма и картинки его текста: по RFC 8621 картинка, на которую ссылается HTML, лежит
@@ -67,7 +84,7 @@ pub fn parse_message(bytes: &[u8]) -> Option<ParsedMessage> {
             MessageAttachment { inline: content_id.as_deref().is_some_and(referenced), name, content_type, content_id, bytes: p.decoded().into_owned() }
         })
         .collect();
-    Some(ParsedMessage {
+    ParsedMessage {
         subject: m.subject().map(String::from),
         from: people(m.from()),
         to: people(m.to()),
@@ -76,7 +93,7 @@ pub fn parse_message(bytes: &[u8]) -> Option<ParsedMessage> {
         text: m.body_text(0).map(|t| t.into_owned()),
         html,
         attachments,
-    })
+    }
 }
 
 fn person_line(people: &[MessagePerson]) -> String {
@@ -93,9 +110,21 @@ fn person_line(people: &[MessagePerson]) -> String {
         .join(", ")
 }
 
-/// Текст письма для поиска: тема, отправитель, получатели, текст и имена его вложений.
-pub(crate) fn message_text(bytes: &[u8]) -> Result<String, String> {
-    let m = parse_message(bytes).ok_or("eml: не письмо")?;
+/// Сколько файлов письма отдают свой текст в текст письма.
+const TEXT_PARTS_MAX: usize = 50;
+/// Письмо в письме глубже этого своих файлов в текст не отдаёт.
+const TEXT_DEPTH_MAX: usize = 3;
+
+/// Текст письма для поиска: тема, отправитель, получатели, текст, имена его вложений и текст
+/// самих вложенных файлов — так письмо, приложенное файлом (`.eml`, `.msg`, `winmail.dat`),
+/// находится и по тому, что лежит внутри него. Зашифрованное письмо текста не даёт.
+pub(crate) fn message_text(bytes: &[u8], depth: usize) -> Result<String, String> {
+    let letter = crate::letter::read_letter(bytes, &crate::letter::no_key).ok_or("письмо не разобрано")?;
+    if letter.locked {
+        return Ok(String::new());
+    }
+    let shown: Vec<&MessageAttachment> = letter.shown().map(|(_, a)| a).filter(|a| !a.inline).collect();
+    let m = &letter.message;
     let mut out = String::new();
     let mut line = |label: &str, value: &str| {
         if !value.trim().is_empty() {
@@ -108,10 +137,20 @@ pub(crate) fn message_text(bytes: &[u8]) -> Result<String, String> {
     line("От: ", &person_line(&m.from));
     line("Кому: ", &person_line(&m.to));
     line("Копия: ", &person_line(&m.cc));
-    let names = m.attachments.iter().filter(|a| !a.inline).filter_map(|a| a.name.as_deref()).collect::<Vec<_>>().join(", ");
+    let names = shown.iter().filter_map(|a| a.name.as_deref()).collect::<Vec<_>>().join(", ");
     line("Вложения: ", &names);
     out.push('\n');
     out.push_str(m.text.as_deref().unwrap_or(""));
+    if depth < TEXT_DEPTH_MAX {
+        for a in shown.iter().take(TEXT_PARTS_MAX) {
+            if let crate::Extraction::Text(text) = crate::extract_text_at(a.name.as_deref(), a.content_type.as_deref(), &a.bytes, crate::DEFAULT_MAX_CHARS, depth + 1)
+                && !text.is_empty()
+            {
+                out.push_str("\n\n");
+                out.push_str(&text);
+            }
+        }
+    }
     Ok(out)
 }
 
@@ -190,7 +229,7 @@ JVBERi0=\r\n\
 
     #[test]
     fn text_for_search_and_recognition() {
-        let t = message_text(EML.as_bytes()).unwrap();
+        let t = message_text(EML.as_bytes(), 0).unwrap();
         assert!(t.contains("Тема: Счёт за октябрь"));
         assert!(t.contains("От: Петров <petrov@example.ru>"));
         assert!(t.contains("Вложения: schet.pdf"), "имена вложений, без картинок текста: {t}");
@@ -199,5 +238,28 @@ JVBERi0=\r\n\
         assert!(!looks_like_message(b"%PDF-1.7\n..."));
         assert!(!looks_like_message(b"Hello: world\n\nbody"), "один заголовок — не письмо");
         assert!(!looks_like_message(b"just text without headers"));
+    }
+
+    #[test]
+    fn letter_text_holds_the_text_of_its_files() {
+        // Письмо Outlook: его шапка, текст, а за ними — текст приложенных файлов, вложенного письма
+        // и файла внутри него; так письмо, приложенное файлом, находится по тому, что в нём лежит.
+        let text = match crate::extract_text(Some("Заявка.msg"), Some("application/vnd.ms-outlook"), &crate::msg::tests::sample_msg(), crate::DEFAULT_MAX_CHARS) {
+            crate::Extraction::Text(t) => t,
+            other => panic!("{other:?}"),
+        };
+        for part in ["Тема: Заявка на оборудование", "От: Пётр Соколов <sokolov@northwind.example>", "Кому: Анна Смирнова <anna@northwind.example>", "Вложения: спецификация.txt, Ответ поставщика.eml, Документ Microsoft Word.docx, Формула.wmf", "Добрый день!", "Насос центробежный — 2 шт.", "Тема: Ответ поставщика", "Текст вложенного письма", "Клапан обратный — 1500", "Смета работ"] {
+            assert!(text.contains(part), "нет «{part}» в:\n{text}");
+        }
+        // winmail.dat узнаётся и без имени и типа — по содержимому.
+        assert!(matches!(crate::extract_text(None, None, &crate::tnef::tests::sample_tnef(), 10_000), crate::Extraction::Text(t) if t.contains("Трансформатор Т-1: норма") && t.contains("Осмотр ячейки выполнен")));
+        // Глубже предела письмо отдаёт только свой текст.
+        assert!(!message_text(&crate::msg::tests::sample_msg(), TEXT_DEPTH_MAX).unwrap().contains("Насос центробежный"));
+        // Зашифрованное письмо текста не даёт, а не письмо — ошибка.
+        assert_eq!(crate::extract_text(Some("smime.p7m"), None, &crate::smime::tests::enveloped(), 100), crate::Extraction::Text(String::new()));
+        assert!(matches!(crate::extract_text(Some("x.msg"), None, b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1 broken", 100), crate::Extraction::Failed(_)));
+        // Календарь — словами.
+        assert!(matches!(crate::extract_text(Some("invite.ics"), None, b"BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Sync\nLOCATION:Room 5\nEND:VEVENT\nEND:VCALENDAR\n", 100), crate::Extraction::Text(t) if t == "Встреча: Sync\nГде: Room 5"));
+        assert!(matches!(crate::extract_text(None, Some("text/calendar; method=REQUEST"), b"not a calendar", 100), crate::Extraction::Failed(_)));
     }
 }

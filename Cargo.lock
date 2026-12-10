@@ -135,7 +135,9 @@ dependencies = [
 name = "aiowa-extract"
 version = "0.2.35"
 dependencies = [
+ "base64 0.23.1",
  "calamine",
+ "cfb",
  "encoding_rs",
  "mail-parser",
  "pdf-extract",

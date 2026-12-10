@@ -28,9 +28,10 @@ const OCR_QUEUE: &str = "FROM attachments a JOIN items i ON i.item_pk = a.item_p
     WHERE i.account_id = ?1 AND i.deleted = 0 AND (a.is_inline = 0 OR a.size >= 10240) AND a.local_path IS NOT NULL AND a.ocr_at IS NULL
       AND COALESCE(i.received_at, i.sent_at, 0) >= ?2
       AND (a.name LIKE '%.pdf' OR a.name LIKE '%.jpg' OR a.name LIKE '%.jpeg' OR a.name LIKE '%.jpe' OR a.name LIKE '%.png'
-        OR a.name LIKE '%.tif' OR a.name LIKE '%.tiff' OR a.name LIKE '%.bmp'
+        OR a.name LIKE '%.tif' OR a.name LIKE '%.tiff' OR a.name LIKE '%.bmp' OR a.name LIKE '%.emf' OR a.name LIKE '%.wmf'
         OR trim(a.content_type) LIKE 'application/pdf%' OR trim(a.content_type) LIKE 'image/jpeg%' OR trim(a.content_type) LIKE 'image/pjpeg%'
-        OR trim(a.content_type) LIKE 'image/png%' OR trim(a.content_type) LIKE 'image/tiff%' OR trim(a.content_type) LIKE 'image/bmp%')";
+        OR trim(a.content_type) LIKE 'image/png%' OR trim(a.content_type) LIKE 'image/tiff%' OR trim(a.content_type) LIKE 'image/bmp%'
+        OR trim(a.content_type) LIKE 'image/emf%' OR trim(a.content_type) LIKE 'image/x-emf%' OR trim(a.content_type) LIKE 'image/wmf%' OR trim(a.content_type) LIKE 'image/x-wmf%')";
 
 /// Текст одной страницы вложения; у страницы может быть и извлечённый, и распознанный текст.
 #[derive(Debug, Clone, PartialEq, Eq)]

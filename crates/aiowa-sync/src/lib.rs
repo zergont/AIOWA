@@ -255,6 +255,7 @@ impl Engine {
                 self.fetch_attachments(f, since, opts, &mut report).await?;
             }
             self.recognize_message_attachments(opts.attachment_text_chars).await?;
+            self.reread_letter_attachments(opts.attachment_text_chars).await?;
             let evicted = self.store.evict_attachment_cache(opts.attachment_cache_bytes)?;
             report.cache_files_evicted = evicted.files_removed;
             report.cache_bytes_evicted = evicted.bytes_freed;
@@ -315,6 +316,18 @@ impl Engine {
         }
         self.drop_orphan_items()?;
         Ok(total)
+    }
+
+    /// Один раз после обновления: `reread_letter_attachments`. Работа блокирующая — в свой поток.
+    async fn reread_letter_attachments(&self, max_chars: usize) -> Result<()> {
+        let (store, account) = (self.store.clone(), self.account);
+        let done = tokio::task::spawn_blocking(move || reread_letter_attachments(&store, account, max_chars))
+            .await
+            .map_err(|e| SyncError::Store(StoreError::Other(format!("чтение скачанных писем прервано: {e}"))))??;
+        if let Some(Reread { checked, reread, .. }) = done {
+            info!(checked, reread, "письма и календари среди скачанных раньше вложений прочитаны заново");
+        }
+        Ok(())
     }
 
     /// Вложенные письма, скачанные до docs/obkatka.md п. 30 (имя-тема без `.eml`, тип
@@ -922,6 +935,48 @@ fn downloaded_type(got: Option<&str>, known: Option<&str>) -> Option<String> {
 /// команды «Синхронизировать папку» в окне): письмами не синхронизируются контакты, календарь и
 /// прочее. Иначе синхронизация писем по папке контактов (уведомление об изменении папки, `--folders
 /// contacts`) забрала бы новые контакты в письма и сдвинула состояние папки.
+/// Итог прохода `reread_letter_attachments`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reread {
+    /// Сколько скачанных писем и календарей нашлось.
+    pub checked: usize,
+    /// У скольких из них появился текст.
+    pub reread: usize,
+    /// Знаков текста записано.
+    pub chars: usize,
+}
+
+/// Письма и календари, скачанные до docs/obkatka.md п. 53, этап 4: текст файлов Outlook
+/// (`.msg`), `winmail.dat`, подписанных писем и календарей `.ics` тогда не извлекался, а текст
+/// письма `.eml` не включал текст его файлов. Один раз после обновления такие файлы кэша
+/// читаются заново, и письма начинают находиться по тому, что в них лежит. `None` — проход уже
+/// был. Сети не нужно; работа блокирующая.
+pub fn reread_letter_attachments(store: &Store, account: AccountId, max_chars: usize) -> Result<Option<Reread>> {
+    const DONE_KEY: &str = "letters_reread.v1";
+    /// Больше этого письмо целиком в память не берётся.
+    const MAX_BYTES: u64 = 64 * 1024 * 1024;
+    if store.get_state(account, DONE_KEY)?.is_some() {
+        return Ok(None);
+    }
+    let candidates = store.letter_like_attachments(account)?;
+    let mut done = Reread { checked: candidates.len(), reread: 0, chars: 0 };
+    for a in candidates {
+        if std::fs::metadata(&a.path).map(|m| m.len()).unwrap_or(u64::MAX) > MAX_BYTES {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&a.path) else { continue };
+        if let Extraction::Text(text) = aiowa_extract::extract_text(a.name.as_deref(), a.content_type.as_deref(), &bytes, max_chars)
+            && !text.trim().is_empty()
+        {
+            store.set_attachment_text(a.attachment_pk, &text)?;
+            done.reread += 1;
+            done.chars += text.chars().count();
+        }
+    }
+    store.set_state(account, DONE_KEY, Some("1"))?;
+    Ok(Some(done))
+}
+
 fn plan_folders(store: &Store, account: AccountId, selection: &FolderSelection) -> Result<Vec<SyncFolder>> {
     let mail_pks = || -> Result<HashSet<i64>> { Ok(store.list_folders(account)?.into_iter().filter(|(_, f)| f.is_mail()).map(|(pk, _)| pk).collect()) };
     match selection {
@@ -988,6 +1043,30 @@ where
 mod tests {
     use super::*;
     use aiowa_core::Folder;
+
+    /// Проход повторного чтения на копии настоящей базы (не в CI; запускать из терминала
+    /// пользователя — файлы кэша вложений песочнице не видны):
+    /// `cargo test -p aiowa-sync --lib live_reread_pass -- --ignored --nocapture`.
+    /// `AIOWA_LIVE_DB` — копия копии базы в каталоге `live-copy/work`, `AIOWA_LIVE_HOST` и
+    /// `AIOWA_LIVE_USER` — учётная запись. Печатаются только счётчики и время.
+    #[test]
+    #[ignore]
+    fn live_reread_pass() {
+        let var = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+        let (Some(db), Some(host), Some(user)) = (var("AIOWA_LIVE_DB"), var("AIOWA_LIVE_HOST"), var("AIOWA_LIVE_USER")) else {
+            eprintln!("нужны AIOWA_LIVE_DB, AIOWA_LIVE_HOST и AIOWA_LIVE_USER");
+            return;
+        };
+        assert!(db.replace('\\', "/").contains("/live-copy/work/"), "только копия копии базы в каталоге live-copy/work");
+        let store = Store::open(&db).unwrap();
+        let account = store.resolve_account(&host, &user).unwrap();
+        let started = std::time::Instant::now();
+        let done = reread_letter_attachments(&store, account, aiowa_extract::DEFAULT_MAX_CHARS).unwrap();
+        println!("проход: {done:?}, {} мс", started.elapsed().as_millis());
+        let again = reread_letter_attachments(&store, account, aiowa_extract::DEFAULT_MAX_CHARS).unwrap();
+        println!("второй проход: {again:?}");
+        assert!(again.is_none(), "второй раз проход не делается");
+    }
 
     #[test]
     fn explicit_selection_keeps_only_mail_folders() {
