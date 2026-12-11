@@ -49,6 +49,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "aiowa-agent"
+version = "0.2.36"
+dependencies = [
+ "aiowa-ai",
+ "async-trait",
+ "base64 0.23.1",
+ "jiff",
+ "rusqlite",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "aiowa-ai"
 version = "0.2.36"
 dependencies = [
@@ -96,6 +113,7 @@ dependencies = [
 name = "aiowa-desktop"
 version = "0.2.36"
 dependencies = [
+ "aiowa-agent",
  "aiowa-ai",
  "aiowa-core",
  "aiowa-extract",
@@ -105,6 +123,7 @@ dependencies = [
  "aiowa-transport",
  "aiowa-transport-owa",
  "ammonia",
+ "async-trait",
  "base64 0.23.1",
  "dirs",
  "jiff",

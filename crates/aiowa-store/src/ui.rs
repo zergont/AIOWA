@@ -389,6 +389,12 @@ impl Store {
         })
     }
 
+    /// Беседа, к которой относится не удалённое письмо учётной записи; `None` — письма нет или
+    /// оно вне бесед.
+    pub fn item_conversation(&self, account: AccountId, item_pk: i64) -> Result<Option<i64>> {
+        self.with_conn(|c| Ok(c.query_row("SELECT conversation_pk FROM items WHERE item_pk = ?1 AND account_id = ?2 AND deleted = 0", params![item_pk, account.0], |r| r.get::<_, Option<i64>>(0)).optional()?.flatten()))
+    }
+
     /// Папка, в которой лежит письмо (для беседы, собранной из нескольких папок).
     pub fn folder_name(&self, folder_pk: i64) -> Result<Option<String>> {
         self.with_conn(|c| Ok(c.query_row("SELECT display_name FROM folders WHERE folder_pk = ?1", params![folder_pk], |r| r.get(0)).optional()?))

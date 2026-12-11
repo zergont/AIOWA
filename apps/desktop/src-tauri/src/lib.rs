@@ -63,6 +63,7 @@ use tauri_plugin_notification::NotificationExt;
 use tracing::{error, info, warn};
 
 mod advice;
+mod agent;
 mod ai;
 mod child_windows;
 mod calendar;
@@ -718,6 +719,10 @@ pub fn run() {
     if std::env::args().skip(1).any(|a| a == mcp::FLAG) {
         mcp::run_stdio();
         return;
+    }
+    // Один ход встроенного агента без окна (`agent.rs`): так же, до журнала в stdout и до замка.
+    if std::env::args().skip(1).any(|a| a == agent::FLAG) {
+        std::process::exit(agent::run_cli());
     }
     let log_dir = logging::init(logging::Console::Stdout);
     info!(version = env!("CARGO_PKG_VERSION"), logs = ?log_dir, "AIOWA запущен");
