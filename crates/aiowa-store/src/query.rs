@@ -46,8 +46,12 @@ pub struct SearchQuery {
     pub unread: Option<bool>,
     /// `флаг:да` — только с флагом, `флаг:нет` — без него.
     pub flagged: Option<bool>,
-    /// `вложение:pdf` — вид вложения по расширению имени файла (любой из названных).
+    /// `вложение:pdf` — вид вложения по расширению имени файла или по типу (любой из названных).
     pub attachment_kinds: Vec<AttachmentKind>,
+    /// `вложение:счет`, `вложение:"акт сверки"` — часть имени файла, в нижнем регистре и без «ё»
+    /// (`norm_lower`). Каждая обязательна, и все они — вместе с видом, если он назван, — должны
+    /// сойтись на одном вложении.
+    pub attachment_names: Vec<String>,
     /// Другие формы слов запроса (`morph::forms`): слово в нижнем регистре → точные токены,
     /// которые ищутся вместе с ним. Заполняет `nlquery`; у слов в кавычках форм нет.
     pub forms: BTreeMap<String, Vec<String>>,
@@ -62,6 +66,12 @@ pub enum AttachmentKind {
     Image,
     Archive,
     Slides,
+    /// Вложенное письмо: `.eml`, `.msg` (у агента — `kind: message`).
+    Letter,
+    /// Файл календаря `.ics`.
+    Calendar,
+    Audio,
+    Video,
 }
 
 impl AttachmentKind {
@@ -74,6 +84,10 @@ impl AttachmentKind {
             AttachmentKind::Image => "картинка",
             AttachmentKind::Archive => "архив",
             AttachmentKind::Slides => "презентация",
+            AttachmentKind::Letter => "письмо",
+            AttachmentKind::Calendar => "календарь",
+            AttachmentKind::Audio => "звук",
+            AttachmentKind::Video => "видео",
         }
     }
 
@@ -86,6 +100,10 @@ impl AttachmentKind {
             AttachmentKind::Image => "картинка",
             AttachmentKind::Archive => "архив",
             AttachmentKind::Slides => "презентация",
+            AttachmentKind::Letter => "письмо",
+            AttachmentKind::Calendar => "календарь",
+            AttachmentKind::Audio => "звук",
+            AttachmentKind::Video => "видео",
         }
     }
 
@@ -95,21 +113,44 @@ impl AttachmentKind {
             AttachmentKind::Pdf => &[".pdf"],
             AttachmentKind::Sheet => &[".xlsx", ".xls", ".xlsm", ".xlsb", ".csv", ".ods"],
             AttachmentKind::Doc => &[".docx", ".doc", ".rtf", ".odt"],
-            AttachmentKind::Image => &[".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tif", ".tiff", ".heic", ".webp"],
+            AttachmentKind::Image => &[".jpg", ".jpeg", ".jpe", ".png", ".gif", ".bmp", ".tif", ".tiff", ".heic", ".webp", ".emf", ".wmf"],
             AttachmentKind::Archive => &[".zip", ".rar", ".7z"],
             AttachmentKind::Slides => &[".pptx", ".ppt", ".odp"],
+            AttachmentKind::Letter => &[".eml", ".msg"],
+            AttachmentKind::Calendar => &[".ics", ".vcs"],
+            AttachmentKind::Audio => &[".mp3", ".wav", ".m4a", ".ogg", ".oga", ".opus", ".flac", ".aac", ".amr", ".wma"],
+            AttachmentKind::Video => &[".mp4", ".m4v", ".mov", ".avi", ".mkv", ".webm", ".3gp", ".wmv"],
         }
     }
 
-    /// Вид по значению оператора: `pdf`, `таблица`, `xlsx`, `excel`, `word`, `картинка`, `zip`…
+    /// Начала MIME-типов этого вида, в нижнем регистре: письмо, вложенное сервером, идёт с темой
+    /// вместо имени файла, голосовое сообщение — без расширения. У прежних видов пусто: их, как и
+    /// раньше, решает расширение. Те же виды для агента называет `inline::kind_of` в окне.
+    pub fn content_types(self) -> &'static [&'static str] {
+        match self {
+            AttachmentKind::Letter => &["message/rfc822", "application/vnd.ms-outlook"],
+            AttachmentKind::Calendar => &["text/calendar", "application/ics"],
+            AttachmentKind::Audio => &["audio/", "application/ogg"],
+            AttachmentKind::Video => &["video/"],
+            _ => &[],
+        }
+    }
+
+    /// Вид по значению оператора: `pdf`, `таблица`, `xlsx`, `excel`, `word`, `картинка`, `zip`,
+    /// `письмо`, `msg`, `календарь`, `звук`, `видео`… Английские слова — те, которыми виды названы
+    /// в ответах агенту (`image`, `message`, `calendar`, `audio`, `video`).
     pub fn parse(value: &str) -> Option<Self> {
         Some(match norm_lower(value.trim()).as_str() {
             "pdf" | "пдф" => AttachmentKind::Pdf,
             "таблица" | "excel" | "эксель" | "xlsx" | "xls" | "csv" => AttachmentKind::Sheet,
             "документ" | "word" | "ворд" | "docx" | "doc" => AttachmentKind::Doc,
-            "картинка" | "фото" | "изображение" | "jpg" | "jpeg" | "png" => AttachmentKind::Image,
+            "картинка" | "фото" | "изображение" | "jpg" | "jpeg" | "png" | "image" => AttachmentKind::Image,
             "архив" | "zip" | "rar" | "7z" => AttachmentKind::Archive,
             "презентация" | "pptx" | "ppt" => AttachmentKind::Slides,
+            "письмо" | "message" | "eml" | "msg" => AttachmentKind::Letter,
+            "календарь" | "calendar" | "ics" => AttachmentKind::Calendar,
+            "звук" | "аудио" | "audio" | "mp3" | "wav" => AttachmentKind::Audio,
+            "видео" | "video" | "mp4" | "mov" | "avi" => AttachmentKind::Video,
             _ => return None,
         })
     }
@@ -250,11 +291,16 @@ pub(crate) fn apply_token(q: &mut SearchQuery, t: &RawToken) {
         Some("тема" | "subject") if !value.is_empty() => q.subject.push(value),
         Some("папка" | "in" | "folder") if !value.is_empty() => q.folder = Some(value),
         Some("вложение" | "вложения" | "attachment") => {
-            q.has_attachment = !matches!(value.to_lowercase().as_str(), "нет" | "no" | "0" | "false");
-            if let Some(kind) = AttachmentKind::parse(&value)
-                && !q.attachment_kinds.contains(&kind)
-            {
-                q.attachment_kinds.push(kind);
+            // `вложение:` и `вложение:да` — письма с вложениями; слово из видов — вид; любое другое
+            // слово и всё, что в кавычках, — часть имени файла (`вложение:.msg`, `вложение:"письмо"`).
+            let word = norm_lower(t.value.trim().trim_start_matches('*'));
+            q.has_attachment = !matches!(word.as_str(), "нет" | "no" | "0" | "false");
+            let kind = if t.quoted { None } else { AttachmentKind::parse(&word) };
+            match kind {
+                Some(kind) if !q.attachment_kinds.contains(&kind) => q.attachment_kinds.push(kind),
+                Some(_) => {}
+                None if word.is_empty() || yes_no(&word).is_some() || q.attachment_names.contains(&word) => {}
+                None => q.attachment_names.push(word),
             }
         }
         Some("has" | "есть") => {
@@ -492,6 +538,15 @@ mod tests {
         assert_eq!(parse("isread:yes").unread, Some(false));
         assert_eq!(parse("флаг:нет").flagged, Some(false));
         assert!(parse("вложение:нет").attachment_kinds.is_empty() && !parse("вложение:нет").has_attachment);
+        // Виды этапа 4 п. 53 и имя файла: слово не из видов, с точкой или в кавычках — часть имени.
+        let q = parse("вложение:письмо вложение:Video вложение:Счёт вложение:.MSG вложение:\"акт сверки\" вложение:\"письмо\" вложение:счет");
+        assert_eq!(q.attachment_kinds, vec![AttachmentKind::Letter, AttachmentKind::Video]);
+        assert_eq!(q.attachment_names, vec!["счет", ".msg", "акт сверки", "письмо"]);
+        assert!(q.has_attachment && !q.is_empty() && q.fts_match().is_none());
+        assert_eq!(parse("вложение:msg вложение:ics вложение:mp3 вложение:image").attachment_kinds, vec![AttachmentKind::Letter, AttachmentKind::Calendar, AttachmentKind::Audio, AttachmentKind::Image]);
+        let plain = parse("вложение:да вложение: вложение:есть");
+        assert!(plain.has_attachment && plain.attachment_kinds.is_empty() && plain.attachment_names.is_empty());
+        assert!(parse("вложение:нет").attachment_names.is_empty());
         // `дата:` — обе границы разом.
         let q = parse("дата:2026-10");
         assert_eq!((q.after_ms, q.before_ms), parse_date_range("2026-10").map(|(a, b)| (Some(a), Some(b))).unwrap());

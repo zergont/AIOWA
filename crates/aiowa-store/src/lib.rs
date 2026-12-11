@@ -2535,15 +2535,34 @@ fn search_ids_sql(account: AccountId, q: &query::SearchQuery, fts: Option<&str>,
     if let Some(flagged) = q.flagged {
         sql.push_str(&if flagged { format!(" AND i.flag_status = '{FLAGGED}'") } else { format!(" AND COALESCE(i.flag_status, '') != '{FLAGGED}'") });
     }
-    if !q.attachment_kinds.is_empty() {
-        // Имена вложений известны только у писем с загруженным текстом: у остальных вид файла
-        // не проверить, и они остаются в выдаче — лучше лишнее письмо, чем пропущенное.
-        let mut likes = Vec::new();
-        for ext in q.attachment_kinds.iter().flat_map(|k| k.extensions()) {
-            args.push(SqlValue::Text(format!("%{ext}")));
-            likes.push(format!("lower(a.name) LIKE ?{}", args.len()));
+    if !q.attachment_kinds.is_empty() || !q.attachment_names.is_empty() {
+        // Вид (любой из названных) и части имени (каждая) сверяются на одном вложении.
+        let mut wanted = Vec::new();
+        if !q.attachment_kinds.is_empty() {
+            let mut likes = Vec::new();
+            for ext in q.attachment_kinds.iter().flat_map(|k| k.extensions()) {
+                args.push(SqlValue::Text(format!("%{ext}")));
+                likes.push(format!("lower(a.name) LIKE ?{}", args.len()));
+            }
+            // Письмо, вложенное сервером, идёт с темой вместо имени файла — его выдаёт тип.
+            for kind in q.attachment_kinds.iter().flat_map(|k| k.content_types()) {
+                args.push(SqlValue::Text(format!("{kind}%")));
+                likes.push(format!("lower(trim(a.content_type)) LIKE ?{}", args.len()));
+            }
+            wanted.push(format!("({})", likes.join(" OR ")));
         }
-        let files = format!("i.has_attachments = 1 AND (i.body_state = 0 OR EXISTS (SELECT 1 FROM attachments a WHERE a.item_pk = i.item_pk AND a.is_inline = 0 AND ({})))", likes.join(" OR "));
+        // Имя — без учёта регистра и «ё»: встроенный `lower` кириллицу не трогает.
+        for name in &q.attachment_names {
+            args.push(SqlValue::Text(name.clone()));
+            wanted.push(format!("instr(norm_lower(a.name), ?{}) > 0", args.len()));
+        }
+        let known = format!("EXISTS (SELECT 1 FROM attachments a WHERE a.item_pk = i.item_pk AND a.is_inline = 0 AND {})", wanted.join(" AND "));
+        // Имена вложений известны только у писем с загруженным текстом. Когда назван только вид,
+        // остальные письма остаются в выдаче — лучше лишнее письмо, чем пропущенное. Когда названо
+        // имя, нужны письма именно с таким файлом: письмо, имён которого не знаем, в выдачу не идёт
+        // (слова запроса в именах таких писем тоже не ищутся).
+        let pictures = pictures && q.attachment_names.is_empty();
+        let files = if q.attachment_names.is_empty() { format!("i.has_attachments = 1 AND (i.body_state = 0 OR {known})") } else { format!("i.has_attachments = 1 AND {known}") };
         if pictures {
             // Фотография, вставленная в текст письма, — тоже картинка, хотя сервер такое письмо
             // письмом с вложениями не считает.
@@ -4125,6 +4144,65 @@ mod tests {
         out
     }
 
+    /// `вложение:` — виды этапа 4 п. 53 (письмо, календарь, звук, видео) и часть имени файла.
+    #[test]
+    fn attachment_filter_by_kind_and_name() {
+        let s = tmp_store("att-filter");
+        let acc = s.account("h", "u").unwrap();
+        s.upsert_folders(acc, &[folder("Входящие", Some("inbox"))]).unwrap();
+        let (fpk, _) = s.folder_by_distinguished(acc, "inbox").unwrap().unwrap();
+        let file = |id: &str, name: &str, content_type: &str| AttachmentMeta { id: id.into(), name: Some(name.into()), content_type: Some(content_type.into()), size: Some(500), is_inline: false, content_id: None };
+        let letter = |id: &str, files: Vec<AttachmentMeta>| full(meta_at(id, &format!("Тема {id}"), "2026-12-10T10:00:00Z", Some(id)), "<p>Смотрите вложение</p>", files);
+        s.store_full_messages(
+            acc,
+            fpk,
+            &[
+                letter("MSG", vec![file("a1", "Заявка.MSG", "application/octet-stream")]),
+                // Письмо, вложенное сервером: вместо имени файла — тема.
+                letter("ITEM", vec![file("a2", "RE: Заявка", "message/rfc822")]),
+                letter("ICS", vec![file("a3", "invite.ics", "text/calendar; method=REQUEST")]),
+                letter("WAV", vec![file("a4", "голос", "Audio/WAV")]),
+                letter("MP4", vec![file("a5", "Ролик.mp4", "application/octet-stream")]),
+                letter("PDF", vec![file("a6", "Счёт на оплату № 5.pdf", "application/pdf"), file("a7", "Акт сверки.xlsx", "application/octet-stream")]),
+                letter("EMF", vec![file("a8", "схема.emf", "application/octet-stream")]),
+            ],
+        )
+        .unwrap();
+        // Текст письма не загружен: имена его вложений неизвестны.
+        let mut bare = meta_at("BARE", "Тема BARE", "2026-12-09T10:00:00Z", Some("bare"));
+        bare.has_attachments = true;
+        s.apply_item_changes(acc, fpk, &[ItemChange::Create(bare)]).unwrap();
+        let found = |query: &str| -> BTreeSet<String> {
+            let pks: Vec<i64> = s.search(acc, query, 50).unwrap().into_iter().map(|h| h.item_pk).collect();
+            pks.iter().map(|pk| s.debug_query(&format!("SELECT server_id FROM items WHERE item_pk = {pk}")).unwrap()[1].clone()).collect()
+        };
+        let set = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
+        assert_eq!(found("вложение:да").len(), 8);
+        // Вид: по расширению или по типу; письмо без загруженного текста остаётся в выдаче.
+        assert_eq!(found("вложение:письмо"), set(&["MSG", "ITEM", "BARE"]));
+        assert_eq!(found("вложение:msg"), set(&["MSG", "ITEM", "BARE"]), "расширение — тот же вид");
+        assert_eq!(found("вложение:календарь"), set(&["ICS", "BARE"]));
+        assert_eq!(found("вложение:звук"), set(&["WAV", "BARE"]));
+        assert_eq!(found("вложение:video"), set(&["MP4", "BARE"]));
+        assert_eq!(found("вложение:картинка"), set(&["EMF", "BARE"]));
+        assert_eq!(found("вложение:письмо вложение:видео"), set(&["MSG", "ITEM", "MP4", "BARE"]), "любой из названных видов");
+        // Имя: без учёта регистра и «ё», и только там, где имена известны.
+        assert_eq!(found("вложение:счет"), set(&["PDF"]));
+        assert_eq!(found("вложение:СЧЁТ"), set(&["PDF"]));
+        assert_eq!(found("вложение:.msg"), set(&["MSG"]));
+        assert_eq!(found("вложение:\"акт сверки\""), set(&["PDF"]));
+        assert_eq!(found("вложение:заявка"), set(&["MSG", "ITEM"]));
+        assert_eq!(found("вложение:\"письмо\""), set(&[]), "в кавычках — имя, а не вид");
+        assert_eq!(found("вложение:100%"), set(&[]), "знаки шаблона — обычные знаки");
+        // Вид и имя сходятся на одном вложении.
+        assert_eq!(found("вложение:pdf вложение:счет"), set(&["PDF"]));
+        assert_eq!(found("вложение:pdf вложение:акт"), set(&[]), "«акт» — в имени таблицы, а не PDF");
+        assert_eq!(found("вложение:таблица вложение:акт вложение:сверки"), set(&["PDF"]));
+        assert_eq!(found("вложение:счет вложение:акт"), set(&[]), "части имени — в имени одного файла");
+        // Вместе со словами запроса.
+        assert_eq!(found("смотрите вложение:заявка"), set(&["MSG", "ITEM"]));
+    }
+
     #[test]
     fn picture_search_finds_photos_in_the_text() {
         let s = tmp_store("inline-photo");
@@ -4163,6 +4241,7 @@ mod tests {
         assert_eq!(found("вложение:картинка"), set(&["PHOTO", "OTHER", "FILE"]));
         assert_eq!(found("вложение:картинка шильдик"), set(&["PHOTO"]), "вместе со словами запроса");
         assert_eq!(found("вложение:pdf"), set(&[]), "другие виды вложений текст письма не смотрят");
+        assert_eq!(found("вложение:картинка вложение:скан"), set(&["FILE"]), "с именем — только файлы: у фотографии в тексте имя служебное");
 
         // Повторы размера у отправителя: баннер — да; фотография, стоящая в тексте в одной беседе, — нет.
         assert_eq!(s.repeated_inline_sizes(acc, "Anna@Y.ru", SIGNATURE_IMAGE_BYTES).unwrap(), HashSet::from([70_000]));

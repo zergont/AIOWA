@@ -151,6 +151,8 @@ fn attachment_word(w: &str) -> Option<Option<AttachmentKind>> {
         "word" | "ворд" | "вордом" | "docx" | "doc" => Some(AttachmentKind::Doc),
         "фото" | "фотографией" | "фотографиями" | "фоткой" | "фотками" | "картинкой" | "картинками" | "изображением" | "изображениями" | "снимком" | "снимками" => Some(AttachmentKind::Image),
         "архивом" | "архивами" | "zip" | "rar" => Some(AttachmentKind::Archive),
+        "видео" | "видеозаписью" | "видеозаписями" | "видеороликом" | "видеороликами" => Some(AttachmentKind::Video),
+        "аудио" | "аудиозаписью" | "аудиозаписями" => Some(AttachmentKind::Audio),
         "презентацией" | "презентациями" | "pptx" => Some(AttachmentKind::Slides),
         _ => return None,
     })
@@ -931,6 +933,10 @@ mod tests {
         assert_eq!(x.query.attachment_kinds, [AttachmentKind::Pdf]);
         assert_eq!(x.canonical, "прочитано:нет папка:inbox вложение:pdf");
         assert_eq!(labels(&x), ["непрочитанные", "папка: Входящие", "вложение: PDF"]);
+
+        let x = u("письма с видео во входящих");
+        assert_eq!((x.query.attachment_kinds.as_slice(), x.query.folder.as_deref()), ([AttachmentKind::Video].as_slice(), Some("inbox")));
+        assert!(x.canonical.contains("вложение:видео") && labels(&x).contains(&"вложение: видео"), "{}", x.canonical);
 
         let x = u("счета с таблицей в отправленных с флагом");
         assert_eq!(x.query.attachment_kinds, [AttachmentKind::Sheet]);
