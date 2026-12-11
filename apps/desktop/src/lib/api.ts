@@ -1499,6 +1499,10 @@ export interface AgentSettings {
   /** Подключение из вкладки «ИИ»; `null` — не назначено. */
   profile: string | null;
   effort: AgentEffort | null;
+  /** Сколько исполнителей работает одновременно: от 0 (агент обходится без них) до 4. */
+  executors: number;
+  /** Подключение для исполнителей; `null` — та же модель, что у агента. */
+  executor_profile: string | null;
 }
 
 /** `null` у подключения и глубины — снять; отсутствие поля — не менять. */
@@ -1507,6 +1511,8 @@ export interface AgentSettingsPatch {
   drafts?: boolean;
   profile?: string | null;
   effort?: AgentEffort | null;
+  executors?: number;
+  executor_profile?: string | null;
 }
 
 export interface AgentStatus {
@@ -1518,6 +1524,10 @@ export interface AgentStatus {
   place: AiPlace | null;
   drafts: boolean;
   effort: AgentEffort | null;
+  /** Сколько исполнителей работает одновременно; 0 — без них. */
+  executors: number;
+  /** Модель исполнителей, если она не та же, что у агента. */
+  executor_model: string | null;
 }
 
 export interface AgentConversation {
@@ -1562,6 +1572,19 @@ export interface AgentDraftNote {
   body: string | null;
 }
 
+/** Работа исполнителя, запущенного шагом агента. */
+export interface AgentChildRun {
+  conversation: number;
+  /** `running` — работает; `done` — ход закончен (чем — в `end`); `interrupted` — оборван вместе с программой. */
+  state: "running" | "done" | "interrupted";
+  end: AgentTurnEnd | null;
+  model: string | null;
+  /** Обращений к модели: сделано или идёт по счёту. */
+  model_calls: number;
+  ms: number | null;
+  steps: AgentStep[];
+}
+
 export interface AgentStep {
   call_id: string;
   tool: string;
@@ -1575,6 +1598,8 @@ export interface AgentStep {
   draft: AgentDraftNote | null;
   /** Запись в память, сделанная шагом. */
   memory: AgentMemoryChange | null;
+  /** Работа исполнителя, если шаг его запустил. */
+  child: AgentChildRun | null;
   target: AgentTarget | null;
 }
 

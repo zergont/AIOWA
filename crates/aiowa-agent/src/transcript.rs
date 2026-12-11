@@ -5,14 +5,14 @@
 //! показало бы, простояв открытым всё время. Служебные строки AIOWA для модели (`note`) в ленту не
 //! идут. Текст результатов инструментов в ленту тоже не идёт: это письма, и окну они не нужны.
 
-use crate::db::{Db, DbResult, JournalRow};
+use crate::db::{ConversationState, Db, DbResult, JournalRow};
 use crate::guard::Mark;
 use crate::labels;
 use crate::memory::MemoryChange;
 use aiowa_ai::turn::{Part, TurnMessage};
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 /// Начало текста результата у вызова, который не выполнялся: ход отменён, вышло время, ход оборван.
 pub(crate) const NOT_RUN: &str = "Вызов не выполнен:";
@@ -36,6 +36,24 @@ pub struct DraftNote {
     pub body: Option<String>,
 }
 
+/// Работа исполнителя, запущенного шагом `spawn_agent` (§ 10).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ChildRun {
+    /// Разговор исполнителя в базе агента.
+    pub conversation: i64,
+    /// `running` — работает; `done` — ход закончен (чем — в `end`); `interrupted` — оборван вместе
+    /// с программой.
+    pub state: &'static str,
+    /// Чем кончился ход исполнителя: код, как у хода агента.
+    pub end: Option<String>,
+    pub model: Option<String>,
+    /// Обращений к модели: сделано (у законченного хода) или идёт по счёту.
+    pub model_calls: u64,
+    pub ms: Option<u64>,
+    /// Вызовы инструментов исполнителя, по порядку.
+    pub steps: Vec<Step>,
+}
+
 /// Вызов инструмента в ответе модели.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Step {
@@ -55,6 +73,8 @@ pub struct Step {
     pub draft: Option<DraftNote>,
     /// Запись в память, сделанная шагом: какая заметка и какая версия получилась.
     pub memory: Option<MemoryChange>,
+    /// Работа исполнителя, если шаг его запустил.
+    pub child: Option<ChildRun>,
     /// Письмо, беседа или вложение, которое читает шаг.
     pub target: Option<labels::Target>,
 }
@@ -94,6 +114,30 @@ fn turn_end(rows: &[JournalRow]) -> Option<Item> {
     })
 }
 
+/// Работа исполнителя по его разговору: шаги подряд и итог хода.
+fn child_run(db: &Db, conversation: i64) -> DbResult<ChildRun> {
+    let mut run = ChildRun { conversation, state: "interrupted", end: None, model: None, model_calls: 0, ms: None, steps: Vec::new() };
+    for item in build(db, conversation)? {
+        match item {
+            Item::Assistant { steps, .. } => run.steps.extend(steps),
+            Item::TurnEnd { end, steps, ms, model, .. } => {
+                run.state = "done";
+                (run.end, run.model, run.model_calls, run.ms) = (Some(end), model, steps, Some(ms));
+            }
+            Item::User { .. } => {}
+        }
+    }
+    if run.end.is_none()
+        && let Some((state, step)) = db.conversation_state(conversation)?
+    {
+        run.model_calls = step.max(0) as u64;
+        if state == ConversationState::Running {
+            run.state = "running";
+        }
+    }
+    Ok(run)
+}
+
 /// Лента разговора. Ничего не пишет.
 pub fn build(db: &Db, conversation: i64) -> DbResult<Vec<Item>> {
     let messages = db.messages_light(conversation)?;
@@ -110,6 +154,15 @@ pub fn build(db: &Db, conversation: i64) -> DbResult<Vec<Item>> {
     }
     let by_result = |kind: &str| -> HashMap<i64, &JournalRow> { turns.iter().flatten().filter(|r| r.kind == kind).filter_map(|r| Some((r.data.get("result_id")?.as_i64()?, r))).collect() };
     let (calls, drafts, memory) = (by_result("tool_call"), by_result("draft"), by_result("memory"));
+    // Исполнители по ходам: номер вызова → разговоры исполнителей, в порядке запуска.
+    let mut spawned: Vec<HashMap<&str, VecDeque<i64>>> = turns.iter().map(|_| HashMap::new()).collect();
+    for (n, rows) in turns.iter().enumerate() {
+        for row in rows.iter().filter(|r| r.kind == "spawn") {
+            if let (Some(call), Some(child)) = (row.data.get("call_id").and_then(Value::as_str), row.data.get("child").and_then(Value::as_i64)) {
+                spawned[n].entry(call).or_default().push_back(child);
+            }
+        }
+    }
 
     let mut items: Vec<Item> = Vec::new();
     // Где в ленте лежит вызов: номер сообщения модели и место шага в нём.
@@ -132,14 +185,20 @@ pub fn build(db: &Db, conversation: i64) -> DbResult<Vec<Item>> {
             }
             (_, TurnMessage::Assistant(a)) => {
                 open.clear();
-                let steps: Vec<Step> = a
+                let mut steps: Vec<Step> = a
                     .calls
                     .iter()
                     .map(|c| {
                         let args = c.args().unwrap_or_default();
-                        Step { call_id: c.id.clone(), tool: c.name.clone(), label: labels::label(&c.name, &args), state: "pending", note: None, chars: None, images: None, ms: None, draft: None, memory: None, target: labels::target(&c.name, &args) }
+                        Step { call_id: c.id.clone(), tool: c.name.clone(), label: labels::label(&c.name, &args), state: "pending", note: None, chars: None, images: None, ms: None, draft: None, memory: None, child: None, target: labels::target(&c.name, &args) }
                     })
                     .collect();
+                for step in steps.iter_mut().filter(|s| crate::spawn::is_tool(&s.tool)) {
+                    let child = turn.checked_sub(1).and_then(|n| spawned.get_mut(n)).and_then(|of_turn| of_turn.get_mut(step.call_id.as_str())).and_then(VecDeque::pop_front);
+                    if let Some(child) = child {
+                        step.child = Some(child_run(db, child)?);
+                    }
+                }
                 bodies = a.calls.iter().map(|c| c.args().ok().and_then(|args| args.get("body").and_then(Value::as_str).map(str::to_string))).collect();
                 for (n, step) in steps.iter().enumerate() {
                     // Сервер может повторить номер вызова в одном ответе: результат достаётся первому.

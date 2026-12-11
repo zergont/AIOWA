@@ -5,17 +5,19 @@ use crate::context::{self, Context, Entry, ResultRef};
 use crate::db::{ConversationState, Db};
 use crate::guard::{self, DraftCheck};
 use crate::memory::{self, MemoryChange, NoteKind};
-use crate::{labels, prompt, schema, untrusted, AgentConfig, AgentError, Event, Level, Model, Observer, ToolDef, ToolReply, Tools, TurnEnd, TurnReport};
+use crate::{labels, prompt, schema, spawn, untrusted, AgentConfig, AgentError, Event, Level, Model, Observer, ToolDef, ToolReply, Tools, TurnEnd, TurnReport};
 use aiowa_ai::turn::{AssistantMessage, Part, ToolCall, ToolResult, ToolSpec, TurnDelta, TurnMessage, TurnOutcome, TurnRequest, TurnStop};
 use aiowa_ai::{AiError, Cancel};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 /// Свой инструмент агента: чтение сохранённого результата по частям (§ 7).
-const READ_RESULT: &str = "read_result";
+pub(crate) const READ_RESULT: &str = "read_result";
 /// Сколько раз за ход ответ модели может оборваться на пределе длины.
 const TRUNCATIONS_MAX: usize = 2;
 
@@ -42,6 +44,24 @@ enum Checked {
     Ready { def: usize, args: Map<String, Value> },
 }
 
+/// События хода исполнителя для наблюдателя координатора.
+struct Nested {
+    parent: Arc<dyn Observer>,
+    call_id: String,
+}
+
+impl Observer for Nested {
+    fn event(&self, event: Event) {
+        self.parent.event(Event::Child { call_id: self.call_id.clone(), event: Box::new(event) });
+    }
+}
+
+/// Ход исполнителя. Не `async fn`: это тот же `Agent::ask`, и без явного типа будущее хода
+/// содержало бы само себя.
+fn run_child(child: Agent, conversation: i64, task: String, cancel: Cancel) -> Pin<Box<dyn Future<Output = Result<TurnReport, AgentError>> + Send>> {
+    Box::pin(async move { child.ask(conversation, &task, &cancel).await })
+}
+
 pub struct Agent {
     model: Arc<dyn Model>,
     tools: Arc<dyn Tools>,
@@ -50,17 +70,57 @@ pub struct Agent {
     cfg: AgentConfig,
     defs: Vec<ToolDef>,
     clock: Arc<dyn Fn() -> String + Send + Sync>,
+    /// Модель исполнителей (назначение «Исполнитель»); `None` — та же, что у агента.
+    executor_model: Option<Arc<dyn Model>>,
+    /// Этот агент — исполнитель: у него свой системный промпт и набор «только чтение».
+    executor: bool,
 }
 
 impl Agent {
     pub fn new(model: Arc<dyn Model>, tools: Arc<dyn Tools>, observer: Arc<dyn Observer>, db: Arc<Db>, cfg: AgentConfig) -> Self {
         // Свои инструменты агента чужим набором не подменяются.
-        let mut defs: Vec<ToolDef> = tools.defs().into_iter().filter(|d| d.name != READ_RESULT && !memory::is_tool(&d.name)).collect();
+        let mut defs: Vec<ToolDef> = tools.defs().into_iter().filter(|d| d.name != READ_RESULT && !memory::is_tool(&d.name) && !spawn::is_tool(&d.name)).collect();
         defs.push(read_result_def());
         if cfg.memory {
             defs.extend(memory::defs());
         }
-        Self { model, tools, observer, db, cfg, defs, clock: Arc::new(prompt::clock) }
+        if cfg.executors > 0 {
+            let def = spawn::def(&defs);
+            defs.push(def);
+        }
+        Self { model, tools, observer, db, cfg, defs, clock: Arc::new(prompt::clock), executor_model: None, executor: false }
+    }
+
+    /// Модель для исполнителей вместо модели агента.
+    pub fn with_executor_model(mut self, model: Arc<dyn Model>) -> Self {
+        self.executor_model = Some(model);
+        self
+    }
+
+    /// Исполнитель для вызова `spawn_agent`: свой набор (только чтение), своя модель и пределы,
+    /// ни памяти, ни инструкций владельца, ни права запускать исполнителей.
+    fn child(&self, call_id: &str, args: &Map<String, Value>, left: Duration) -> Agent {
+        let cfg = AgentConfig {
+            max_steps: self.cfg.executor_steps,
+            max_duration: self.cfg.executor_duration.min(left),
+            window_tokens: self.cfg.executor_window_tokens,
+            instructions: String::new(),
+            memory: false,
+            executors: 0,
+            feature: "агент: исполнитель",
+            ..self.cfg.clone()
+        };
+        Agent {
+            model: self.executor_model.clone().unwrap_or_else(|| self.model.clone()),
+            tools: self.tools.clone(),
+            observer: Arc::new(Nested { parent: self.observer.clone(), call_id: call_id.to_string() }),
+            db: self.db.clone(),
+            cfg,
+            defs: spawn::child_defs(&self.defs, args),
+            clock: self.clock.clone(),
+            executor_model: None,
+            executor: true,
+        }
     }
 
     /// Свои часы вместо часов компьютера (для проверок).
@@ -102,7 +162,7 @@ impl Agent {
         }
         // Замок хода: разговор занят и для этого процесса, и для соседнего, пока ход не закончен.
         let Some(_turn) = self.db.turn_begin(conversation)? else { return Err(AgentError::Busy) };
-        let mut report = TurnReport { conversation, answer: String::new(), end: TurnEnd::Answer, steps: 0, tool_calls: 0, rejected_calls: 0, input_tokens: None, cached_tokens: None, output_tokens: 0, drafts: Vec::new(), duration_ms: 0 };
+        let mut report = TurnReport { conversation, answer: String::new(), end: TurnEnd::Answer, steps: 0, tool_calls: 0, rejected_calls: 0, input_tokens: None, cached_tokens: None, output_tokens: 0, drafts: Vec::new(), executor_runs: 0, duration_ms: 0 };
         match self.ask_locked(conversation, text, cancel, &mut report).await {
             Ok(()) => Ok(report),
             Err(e) => {
@@ -117,7 +177,7 @@ impl Agent {
         let started = Instant::now();
         // Оглавление памяти читается один раз: начало запроса не меняется до конца хода.
         let index = if self.cfg.memory { Some(memory::index(&self.db.notes()?)) } else { None };
-        let system = prompt::system(&self.cfg.instructions, index.as_deref());
+        let system = if self.executor { prompt::executor().to_string() } else { prompt::system(&self.cfg.instructions, index.as_deref(), self.cfg.executors > 0) };
         let specs = self.specs();
         let fixed_chars = system.chars().count() + specs.iter().map(|s| s.name.len() + s.description.chars().count() + s.schema.to_string().chars().count()).sum::<usize>();
         let mut ctx = Context::load(fixed_chars, self.db.messages(conversation)?, &self.db, conversation)?;
@@ -216,7 +276,7 @@ impl Agent {
                 conversation,
                 "model_call",
                 json!({
-                    "step": step, "model": outcome.model.clone().unwrap_or_else(|| self.model.name()), "prompt_version": prompt::VERSION, "memory": self.cfg.memory,
+                    "step": step, "model": outcome.model.clone().unwrap_or_else(|| self.model.name()), "prompt_version": prompt::VERSION, "memory": self.cfg.memory, "executors": self.cfg.executors, "executor": self.executor,
                     "input_tokens": outcome.input_tokens, "cached_tokens": outcome.cached_tokens, "output_tokens": outcome.output_tokens, "reasoning_tokens": outcome.reasoning_tokens,
                     "stop": format!("{:?}", outcome.stop), "calls": outcome.message.calls.len(), "ms": ms, "reasoning": outcome.message.reasoning,
                 }),
@@ -327,7 +387,8 @@ impl Agent {
             }
         }
 
-        // Выполнение: подряд идущие вызовы чтения — одновременно, пишущие — по одному.
+        // Выполнение: подряд идущие вызовы чтения — одновременно, пишущие — по одному; исполнители —
+        // одновременно столько, сколько разрешено настройкой.
         let mut replies: Vec<Option<(ToolReply, u64)>> = (0..calls.len()).map(|_| None).collect();
         // Что вызов сделал с памятью: запись и отказ по правилу источника.
         let mut remembered: Vec<(Option<MemoryChange>, Option<String>)> = (0..calls.len()).map(|_| (None, None)).collect();
@@ -339,13 +400,19 @@ impl Agent {
             };
             let mut batch = vec![i];
             let reads = self.defs[*def].level == Level::Read;
-            if reads {
-                while batch.len() < self.cfg.parallel_reads.max(1) {
-                    let next = batch[batch.len() - 1] + 1;
-                    match checked.get(next) {
-                        Some(Checked::Ready { def, .. }) if self.defs[*def].level == Level::Read => batch.push(next),
-                        _ => break,
-                    }
+            let spawns = spawn::is_tool(&calls[i].name);
+            let most = if reads {
+                self.cfg.parallel_reads.max(1)
+            } else if spawns {
+                self.cfg.executors.max(1)
+            } else {
+                1
+            };
+            while batch.len() < most {
+                let next = batch[batch.len() - 1] + 1;
+                match checked.get(next) {
+                    Some(Checked::Ready { def, .. }) if (reads && self.defs[*def].level == Level::Read) || (spawns && spawn::is_tool(&calls[next].name)) => batch.push(next),
+                    _ => break,
                 }
             }
             i = batch[batch.len() - 1] + 1;
@@ -360,6 +427,19 @@ impl Agent {
                     let done = memory::call(&memory::Asked { db: &self.db, conversation, user_text: &user_text(ctx) }, &calls[n].name, args);
                     remembered[n] = (done.change, done.guard);
                     replies[n] = Some((done.reply, t.elapsed().as_millis() as u64));
+                    continue;
+                }
+                if spawn::is_tool(&calls[n].name) {
+                    // Исполнитель: дочерний разговор и свой ход. Отмена у него та же, что у хода, а
+                    // времени — не больше, чем осталось ходу.
+                    let t = Instant::now();
+                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    let child_conversation = self.db.conversation_child(conversation, &spawn::title(args))?;
+                    let child = self.child(&calls[n].id, args, left);
+                    self.journal(conversation, "spawn", json!({ "step": step, "call_id": calls[n].id, "child": child_conversation, "model": child.model.name(), "tools": child.defs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>() }));
+                    report.executor_runs += 1;
+                    let (task, cancel) = (spawn::task_text(args), cancel.clone());
+                    set.spawn(async move { (n, spawn::reply(run_child(child, child_conversation, task, cancel).await), t.elapsed().as_millis() as u64) });
                     continue;
                 }
                 let (name, args) = (calls[n].name.clone(), Value::Object(args.clone()));
@@ -377,6 +457,7 @@ impl Agent {
             loop {
                 // Чтение можно бросить на полпути — по отмене или когда вышло время хода. Запись
                 // доводится до конца: иначе письмо окажется подготовленным, а агент об этом не узнает.
+                // Исполнителя тоже ждём: отмену и срок он видит сам и заканчивает свой ход записью в базу.
                 let joined = if reads {
                     tokio::select! {
                         j = set.join_next() => j,
@@ -497,7 +578,9 @@ impl Agent {
                 // сервера), поэтому он тоже данные.
                 format!("[AIOWA] Инструмент ответил отказом:\n{}", untrusted::wrap(source, result_id, &text))
             } else {
-                match context::fit(&text, ctx.chars_of_tokens(self.cfg.big_result_tokens)) {
+                // Итог исполнителя короче обычного результата: за тем его и звали.
+                let most = if spawn::is_tool(&call.name) { self.cfg.executor_summary_tokens } else { self.cfg.big_result_tokens };
+                match context::fit(&text, ctx.chars_of_tokens(most)) {
                     Some((head, total)) => {
                         let read = head.chars().count();
                         trailer.push_str(&format!("\n[AIOWA] Результат длиннее предела: показано {read} из {total} символов. Продолжение — read_result с result_id={result_id} и offset={read}."));

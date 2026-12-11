@@ -236,12 +236,13 @@ async fn memory_can_be_switched_off() {
         0 => call(n, vec![("memory_read", json!({ "name": "Правила" }))]),
         _ => say("Памяти нет."),
     });
-    let r = rig(&db, model, FakeMail::default(), AgentConfig { memory: false, ..AgentConfig::default() });
+    let r = rig(&db, model, FakeMail::default(), AgentConfig { memory: false, executors: 0, ..AgentConfig::default() });
     let (conversation, report) = ask(&r, "Что в правилах?").await;
-    // Без памяти запрос тот же, что до шага А4: ни правил, ни оглавления, ни инструментов.
+    // Без памяти и без исполнителей запрос тот же, что до шага А4: ни правил, ни оглавления, ни
+    // инструментов.
     let first = r.model.request(0);
-    assert_eq!(first.system, aiowa_agent::prompt::system("", None));
-    assert!(!first.system.contains("Память") && first.tools.iter().all(|t| !t.name.starts_with("memory_")));
+    assert_eq!(first.system, aiowa_agent::prompt::system("", None, false));
+    assert!(!first.system.contains("Память") && !first.system.contains("Исполнители") && first.tools.iter().all(|t| !t.name.starts_with("memory_") && t.name != "spawn_agent"));
     assert_eq!((report.tool_calls, report.rejected_calls), (0, 1));
     assert!(journal(&r.db, conversation, "guard").iter().any(|g| g["why"] == json!("unknown_tool") && g["tool"] == json!("memory_read")));
     assert_eq!(journal(&r.db, conversation, "model_call")[0]["memory"], json!(false));

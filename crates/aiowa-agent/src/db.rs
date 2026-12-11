@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// Версия схемы `agent.db` (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
@@ -122,6 +122,19 @@ CREATE TABLE note_versions(
     PRIMARY KEY(note_id, version)
 ) WITHOUT ROWID;
 ";
+
+/// Схема 3 (шаг А5): разговор исполнителя — дочерний у разговора, чей шаг его запустил. В списке
+/// разговоров его нет; удаляется вместе с родителем.
+const SCHEMA_V3: &str = "
+ALTER TABLE conversations ADD COLUMN parent INTEGER REFERENCES conversations(id) ON DELETE CASCADE;
+CREATE INDEX conversations_parent ON conversations(parent) WHERE parent IS NOT NULL;
+";
+
+/// Переходы схемы после первой: номер версии и что выполнить.
+const MIGRATIONS: &[(i64, &str)] = &[(2, SCHEMA_V2), (3, SCHEMA_V3)];
+
+/// Разговор и разговоры его исполнителей: условие для `conversation_id` с параметром `?1`.
+const FAMILY: &str = "(conversation_id = ?1 OR conversation_id IN (SELECT id FROM conversations WHERE parent = ?1))";
 
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
@@ -281,11 +294,11 @@ impl Db {
         if found < 1 {
             conn.execute_batch(&format!("BEGIN;{SCHEMA_V1}PRAGMA user_version = 1;COMMIT;"))?;
         }
-        if found < 2 {
+        for (version, sql) in MIGRATIONS.iter().filter(|(v, _)| found < *v) {
             // Базу мог успеть обновить сосед (окно и запуск без окна открывают её одновременно).
             conn.execute_batch("BEGIN IMMEDIATE")?;
             let now: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            let done = if now < 2 { conn.execute_batch(&format!("{SCHEMA_V2}PRAGMA user_version = 2;")) } else { Ok(()) };
+            let done = if now < *version { conn.execute_batch(&format!("{sql}PRAGMA user_version = {version};")) } else { Ok(()) };
             match done {
                 Ok(()) => conn.execute_batch("COMMIT")?,
                 Err(e) => {
@@ -390,6 +403,24 @@ impl Db {
         })
     }
 
+    /// Разговор исполнителя: дочерний у `parent`. В список разговоров не попадает.
+    pub fn conversation_child(&self, parent: i64, title: &str) -> DbResult<i64> {
+        self.with(|c| {
+            let now = now_ms();
+            c.execute("INSERT INTO conversations(created_ms, updated_ms, title, parent) VALUES (?1, ?1, ?2, ?3)", params![now, title, parent])?;
+            Ok(c.last_insert_rowid())
+        })
+    }
+
+    /// Разговоры исполнителей, запущенных из разговора, по порядку.
+    pub fn conversation_children(&self, parent: i64) -> DbResult<Vec<i64>> {
+        self.with(|c| {
+            let mut st = c.prepare("SELECT id FROM conversations WHERE parent = ?1 ORDER BY id")?;
+            let rows = st.query_map([parent], |r| r.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<i64>>>()?)
+        })
+    }
+
     pub fn conversation_state(&self, id: i64) -> DbResult<Option<(ConversationState, i64)>> {
         self.with(|c| Ok(c.query_row("SELECT state, step FROM conversations WHERE id = ?1", [id], |r| Ok((ConversationState::parse(&r.get::<_, String>(0)?), r.get(1)?))).optional()?))
     }
@@ -401,11 +432,12 @@ impl Db {
         })
     }
 
-    /// Разговоры, свежие первыми. Заодно замечает ходы, оборванные вместе со своим процессом.
+    /// Разговоры владельца, свежие первыми (разговоров исполнителей здесь нет). Заодно замечает
+    /// ходы, оборванные вместе со своим процессом.
     pub fn conversations(&self) -> DbResult<Vec<ConversationRow>> {
         self.recover()?;
         self.with(|c| {
-            let mut st = c.prepare("SELECT id, title, state, step, created_ms, updated_ms FROM conversations ORDER BY updated_ms DESC, id DESC")?;
+            let mut st = c.prepare("SELECT id, title, state, step, created_ms, updated_ms FROM conversations WHERE parent IS NULL ORDER BY updated_ms DESC, id DESC")?;
             let rows = st.query_map([], |r| Ok(ConversationRow { id: r.get(0)?, title: r.get(1)?, state: ConversationState::parse(&r.get::<_, String>(2)?), step: r.get(3)?, created_ms: r.get(4)?, updated_ms: r.get(5)? }))?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
@@ -521,28 +553,32 @@ impl Db {
         })
     }
 
-    /// Первый результат разговора, в тексте которого встречается строка (без учёта регистра
-    /// латиницы — ищутся адреса и имена файлов): номер, инструмент, аргументы и текст.
+    /// Первый результат разговора или его исполнителей, в тексте которого встречается строка (без
+    /// учёта регистра латиницы — ищутся адреса и имена файлов): номер, инструмент, аргументы и
+    /// текст. Итог исполнителя (`spawn_agent`) — пересказ: раньше него ищется то, что читалось само.
     pub fn result_find(&self, conversation: i64, needle: &str) -> DbResult<Option<StoredResult>> {
         let needle = needle.to_ascii_lowercase();
         if needle.is_empty() {
             return Ok(None);
         }
-        let id = self.with(|c| Ok(c.query_row("SELECT id FROM results WHERE conversation_id = ?1 AND is_error = 0 AND instr(lower(text), ?2) > 0 ORDER BY id LIMIT 1", params![conversation, needle], |r| r.get::<_, i64>(0)).optional()?))?;
-        match id {
-            Some(id) => self.result_get(conversation, id),
+        let found = self.with(|c| {
+            Ok(c.query_row(&format!("SELECT conversation_id, id FROM results WHERE {FAMILY} AND is_error = 0 AND instr(lower(text), ?2) > 0 ORDER BY tool = 'spawn_agent', id LIMIT 1"), params![conversation, needle], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+                .optional()?)
+        })?;
+        match found {
+            Some((owner, id)) => self.result_get(owner, id),
             None => Ok(None),
         }
     }
 
-    /// Читалось ли письмо в разговоре: есть ли удачный результат инструмента почты, где оно
-    /// названо номером (`"message_id": N` в ответе поиска, письма или беседы). Результаты самой
+    /// Читалось ли письмо в разговоре или его исполнителями: есть ли удачный результат инструмента
+    /// почты, где оно названо номером (`"message_id": N` в ответе поиска, письма или беседы). Результаты самой
     /// памяти не в счёт: заметка не может подтвердить собственный источник.
     pub fn result_mentions_message(&self, conversation: i64, message_id: i64) -> DbResult<bool> {
         const KEY: &str = "\"message_id\"";
         let number = message_id.to_string();
         self.with(|c| {
-            let mut st = c.prepare("SELECT text FROM results WHERE conversation_id = ?1 AND is_error = 0 AND tool NOT LIKE 'memory_%' AND instr(text, ?2) > 0 ORDER BY id")?;
+            let mut st = c.prepare(&format!("SELECT text FROM results WHERE {FAMILY} AND is_error = 0 AND tool NOT LIKE 'memory_%' AND tool <> 'spawn_agent' AND instr(text, ?2) > 0 ORDER BY id"))?;
             let rows = st.query_map(params![conversation, KEY], |r| r.get::<_, String>(0))?;
             for text in rows {
                 let text = text?;
@@ -558,11 +594,11 @@ impl Db {
         })
     }
 
-    /// Удачные вызовы чтения писем, бесед, вложений и событий в разговоре, по порядку: инструмент
-    /// и аргументы. Это «что читалось» у подготовленного письма.
+    /// Удачные вызовы чтения писем, бесед, вложений и событий в разговоре и у его исполнителей, по
+    /// порядку: инструмент и аргументы. Это «что читалось» у подготовленного письма.
     pub fn results_read(&self, conversation: i64) -> DbResult<Vec<(String, String)>> {
         self.with(|c| {
-            let mut st = c.prepare("SELECT tool, args FROM results WHERE conversation_id = ?1 AND is_error = 0 AND tool IN ('get_conversation', 'get_message', 'get_attachment', 'get_attachment_pages', 'get_event') ORDER BY id")?;
+            let mut st = c.prepare(&format!("SELECT tool, args FROM results WHERE {FAMILY} AND is_error = 0 AND tool IN ('get_conversation', 'get_message', 'get_attachment', 'get_attachment_pages', 'get_event') ORDER BY id"))?;
             let rows = st.query_map([conversation], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
             let mut out: Vec<(String, String)> = Vec::new();
             for row in rows {
@@ -684,8 +720,8 @@ mod tests {
             let db = Db::open(&path).expect("база");
             let c = db.conversation_new("старый разговор").expect("разговор");
             db.journal_add(Some(c), "user_request", &json!({ "text": "проба" })).expect("журнал");
-            // Вернуть базе вид версии 1: памяти в ней не было.
-            db.raw(|conn| conn.execute_batch("DROP TABLE note_versions; DROP TABLE notes; PRAGMA user_version = 1;")).expect("откат схемы");
+            // Вернуть базе вид версии 1: ни памяти, ни разговоров исполнителей в ней не было.
+            db.raw(|conn| conn.execute_batch("DROP TABLE note_versions; DROP TABLE notes; DROP INDEX conversations_parent; ALTER TABLE conversations DROP COLUMN parent; PRAGMA user_version = 1;")).expect("откат схемы");
             c
         };
         let db = Db::open(&path).expect("обновление");
@@ -693,6 +729,10 @@ mod tests {
         assert_eq!(db.conversation(c).expect("разговор").map(|row| row.title), Some("старый разговор".to_string()));
         assert_eq!(db.journal(c).expect("журнал").len(), 1);
         assert!(db.notes().expect("память").is_empty());
+        // Прежний разговор — разговор владельца: у него появился исполнитель, и в списке его нет.
+        let child = db.conversation_child(c, "исполнитель").expect("дочерний разговор");
+        assert_eq!(db.conversation_children(c).expect("исполнители"), vec![child]);
+        assert_eq!(db.conversations().expect("список").iter().map(|row| row.id).collect::<Vec<_>>(), vec![c]);
         // Повторное открытие ничего не ломает; база новее программы не открывается.
         drop(db);
         let db = Db::open(&path).expect("повторное открытие");
@@ -700,6 +740,29 @@ mod tests {
         drop(db);
         assert!(matches!(Db::open(&path), Err(DbError::Newer { found: 99, .. })));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn executor_reads_belong_to_the_parent_conversation() {
+        let db = Db::open_in_memory().expect("база");
+        let (parent, other) = (db.conversation_new("разговор").expect("разговор"), db.conversation_new("чужой").expect("разговор"));
+        let child = db.conversation_child(parent, "исполнитель").expect("дочерний");
+        db.result_add(parent, "spawn_agent", "{}", "Итог: счёт прислал ivanov@example.com, письмо 7 (\"message_id\": 7).", &[], false).expect("итог");
+        let read = db.result_add(child, "get_message", "{\"message_id\":7}", "{\"message_id\": 7, \"from\": \"ivanov@example.com\"}", &[], false).expect("чтение");
+        // Откуда адрес: письмо, прочитанное исполнителем, а не пересказ в его итоге.
+        let found = db.result_find(parent, "ivanov@example.com").expect("поиск").expect("найден");
+        assert_eq!((found.id, found.tool.as_str()), (read, "get_message"));
+        assert_eq!(db.results_read(parent).expect("что читалось"), vec![("get_message".to_string(), "{\"message_id\":7}".to_string())]);
+        assert!(db.result_mentions_message(parent, 7).expect("читалось"));
+        // Чужой разговор исполнителя не видит; итог исполнителя сам письма не подтверждает.
+        assert_eq!(db.result_find(other, "ivanov@example.com").expect("поиск"), None);
+        assert!(db.results_read(other).expect("что читалось").is_empty());
+        let lone = db.conversation_new("без исполнителя").expect("разговор");
+        db.result_add(lone, "spawn_agent", "{}", "{\"message_id\": 9}", &[], false).expect("итог");
+        assert!(!db.result_mentions_message(lone, 9).expect("не читалось"));
+        // Разговор исполнителя уходит вместе с родительским.
+        assert!(db.conversation_delete(parent).expect("удаление"));
+        assert_eq!(db.conversation_state(child).expect("состояние"), None);
     }
 
     #[test]

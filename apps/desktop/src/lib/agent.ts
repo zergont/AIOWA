@@ -2,7 +2,7 @@
  * Общие слова и разбор для окна «Агент», полосы «Черновик от агента» и окна письма
  * (docs/agent-design.md § 6 и § 12): пометки подготовленного письма, предмет шага, итог хода.
  */
-import type { AgentHint, AgentItem, AgentMark, AgentMemoryChange, AgentNoteKind, AgentNoteSource, AgentNoteVersion, AgentSource, AgentStep, AgentTarget, AgentTurnEnd, ComposeRecipient } from "./api";
+import type { AgentChildRun, AgentHint, AgentItem, AgentMark, AgentMemoryChange, AgentNoteKind, AgentNoteSource, AgentNoteVersion, AgentSource, AgentStep, AgentTarget, AgentTurnEnd, ComposeRecipient } from "./api";
 
 /** Что читает вызов инструмента: письмо, беседу или вложение. Тот же разбор, что в `labels.rs`. */
 export function targetOf(tool: string, args: Record<string, unknown> | null | undefined): AgentTarget | null {
@@ -259,6 +259,24 @@ export function versionText(v: AgentNoteVersion): string {
   const who = v.author === "agent" ? "Агент" : "Ты";
   if (v.version === 1 && v.op !== "import") return `${who} завёл заметку`;
   return `${who} ${VERSION_OP[v.op] ?? v.op}`;
+}
+
+const CHILD_END: Record<AgentTurnEnd, string> = {
+  answer: "Исполнитель закончил",
+  step_limit: "Исполнитель остановился на пределе шагов",
+  time_limit: "У исполнителя вышло время",
+  cancelled: "Исполнитель остановлен",
+  repeated_errors: "Исполнитель несколько раз неверно вызвал инструмент",
+  refusal: "Модель исполнителя отказалась отвечать",
+  truncated: "Ответ исполнителя оборвался",
+  model_error: "Сервер модели исполнителю не ответил",
+};
+
+/** Строка о работе исполнителя под шагом, который его запустил. `active` — ход агента ещё идёт. */
+export function childLine(run: AgentChildRun, active: boolean): string {
+  if (run.state === "running" && active) return `Исполнитель работает: обращение к модели ${Math.max(1, run.model_calls)}`;
+  if (run.state !== "done" || !run.end) return "Работа исполнителя оборвалась вместе с программой";
+  return [CHILD_END[run.end], run.ms ? duration(run.ms) : null, run.model].filter(Boolean).join(" · ");
 }
 
 /** Длительность словами: «51 с», «2 мин 05 с». */

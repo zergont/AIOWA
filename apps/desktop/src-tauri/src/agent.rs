@@ -46,6 +46,8 @@ const USAGE: &str = "Запуск: aiowa --agent-run [параметры] \"пр
   --window N           окно модели в токенах (по умолчанию 100000)
   --db ПУТЬ            база агента (по умолчанию agent.db рядом с базой почты)
   --no-memory          без памяти: ни инструментов memory_*, ни оглавления заметок в запросе
+  --executors N        сколько исполнителей работает одновременно (по умолчанию 1); 0 — без исполнителей
+  --executor-model ИМЯ модель исполнителей на том же подключении (по умолчанию — модель агента)
   --json               вывести итог хода в виде JSON
   --out ПУТЬ           записать вывод в файл (UTF-8), а не в stdout";
 
@@ -288,6 +290,10 @@ struct Opts {
     instructions: Option<String>,
     /// Без памяти: ни инструментов `memory_*`, ни оглавления заметок в запросе.
     no_memory: bool,
+    /// Сколько исполнителей работает одновременно; 0 — без них.
+    executors: Option<usize>,
+    /// Модель исполнителей на том же подключении.
+    executor_model: Option<String>,
 }
 
 /// Текст из файла UTF-8, без метки порядка байтов и пробелов по краям.
@@ -330,6 +336,8 @@ impl Opts {
                 "--steps" => out.steps = Some(number("--steps", value("--steps")?)?),
                 "--minutes" => out.minutes = Some(number("--minutes", value("--minutes")?)?),
                 "--window" => out.window = Some(number("--window", value("--window")?)?),
+                "--executors" => out.executors = Some(number("--executors", value("--executors")?)?),
+                "--executor-model" => out.executor_model = Some(value("--executor-model")?),
                 "--db" => out.db = Some(value("--db")?.into()),
                 "--out" => out.out = Some(value("--out")?.into()),
                 "--prompt-file" => file = Some(value("--prompt-file")?.into()),
@@ -380,6 +388,14 @@ pub(crate) fn only_subject() -> Option<String> {
     std::env::var(ONLY_SUBJECT_ENV).ok().map(|m| m.trim().to_string()).filter(|m| !m.is_empty())
 }
 
+/// Модель исполнителей для проверочного запуска: другая модель того же сервера (`AIOWA_AGENT_EXECUTOR_MODEL`).
+pub(crate) fn env_executor_model() -> Option<String> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    std::env::var("AIOWA_AGENT_EXECUTOR_MODEL").ok().map(|m| m.trim().to_string()).filter(|m| !m.is_empty())
+}
+
 /// Подключение из окружения: то же описание, что хранится в настройках, одной строкой JSON.
 pub(crate) fn env_profile() -> Result<Option<(Profile, Option<SecretString>)>, String> {
     let Ok(text) = std::env::var("AIOWA_AGENT_PROFILE") else { return Ok(None) };
@@ -390,28 +406,34 @@ pub(crate) fn env_profile() -> Result<Option<(Profile, Option<SecretString>)>, S
 /// Ход агента в консоли: шаги — в stderr, ответ — в stdout.
 struct Console;
 
+/// Событие хода строкой в stderr; `pad` — отступ (шаги исполнителя печатаются глубже).
+fn print_event(event: Event, pad: &str) {
+    match event {
+        Event::Thinking { .. } | Event::Text(_) | Event::Reasoning(_) => {}
+        Event::Usage { step, input_tokens, cached_tokens, output_tokens, ms } => {
+            let n = |v: Option<u64>| v.map_or("?".to_string(), |v| v.to_string());
+            eprintln!("{pad}[шаг {step}] модель: вход {} (из кэша {}), выход {}, {ms} мс", n(input_tokens), n(cached_tokens), n(output_tokens));
+        }
+        Event::Step { label, tool, .. } => eprintln!("{pad}  -> {label} [{tool}]"),
+        Event::StepDone { outcome, chars, images, ms, .. } => eprintln!("{pad}  <- {outcome}: {chars} симв., картинок {images}, {ms} мс"),
+        Event::Draft(check) => {
+            eprintln!("{pad}  письмо {}: пометок {}", check.draft_id, check.marks.len());
+            for mark in &check.marks {
+                let origin = mark.origin.as_ref().map(|o| format!(" (из результата {} {}: «{}»)", o.tool, o.args, o.line)).unwrap_or_default();
+                eprintln!("{pad}    ! {} — {}{origin}", mark.value, mark.note);
+            }
+        }
+        Event::Memory(m) => eprintln!("{pad}  память: {} «{}», версия {}", m.op, m.name, m.version),
+        Event::Guard(text) => eprintln!("{pad}  защита: {text}"),
+        Event::Compressed(c) => eprintln!("{pad}  сжатие контекста: {} -> {} токенов, свёрнуто результатов {}, убрано картинок {}", c.before_tokens, c.after_tokens, c.results_collapsed, c.images_dropped),
+        Event::Notice(text) => eprintln!("{pad}  {text}"),
+        Event::Child { event, .. } => print_event(*event, "      исполнитель: "),
+    }
+}
+
 impl Observer for Console {
     fn event(&self, event: Event) {
-        match event {
-            Event::Thinking { .. } | Event::Text(_) | Event::Reasoning(_) => {}
-            Event::Usage { step, input_tokens, cached_tokens, output_tokens, ms } => {
-                let n = |v: Option<u64>| v.map_or("?".to_string(), |v| v.to_string());
-                eprintln!("[шаг {step}] модель: вход {} (из кэша {}), выход {}, {ms} мс", n(input_tokens), n(cached_tokens), n(output_tokens));
-            }
-            Event::Step { label, tool, .. } => eprintln!("  -> {label} [{tool}]"),
-            Event::StepDone { outcome, chars, images, ms, .. } => eprintln!("  <- {outcome}: {chars} симв., картинок {images}, {ms} мс"),
-            Event::Draft(check) => {
-                eprintln!("  письмо {}: пометок {}", check.draft_id, check.marks.len());
-                for mark in &check.marks {
-                    let origin = mark.origin.as_ref().map(|o| format!(" (из результата {} {}: «{}»)", o.tool, o.args, o.line)).unwrap_or_default();
-                    eprintln!("    ! {} — {}{origin}", mark.value, mark.note);
-                }
-            }
-            Event::Memory(m) => eprintln!("  память: {} «{}», версия {}", m.op, m.name, m.version),
-            Event::Guard(text) => eprintln!("  защита: {text}"),
-            Event::Compressed(c) => eprintln!("  сжатие контекста: {} -> {} токенов, свёрнуто результатов {}, убрано картинок {}", c.before_tokens, c.after_tokens, c.results_collapsed, c.images_dropped),
-            Event::Notice(text) => eprintln!("  {text}"),
-        }
+        print_event(event, "");
     }
 }
 
@@ -429,6 +451,7 @@ fn report_json(r: &TurnReport, transcript: &Value) -> Value {
         "cached_tokens": r.cached_tokens,
         "output_tokens": r.output_tokens,
         "duration_ms": r.duration_ms,
+        "executor_runs": r.executor_runs,
         "drafts": r.drafts.iter().map(|d| json!({ "draft_id": d.draft_id, "marks": d.marks, "sources": d.sources })).collect::<Vec<_>>(),
     })
 }
@@ -469,11 +492,19 @@ async fn run(core: Arc<Core>, opts: Opts) -> Result<(TurnReport, Value), String>
             None => db.meta_get(INSTRUCTIONS_KEY).ok().flatten().unwrap_or_default(),
         },
         memory: !opts.no_memory,
+        executors: opts.executors.map_or(defaults.executors, |n| n.min(4)),
         ..defaults
     };
-    let model = Arc::new(GatewayModel { gateway: Arc::new(gateway), profile, key, mode });
+    let gateway = Arc::new(gateway);
+    // Исполнители: другая модель того же подключения, если она названа.
+    let executor = opts.executor_model.clone().or_else(env_executor_model).filter(|m| *m != profile.model && cfg.executors > 0).map(|model| GatewayModel { gateway: gateway.clone(), profile: Profile { model, ..profile.clone() }, key: key.clone(), mode });
+    let model = Arc::new(GatewayModel { gateway, profile, key, mode });
     let tools = Arc::new(MailTools::new(core, drafts, only, db.clone()));
-    let agent = Agent::new(model, tools, Arc::new(Console), db.clone(), cfg);
+    let mut agent = Agent::new(model, tools, Arc::new(Console), db.clone(), cfg);
+    if let Some(executor) = executor {
+        eprintln!("Исполнители: модель {}.", executor.profile.model);
+        agent = agent.with_executor_model(Arc::new(executor));
+    }
     let conversation = match opts.conversation {
         Some(id) => id,
         None => agent.conversation_new(&opts.prompt.chars().take(80).collect::<String>()).map_err(|e| e.to_string())?,
@@ -551,6 +582,8 @@ mod tests {
         assert_eq!(opts, Opts { prompt: "Найди счёт".into(), model: Some("q27".into()), effort: Some(Effort::XHigh), drafts: true, steps: Some(12), json: true, ..Default::default() });
         assert!(Opts::parse(args(&["--agent-run", "--no-memory", "привет"])).expect("разбор").no_memory);
         assert!(!opts.no_memory, "память включена, пока её не выключили");
+        let with = Opts::parse(args(&["--agent-run", "--executors", "0", "--executor-model", "flashnext", "привет"])).expect("разбор");
+        assert_eq!((with.executors, with.executor_model.as_deref(), opts.executors), (Some(0), Some("flashnext"), None));
         assert!(Opts::parse(args(&["--agent-run"])).unwrap_err().contains("Нужна просьба"));
         assert!(Opts::parse(args(&["--agent-run", "--steps", "много", "привет"])).unwrap_err().contains("целое число"));
         assert!(Opts::parse(args(&["--agent-run", "--send", "привет"])).unwrap_err().contains("Неизвестный параметр --send"));

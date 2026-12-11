@@ -9,8 +9,8 @@
 //!
 //! Что делает код, а не модель: набор инструментов ([`ToolDef`]; чего в нём нет, вызвать нельзя),
 //! проверка аргументов ([`schema`]), пределы хода, разметка недоверенных данных ([`untrusted`]),
-//! пометки подготовленных писем ([`guard`]), размер контекста ([`context`]), журнал ([`db`]) и
-//! источник каждой записи в память ([`memory`]).
+//! пометки подготовленных писем ([`guard`]), размер контекста ([`context`]), журнал ([`db`]),
+//! источник каждой записи в память ([`memory`]) и набор «только чтение» у исполнителей ([`spawn`]).
 
 pub mod context;
 pub mod db;
@@ -20,6 +20,7 @@ pub mod memory;
 pub mod prompt;
 mod run;
 pub mod schema;
+pub mod spawn;
 pub mod transcript;
 pub mod untrusted;
 
@@ -158,6 +159,8 @@ pub enum Event {
     Draft(DraftCheck),
     /// Агент записал в память.
     Memory(MemoryChange),
+    /// Событие хода исполнителя, запущенного вызовом `call_id`.
+    Child { call_id: String, event: Box<Event> },
     /// Сработала защита: вызов отклонён.
     Guard(String),
     /// Контекст сжат.
@@ -207,6 +210,13 @@ pub struct AgentConfig {
     pub instructions: String,
     /// Память: инструменты `memory_*` в наборе и оглавление заметок в запросе.
     pub memory: bool,
+    /// Исполнители (§ 10): сколько их работает одновременно; 0 — инструмента `spawn_agent` нет.
+    pub executors: usize,
+    /// Пределы хода исполнителя: обращений к модели, время, окно модели и длина итога, токенов.
+    pub executor_steps: usize,
+    pub executor_duration: Duration,
+    pub executor_window_tokens: usize,
+    pub executor_summary_tokens: usize,
     /// Функция для журнала обращений к моделям.
     pub feature: &'static str,
 }
@@ -229,6 +239,11 @@ impl Default for AgentConfig {
             invalid_streak: 3,
             instructions: String::new(),
             memory: true,
+            executors: 1,
+            executor_steps: 25,
+            executor_duration: Duration::from_secs(10 * 60),
+            executor_window_tokens: 64_000,
+            executor_summary_tokens: 2_000,
             feature: "агент",
         }
     }
@@ -289,6 +304,8 @@ pub struct TurnReport {
     pub output_tokens: u64,
     /// Письма, подготовленные или поправленные за ход.
     pub drafts: Vec<DraftCheck>,
+    /// Сколько раз за ход работал исполнитель.
+    pub executor_runs: usize,
     pub duration_ms: u64,
 }
 

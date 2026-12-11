@@ -61,6 +61,10 @@ pub fn label(tool: &str, args: &Map<String, Value>) -> String {
                 None => what.into(),
             }
         }
+        "spawn_agent" => match text(args, "task") {
+            Some(task) => format!("Поручаю исполнителю: {}", short(task, 100)),
+            None => "Поручаю исполнителю".into(),
+        },
         other => format!("Вызываю {other}"),
     }
 }
@@ -106,6 +110,7 @@ mod tests {
         assert_eq!(label("memory_append", &args(json!({ "name": "Сокращения" }))), "Дополняю заметку «Сокращения»");
         assert_eq!(label("memory_replace", &args(json!({}))), "Правлю заметку");
         assert_eq!(label("memory_list", &args(json!({}))), "Смотрю память");
+        assert_eq!(label("spawn_agent", &args(json!({ "task": "Прочти договор 201\nи найди сумму" }))), "Поручаю исполнителю: Прочти договор 201 и найди сумму");
         let long = label("search_mail", &args(json!({ "query": "я".repeat(200) })));
         assert_eq!(long.chars().count(), "Ищу письма: ".chars().count() + 81);
     }

@@ -11,8 +11,9 @@
 //! `SyncState`): отдельного входа на сервер нет.
 //!
 //! Настройки — в `sync_state` учётной записи: `agent.enabled`, `agent.drafts`, `agent.profile`
-//! (подключение из вкладки «ИИ»), `agent.effort`. Агент выключен, пока его не включат, и модель
-//! ему назначают явно: какая модель читает почту, решает владелец ящика.
+//! (подключение из вкладки «ИИ»), `agent.effort`, `agent.executors` и `agent.executor_profile`
+//! (сколько исполнителей работает одновременно и какой моделью, § 10). Агент выключен, пока его не
+//! включат, и модель ему назначают явно: какая модель читает почту, решает владелец ящика.
 //!
 //! Память (§ 9, шаг А4) — заметки в базе агента. Раздел «Память» окна читает и правит их командами
 //! `agent_memory_*`: правка владельца — такая же новая версия, как запись агента, и с той же
@@ -40,6 +41,11 @@ use tracing::{info, warn};
 /// Подключение к модели (ключ профиля из вкладки «ИИ») и глубина рассуждений.
 const PROFILE_KEY: &str = "agent.profile";
 const EFFORT_KEY: &str = "agent.effort";
+/// Исполнители: сколько работает одновременно (0 — агент обходится без них) и подключение для них
+/// (нет — та же модель, что у агента).
+const EXECUTORS_KEY: &str = "agent.executors";
+const EXECUTOR_PROFILE_KEY: &str = "agent.executor_profile";
+const EXECUTORS_MAX: usize = 4;
 /// Событие хода окну «Агент».
 const EVENT: &str = "agent-event";
 /// Настройки агента изменились: главное окно показывает или прячет кнопку, окно «Агент» — строку
@@ -131,6 +137,10 @@ pub(crate) struct AgentSettingsDto {
     profile: Option<String>,
     /// `low`, `medium`, `high`, `xhigh`, `max`; `None` — как решит сервер модели.
     effort: Option<String>,
+    /// Сколько исполнителей работает одновременно: от 0 (без исполнителей) до 4.
+    executors: usize,
+    /// Подключение для исполнителей; `None` — та же модель, что у агента.
+    executor_profile: Option<String>,
 }
 
 /// Изменение настроек; `null` у подключения и глубины — снять.
@@ -142,6 +152,9 @@ pub(crate) struct AgentSettingsPatch {
     profile: Option<Option<String>>,
     #[serde(default, deserialize_with = "some")]
     effort: Option<Option<String>>,
+    executors: Option<usize>,
+    #[serde(default, deserialize_with = "some")]
+    executor_profile: Option<Option<String>>,
 }
 
 /// `null` в JSON — `Some(None)`, отсутствие поля — `None`.
@@ -151,7 +164,15 @@ fn some<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<O
 
 fn settings_from(get: impl Fn(&str) -> Option<String>) -> AgentSettingsDto {
     let text = |key: &str| get(key).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
-    AgentSettingsDto { enabled: get(ENABLED_KEY).is_some_and(|v| v == "1"), drafts: get(DRAFTS_KEY).is_some_and(|v| v == "1"), profile: text(PROFILE_KEY), effort: text(EFFORT_KEY).filter(|e| effort(e).is_ok()) }
+    AgentSettingsDto {
+        enabled: get(ENABLED_KEY).is_some_and(|v| v == "1"),
+        drafts: get(DRAFTS_KEY).is_some_and(|v| v == "1"),
+        profile: text(PROFILE_KEY),
+        effort: text(EFFORT_KEY).filter(|e| effort(e).is_ok()),
+        // Не задано или мусор — один исполнитель: на одной видеокарте длинные запросы идут по очереди.
+        executors: text(EXECUTORS_KEY).and_then(|v| v.parse::<usize>().ok()).map_or(1, |n| n.min(EXECUTORS_MAX)),
+        executor_profile: text(EXECUTOR_PROFILE_KEY),
+    }
 }
 
 fn settings(store: &Store, account: AccountId) -> AgentSettingsDto {
@@ -165,8 +186,25 @@ struct Ready {
     mode: PrivacyMode,
     drafts: bool,
     effort: Option<Effort>,
+    /// Сколько исполнителей работает одновременно; 0 — без них.
+    executors: usize,
+    /// Своя модель исполнителей; `None` — модель агента.
+    executor: Option<(Profile, Option<SecretString>)>,
     /// Проверочный режим отладочной сборки: метка в теме, без которой письмо агенту не показывается.
     only: Option<String>,
+}
+
+/// Подключение исполнителей: назначенное, если оно ещё есть (удалили — работает модель агента).
+/// Облачное при «только свои серверы» — отказ, а не тихая замена: владелец назначал другую модель.
+fn executor_of(ai: &AiConfig, agent: &AgentSettingsDto) -> Result<Option<Profile>, String> {
+    let Some(profile) = agent.executor_profile.as_deref().and_then(|id| ai.profile(id).ok()) else { return Ok(None) };
+    if agent.executors == 0 || agent.profile.as_deref() == Some(profile.id.as_str()) {
+        return Ok(None);
+    }
+    if !ai.mode.allows(profile.place()) {
+        return Err("Модель исполнителя — облачная, а в настройках ИИ разрешены только свои серверы: Настройки → ИИ".into());
+    }
+    Ok(Some(profile.clone()))
 }
 
 /// Можно ли начать ход; отказ — словами и с местом, где это исправить.
@@ -192,20 +230,26 @@ fn ready(store: &Store, account: AccountId) -> Result<Ready, String> {
     let (ai, agent) = (AiConfig::load(store, account), settings(store, account));
     let effort = agent.effort.as_deref().and_then(|e| effort(e).ok());
     let (from_env, only) = if cfg!(debug_assertions) { (crate::agent::env_profile()?, crate::agent::only_subject()) } else { (None, None) };
-    let (profile, key) = match from_env {
-        Some(found) => {
+    let (profile, key, executor) = match from_env {
+        Some((profile, key)) => {
             if !agent.enabled {
                 return Err("Агент выключен: Настройки → ИИ".into());
             }
-            found
+            // Проверочный запуск: исполнитель — другая модель того же сервера, если она названа.
+            let executor = crate::agent::env_executor_model().filter(|m| *m != profile.model).map(|model| (Profile { model, ..profile.clone() }, key.clone()));
+            (profile, key, executor)
         }
         None => {
             let profile = readiness(&ai, &agent)?;
+            let executor = executor_of(&ai, &agent)?.map(|p| {
+                let key = key_get(&p.id);
+                (p, key)
+            });
             let key = key_get(&profile.id);
-            (profile, key)
+            (profile, key, executor)
         }
     };
-    Ok(Ready { key, profile, mode: ai.mode, drafts: agent.drafts, effort, only })
+    Ok(Ready { key, profile, mode: ai.mode, drafts: agent.drafts, effort, executors: agent.executors, executor, only })
 }
 
 /// Что окну «Агент» нужно знать до первой просьбы: готов ли агент и какая модель будет работать.
@@ -219,6 +263,10 @@ pub(crate) struct AgentStatusDto {
     place: Option<Place>,
     drafts: bool,
     effort: Option<String>,
+    /// Сколько исполнителей работает одновременно; 0 — без них.
+    executors: usize,
+    /// Модель исполнителей, если она своя.
+    executor_model: Option<String>,
 }
 
 #[tauri::command(async)]
@@ -239,6 +287,12 @@ pub(crate) fn agent_settings_set(patch: AgentSettingsPatch, app: AppHandle, stat
     if let Some(Some(level)) = &patch.effort {
         effort(level).map_err(|_| "Неизвестная глубина рассуждений".to_string())?;
     }
+    if let Some(Some(id)) = &patch.executor_profile {
+        AiConfig::load(store, account).profile(id)?;
+    }
+    if patch.executors.is_some_and(|n| n > EXECUTORS_MAX) {
+        return Err(format!("Исполнителей одновременно — не больше {EXECUTORS_MAX}"));
+    }
     flag(ENABLED_KEY, patch.enabled)?;
     flag(DRAFTS_KEY, patch.drafts)?;
     if let Some(profile) = &patch.profile {
@@ -247,8 +301,14 @@ pub(crate) fn agent_settings_set(patch: AgentSettingsPatch, app: AppHandle, stat
     if let Some(level) = &patch.effort {
         store.set_state(account, EFFORT_KEY, level.as_deref()).map_err(err)?;
     }
+    if let Some(n) = patch.executors {
+        store.set_state(account, EXECUTORS_KEY, Some(&n.to_string())).map_err(err)?;
+    }
+    if let Some(profile) = &patch.executor_profile {
+        store.set_state(account, EXECUTOR_PROFILE_KEY, profile.as_deref()).map_err(err)?;
+    }
     let now = settings(store, account);
-    info!(enabled = now.enabled, drafts = now.drafts, model_set = now.profile.is_some(), effort = ?now.effort, "настройки агента изменены");
+    info!(enabled = now.enabled, drafts = now.drafts, model_set = now.profile.is_some(), effort = ?now.effort, executors = now.executors, executor_model_set = now.executor_profile.is_some(), "настройки агента изменены");
     let _ = app.emit(SETTINGS_EVENT, ());
     Ok(now)
 }
@@ -260,6 +320,10 @@ pub(crate) fn agent_status(state: State<'_, AppState>) -> CmdResult<AgentStatusD
     // Модель показывается и тогда, когда агент не готов по другой причине: она назначена.
     let assigned = agent.profile.as_deref().and_then(|id| ai.profile(id).ok());
     let profile = checked.as_ref().ok().map(|r| &r.profile).or(assigned);
+    let executor_model = match &checked {
+        Ok(r) => r.executor.as_ref().map(|(p, _)| p.model.clone()),
+        Err(_) => executor_of(&ai, &agent).ok().flatten().map(|p| p.model),
+    };
     Ok(AgentStatusDto {
         ready: checked.is_ok(),
         problem: checked.as_ref().err().cloned(),
@@ -268,6 +332,8 @@ pub(crate) fn agent_status(state: State<'_, AppState>) -> CmdResult<AgentStatusD
         place: profile.map(Profile::place),
         drafts: agent.drafts,
         effort: agent.effort,
+        executors: agent.executors,
+        executor_model,
     })
 }
 
@@ -360,7 +426,9 @@ pub(crate) fn agent_conversation(id: i64, state: State<'_, AppState>, service: S
     let row = db.conversation(id).map_err(err)?.ok_or_else(|| "Разговора больше нет".to_string())?;
     let items = transcript::build(&db, id).map_err(err)?;
     let (mut hints, mut drafts, mut notes) = (HashMap::new(), HashMap::new(), HashMap::new());
-    for step in items.iter().flat_map(|i| if let Item::Assistant { steps, .. } = i { steps.as_slice() } else { &[] }) {
+    // Шаги разговора и шаги исполнителей, запущенных ими.
+    let own = items.iter().flat_map(|i| if let Item::Assistant { steps, .. } = i { steps.as_slice() } else { &[] });
+    for step in own.flat_map(|s| std::iter::once(s).chain(s.child.iter().flat_map(|c| c.steps.iter()))) {
         if let Some(t) = step.target {
             let key = format!("{}:{}", t.kind, t.id);
             if !hints.contains_key(&key)
@@ -436,8 +504,10 @@ struct AgentEvent {
     happened: Happened,
 }
 
-fn happened(event: Event) -> Happened {
-    match event {
+/// Что сказать окну о событии хода; `None` — ничего (текст и рассуждения исполнителя окну не нужны:
+/// его итог читает агент, а не владелец).
+fn happened(event: Event) -> Option<Happened> {
+    Some(match event {
         Event::Thinking { step } => Happened::Thinking { step },
         Event::Text(text) => Happened::Text { text },
         Event::Reasoning(text) => Happened::Reasoning { text },
@@ -446,7 +516,13 @@ fn happened(event: Event) -> Happened {
         Event::Guard(text) => Happened::Guard { text },
         Event::Compressed(c) => Happened::Notice { text: format!("Разговор длинный: старые результаты свёрнуты ({} → {} тыс. токенов)", c.before_tokens / 1000, c.after_tokens / 1000) },
         Event::Notice(text) => Happened::Notice { text },
-    }
+        // Исполнитель: его шаги окно читает из базы вложенным списком.
+        Event::Child { event, .. } => match *event {
+            Event::Thinking { .. } | Event::Step { .. } | Event::StepDone { .. } => Happened::Changed,
+            Event::Guard(text) => Happened::Guard { text: format!("Исполнитель: {text}") },
+            _ => return None,
+        },
+    })
 }
 
 fn emit(app: &AppHandle, conversation: i64, happened: Happened) {
@@ -470,7 +546,9 @@ impl Observer for ToWindow {
         if matches!(event, Event::Memory(_)) {
             memory_changed(&self.app);
         }
-        emit(&self.app, self.conversation, happened(event));
+        if let Some(happened) = happened(event) {
+            emit(&self.app, self.conversation, happened);
+        }
     }
 }
 
@@ -491,7 +569,7 @@ pub(crate) async fn agent_ask(conversation: Option<i64>, text: String, app: AppH
     if text.chars().count() > REQUEST_CHARS {
         return Err(format!("Просьба длиннее {REQUEST_CHARS} символов: сократи её"));
     }
-    let Ready { profile, key, mode, drafts, effort, only } = ready(&state.store, state.account)?;
+    let Ready { profile, key, mode, drafts, effort, executors, executor, only } = ready(&state.store, state.account)?;
     let db = service.db(&state)?;
     let conversation = match conversation {
         Some(id) => {
@@ -503,14 +581,19 @@ pub(crate) async fn agent_ask(conversation: Option<i64>, text: String, app: AppH
         }
         None => db.conversation_new(&one_line(&text, TITLE_CHARS)).map_err(err)?,
     };
-    let cfg = AgentConfig { effort, instructions: db.meta_get(INSTRUCTIONS_KEY).ok().flatten().unwrap_or_default(), ..AgentConfig::default() };
+    let cfg = AgentConfig { effort, executors, instructions: db.meta_get(INSTRUCTIONS_KEY).ok().flatten().unwrap_or_default(), ..AgentConfig::default() };
     let (model_name, place) = (profile.model.clone(), profile.place());
-    let model = Arc::new(GatewayModel { gateway: service.gateway(&state)?, profile, key, mode });
+    let gateway = service.gateway(&state)?;
+    let model = Arc::new(GatewayModel { gateway: gateway.clone(), profile, key, mode });
     let tools = Arc::new(MailTools::new(service.core(&state, &sync), drafts, only.clone(), db.clone()));
-    let agent = Agent::new(model, tools, Arc::new(ToWindow { app: app.clone(), conversation }), db, cfg);
+    let executor_name = executor.as_ref().map(|(p, _)| p.model.clone());
+    let mut agent = Agent::new(model, tools, Arc::new(ToWindow { app: app.clone(), conversation }), db, cfg);
+    if let Some((profile, key)) = executor {
+        agent = agent.with_executor_model(Arc::new(GatewayModel { gateway, profile, key, mode }));
+    }
     let cancel = Cancel::new();
     locked(&service.turns).insert(conversation, cancel.clone());
-    info!(conversation, model = %model_name, ?place, drafts, guarded = only.is_some(), "агент: ход начат из окна");
+    info!(conversation, model = %model_name, ?place, drafts, executors, executor_model = ?executor_name, guarded = only.is_some(), "агент: ход начат из окна");
     let service = service.inner().clone();
     tauri::async_runtime::spawn(async move {
         emit(&app, conversation, Happened::TurnStart);
@@ -828,7 +911,7 @@ mod tests {
     }
 
     fn agent(enabled: bool, profile: Option<&str>) -> AgentSettingsDto {
-        AgentSettingsDto { enabled, drafts: false, profile: profile.map(str::to_string), effort: None }
+        AgentSettingsDto { enabled, drafts: false, profile: profile.map(str::to_string), effort: None, executors: 1, executor_profile: None }
     }
 
     #[test]
@@ -850,18 +933,38 @@ mod tests {
     #[test]
     fn settings_are_read_from_state() {
         let stored = |pairs: &'static [(&'static str, &'static str)]| move |key: &str| pairs.iter().find(|(k, _)| *k == key).map(|(_, v)| v.to_string());
-        assert_eq!(settings_from(stored(&[])), AgentSettingsDto { enabled: false, drafts: false, profile: None, effort: None });
-        let on = settings_from(stored(&[("agent.enabled", "1"), ("agent.drafts", "1"), ("agent.profile", " p1 "), ("agent.effort", "xhigh")]));
-        assert_eq!(on, AgentSettingsDto { enabled: true, drafts: true, profile: Some("p1".into()), effort: Some("xhigh".into()) });
+        assert_eq!(settings_from(stored(&[])), AgentSettingsDto { enabled: false, drafts: false, profile: None, effort: None, executors: 1, executor_profile: None });
+        let on = settings_from(stored(&[("agent.enabled", "1"), ("agent.drafts", "1"), ("agent.profile", " p1 "), ("agent.effort", "xhigh"), ("agent.executors", "3"), ("agent.executor_profile", "p2")]));
+        assert_eq!(on, AgentSettingsDto { enabled: true, drafts: true, profile: Some("p1".into()), effort: Some("xhigh".into()), executors: 3, executor_profile: Some("p2".into()) });
         // Мусор в глубине рассуждений — как не задано; «0» — выключено.
-        let odd = settings_from(stored(&[("agent.enabled", "0"), ("agent.effort", "огромная"), ("agent.profile", "")]));
-        assert_eq!(odd, AgentSettingsDto { enabled: false, drafts: false, profile: None, effort: None });
+        let odd = settings_from(stored(&[("agent.enabled", "0"), ("agent.effort", "огромная"), ("agent.profile", ""), ("agent.executors", "много")]));
+        assert_eq!(odd, AgentSettingsDto { enabled: false, drafts: false, profile: None, effort: None, executors: 1, executor_profile: None });
+        // Исполнителей — от нуля (агент обходится без них) до четырёх.
+        assert_eq!(settings_from(stored(&[("agent.executors", "0")])).executors, 0);
+        assert_eq!(settings_from(stored(&[("agent.executors", "12")])).executors, 4);
+    }
+
+    #[test]
+    fn executor_model_is_its_own_only_when_assigned_and_allowed() {
+        let with = |executors: usize, executor: Option<&str>| AgentSettingsDto { executors, executor_profile: executor.map(str::to_string), ..agent(true, Some("own")) };
+        let any = ai(true, PrivacyMode::Any);
+        assert_eq!(executor_of(&any, &with(1, None)).expect("не назначена"), None);
+        assert_eq!(executor_of(&any, &with(1, Some("cloud"))).expect("назначена").map(|p| p.id), Some("cloud".to_string()));
+        // То же подключение, что у агента, удалённое подключение, исполнители выключены — модель агента.
+        assert_eq!(executor_of(&any, &with(1, Some("own"))).expect("та же"), None);
+        assert_eq!(executor_of(&any, &with(1, Some("gone"))).expect("удалена"), None);
+        assert_eq!(executor_of(&any, &with(0, Some("cloud"))).expect("выключены"), None);
+        // «Только свои серверы»: облачный исполнитель — отказ, а не тихая замена.
+        assert!(executor_of(&ai(true, PrivacyMode::OwnOnly), &with(1, Some("cloud"))).unwrap_err().starts_with("Модель исполнителя — облачная"));
     }
 
     #[test]
     fn patch_tells_null_from_absent() {
         let p: AgentSettingsPatch = serde_json::from_value(json!({ "enabled": true, "profile": null })).expect("изменение");
         assert_eq!((p.enabled, p.drafts, p.profile, p.effort), (Some(true), None, Some(None), None));
+        assert_eq!((p.executors, p.executor_profile), (None, None));
+        let p: AgentSettingsPatch = serde_json::from_value(json!({ "executors": 2, "executor_profile": null })).expect("изменение");
+        assert_eq!((p.executors, p.executor_profile), (Some(2), Some(None)));
         let p: AgentSettingsPatch = serde_json::from_value(json!({ "effort": "high", "profile": "p1" })).expect("изменение");
         assert_eq!((p.profile, p.effort), (Some(Some("p1".into())), Some(Some("high".into()))));
     }
@@ -870,14 +973,19 @@ mod tests {
     fn events_for_the_window_carry_no_mail() {
         // Шаги и письма окно читает из базы агента: событие только говорит, что лента изменилась.
         let step = happened(Event::Step { step: 1, call_id: "c1".into(), tool: "search_mail".into(), label: "Ищу письма: счёт".into() });
-        assert_eq!(step, Happened::Changed);
-        assert_eq!(serde_json::to_value(AgentEvent { conversation: 3, happened: step }).expect("JSON"), json!({ "conversation": 3, "type": "changed" }));
+        assert_eq!(step, Some(Happened::Changed));
+        assert_eq!(serde_json::to_value(AgentEvent { conversation: 3, happened: Happened::Changed }).expect("JSON"), json!({ "conversation": 3, "type": "changed" }));
         let end = AgentEvent { conversation: 3, happened: Happened::TurnEnd { end: "answer", error: None } };
         assert_eq!(serde_json::to_value(end).expect("JSON"), json!({ "conversation": 3, "type": "turn_end", "end": "answer", "error": null }));
-        assert_eq!(happened(Event::Text("Счёт".into())), Happened::Text { text: "Счёт".into() });
+        assert_eq!(happened(Event::Text("Счёт".into())), Some(Happened::Text { text: "Счёт".into() }));
+        // Исполнитель: его шаги — «лента изменилась», а текст его итога до окна не идёт вовсе.
+        let nested = |event: Event| happened(Event::Child { call_id: "c1".into(), event: Box::new(event) });
+        assert_eq!(nested(Event::Step { step: 1, call_id: "x1".into(), tool: "get_message".into(), label: "Читаю письмо".into() }), Some(Happened::Changed));
+        assert_eq!(nested(Event::Text("Сумма договора…".into())), None);
+        assert_eq!(nested(Event::Guard("Вызов create_draft отклонён: unknown_tool".into())), Some(Happened::Guard { text: "Исполнитель: Вызов create_draft отклонён: unknown_tool".into() }));
         // Запись в память — тоже «лента изменилась»: строку «Запомнил» окно читает из базы.
         let change = aiowa_agent::MemoryChange { note_id: 1, name: "Правила".into(), version: 2, previous: Some(1), op: "append".into(), kind: NoteKind::Owner, source: json!({ "kind": "owner" }) };
-        assert_eq!(happened(Event::Memory(change)), Happened::Changed);
+        assert_eq!(happened(Event::Memory(change)), Some(Happened::Changed));
     }
 
     #[test]

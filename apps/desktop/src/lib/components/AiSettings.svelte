@@ -586,6 +586,28 @@
               {#each AGENT_EFFORT as level (level.id)}<option value={level.id}>{level.label}</option>{/each}
             </select>
           </div>
+          <div class="field">
+            <label class="label sub" for="{uid}-agent-executors">Исполнители</label>
+            <select id="{uid}-agent-executors" value={String(a.executors)} onchange={(e) => void updateAgent({ executors: Number(e.currentTarget.value) })}>
+              <option value="0">не использовать</option>
+              <option value="1">по одному</option>
+              {#each [2, 3, 4] as n (n)}<option value={String(n)}>до {n} одновременно</option>{/each}
+            </select>
+            <p class="hint">Длинный документ или несколько больших бесед агент может поручить исполнителю: тот читает почту с чистого листа и возвращает краткий итог. Исполнитель только читает — писем не готовит и в память не пишет. На одной видеокарте запросы идут по очереди, поэтому больше одного исполнителя имеет смысл, только если сервер модели держит несколько запросов сразу.</p>
+          </div>
+          {#if a.executors > 0}
+            {@const worker = s.profiles.find((p) => p.id === a.executor_profile)}
+            <div class="field">
+              <label class="label sub" for="{uid}-agent-executor">Модель исполнителя</label>
+              <select id="{uid}-agent-executor" value={worker ? worker.id : ""} onchange={(e) => void updateAgent({ executor_profile: e.currentTarget.value || null })}>
+                <option value="">та же, что у агента</option>
+                {#each s.profiles as p (p.id)}<option value={p.id}>{p.name}{p.model ? ` · ${p.model}` : ""} · {PLACE[p.place]}</option>{/each}
+              </select>
+              {#if worker?.place === "cloud"}
+                <p class="hint">Эта модель облачная: письма и вложения, которые прочитает исполнитель, уйдут её провайдеру.</p>
+              {/if}
+            </div>
+          {/if}
           <label class="check">
             <input type="checkbox" checked={a.drafts} onchange={(e) => void updateAgent({ drafts: e.currentTarget.checked })} />
             Разрешить агенту готовить письма

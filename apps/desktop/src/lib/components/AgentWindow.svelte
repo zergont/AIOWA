@@ -16,7 +16,7 @@
   import { onMount, tick, untrack } from "svelte";
   import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
   import { api, errorMessage, fullDate, listDate, onAgentEvent, onAgentMemoryChanged, onAgentSettingsChanged, type AgentMemoryChange, type AgentConversation, type AgentConversationView, type AgentEvent, type AgentStatus, type AgentStep, type AgentTarget, type AiPlace } from "../api";
-  import { duration, endText, lettersOf, LETTER_KIND, markOrigin, markText, memoryOf, memorySource, memoryTitle, sourceTargets, stepSize, targetText, turnsOf, hintKey } from "../agent";
+  import { childLine, duration, endText, lettersOf, LETTER_KIND, markOrigin, markText, memoryOf, memorySource, memoryTitle, sourceTargets, stepSize, targetText, turnsOf, hintKey } from "../agent";
   import { ICON } from "../actions";
   import { preventBrowserKeys } from "../hotkeys";
   import AgentMemory from "./AgentMemory.svelte";
@@ -85,8 +85,12 @@
   const canAsk = $derived(!!status?.ready && !running && !sending);
   /** Вызовы инструментов, которые сейчас выполняются: модель в это время ждёт их итогов. */
   const pendingSteps = $derived(running ? (turns.at(-1)?.steps.filter((s) => s.state === "pending").length ?? 0) : 0);
+  /** Исполнитель, который сейчас работает по поручению агента. */
+  const workingChild = $derived(running ? (turns.at(-1)?.steps.find((s) => s.state === "pending" && s.child?.state === "running")?.child ?? null) : null);
   const liveLine = $derived(
-    pendingSteps > 0
+    workingChild
+      ? `${childLine(workingChild, true)}, вызовов инструментов: ${workingChild.steps.length}`
+      : pendingSteps > 0
       ? `Выполняются шаги: ${pendingSteps}`
       : live
         ? `${live.text ? "Модель пишет ответ" : "Модель думает"}: шаг ${live.step}, ${duration(now - live.since)}`
@@ -98,6 +102,7 @@
           "Эта модель читает письма, которые агент находит по твоей просьбе.",
           status.effort ? `Рассуждения: ${EFFORT[status.effort] ?? status.effort}.` : null,
           status.drafts ? "Готовить письма агенту разрешено." : "Готовить письма агенту не разрешено.",
+          status.executors > 0 ? (status.executor_model ? `Тяжёлое чтение агент может поручить исполнителю — модели ${status.executor_model}.` : "Тяжёлое чтение агент может поручить исполнителю — той же модели с чистым контекстом.") : null,
           "Меняется в настройках, на вкладке «ИИ».",
         ]
           .filter(Boolean)
@@ -121,7 +126,7 @@
     try {
       status = await api.agentStatus();
     } catch (e) {
-      status = { ready: false, problem: errorMessage(e), profile_name: null, model: null, place: null, drafts: false, effort: null };
+      status = { ready: false, problem: errorMessage(e), profile_name: null, model: null, place: null, drafts: false, effort: null, executors: 0, executor_model: null };
     }
   }
 
@@ -402,6 +407,40 @@
   });
 </script>
 
+<!-- Строка шага; у шага, запустившего исполнителя, — его шаги вложенным списком. `active` — ход,
+     которому принадлежит шаг, ещё идёт. -->
+{#snippet stepRow(s: AgentStep, active: boolean)}
+  {@const hint = stepHint(s)}
+  <!-- Вызов без итога в оконченном или оборванном ходе уже не выполнится. -->
+  {@const st = s.state === "pending" && !active ? "skipped" : s.state}
+  <li class="step s-{st}">
+    <span class="mark" aria-hidden="true">{#if st === "pending"}<span class="spinner"></span>{:else if st === "ok"}✓{:else if st === "error"}!{:else}–{/if}</span>
+    {#if s.target && st !== "pending"}
+      <button class="step-open" onclick={() => void openTarget(s.target!)} title="Открыть">{s.label}{#if hint}<span class="hint">{` — ${hint}`}</span>{/if}</button>
+    {:else}
+      <span class="step-text" title={s.child ? s.label : undefined}>{s.label}{#if hint}<span class="hint">{` — ${hint}`}</span>{/if}</span>
+    {/if}
+    <span class="step-meta caption">
+      {#if st === "ok"}{stepSize(s)}{:else if st !== "pending"}{STATE_WORD[st]}{/if}
+    </span>
+    {#if s.note}<span class="step-note caption">{s.note}</span>{/if}
+    {#if s.child}
+      {@const run = s.child}
+      {@const working = active && run.state === "running"}
+      <div class="child" aria-label="Шаги исполнителя">
+        <p class="child-line caption">{childLine(run, active)}</p>
+        {#if run.steps.length}
+          <ol class="step-list">
+            {#each run.steps as c, i (`${c.call_id}:${i}`)}
+              {@render stepRow(c, working)}
+            {/each}
+          </ol>
+        {/if}
+      </div>
+    {/if}
+  </li>
+{/snippet}
+
 <svelte:window onkeydowncapture={preventBrowserKeys} onfocus={onFocus} />
 
 <div class="window">
@@ -497,21 +536,7 @@
                 {#if open}
                   <ol class="step-list">
                     {#each turn.steps as s (s.call_id)}
-                      {@const hint = stepHint(s)}
-                      <!-- Вызов без итога в оконченном или оборванном ходе уже не выполнится. -->
-                      {@const st = s.state === "pending" && !active ? "skipped" : s.state}
-                      <li class="step s-{st}">
-                        <span class="mark" aria-hidden="true">{#if st === "pending"}<span class="spinner"></span>{:else if st === "ok"}✓{:else if st === "error"}!{:else}–{/if}</span>
-                        {#if s.target && st !== "pending"}
-                          <button class="step-open" onclick={() => void openTarget(s.target!)} title="Открыть">{s.label}{#if hint}<span class="hint">{` — ${hint}`}</span>{/if}</button>
-                        {:else}
-                          <span class="step-text">{s.label}{#if hint}<span class="hint">{` — ${hint}`}</span>{/if}</span>
-                        {/if}
-                        <span class="step-meta caption">
-                          {#if st === "ok"}{stepSize(s)}{:else if st !== "pending"}{STATE_WORD[st]}{/if}
-                        </span>
-                        {#if s.note}<span class="step-note caption">{s.note}</span>{/if}
-                      </li>
+                      {@render stepRow(s, active)}
                     {/each}
                   </ol>
                   {#each turn.remarks as r, i (i)}
@@ -964,6 +989,17 @@
     grid-column: 2 / 4;
     color: var(--fg-3);
     user-select: text;
+  }
+  .child {
+    grid-column: 2 / 4;
+    margin: 1px 0 var(--space-1);
+  }
+  .child-line {
+    margin: 0;
+    color: var(--fg-3);
+  }
+  .child .step-list {
+    margin-top: 1px;
   }
   .remark {
     margin: var(--space-1) 0 0 6px;
