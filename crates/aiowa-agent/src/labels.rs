@@ -1,6 +1,7 @@
 //! Подписи шагов для окна (`docs/agent-design.md` § 4.2): их составляет код по вызову
 //! инструмента, а не модель, — так список шагов не врёт и ничего не стоит.
 
+use serde::Serialize;
 use serde_json::{Map, Value};
 
 fn text<'a>(args: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
@@ -46,6 +47,25 @@ pub fn label(tool: &str, args: &Map<String, Value>) -> String {
     }
 }
 
+/// На что смотрит шаг: по щелчку окно открывает это письмо, беседу или вложение.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Target {
+    /// `message`, `conversation` или `attachment`.
+    pub kind: &'static str,
+    pub id: i64,
+}
+
+/// Предмет шага по аргументам вызова; у поиска, календаря и писем агента его нет.
+pub fn target(tool: &str, args: &Map<String, Value>) -> Option<Target> {
+    let (kind, key) = match tool {
+        "get_message" => ("message", "message_id"),
+        "get_conversation" => ("conversation", "conversation_id"),
+        "get_attachment" | "get_attachment_pages" => ("attachment", "attachment_id"),
+        _ => return None,
+    };
+    args.get(key).and_then(Value::as_i64).filter(|id| *id > 0).map(|id| Target { kind, id })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -64,5 +84,17 @@ mod tests {
         assert_eq!(label("delete_message", &args(json!({}))), "Вызываю delete_message");
         let long = label("search_mail", &args(json!({ "query": "я".repeat(200) })));
         assert_eq!(long.chars().count(), "Ищу письма: ".chars().count() + 81);
+    }
+
+    #[test]
+    fn target_is_taken_from_arguments() {
+        assert_eq!(target("get_message", &args(json!({ "message_id": 7 }))), Some(Target { kind: "message", id: 7 }));
+        assert_eq!(target("get_conversation", &args(json!({ "conversation_id": 12, "max_chars": 4000 }))), Some(Target { kind: "conversation", id: 12 }));
+        assert_eq!(target("get_attachment_pages", &args(json!({ "attachment_id": 5, "pages": "1" }))), Some(Target { kind: "attachment", id: 5 }));
+        // Нет номера, номер не число, инструмент без предмета — щёлкать не по чему.
+        assert_eq!(target("get_message", &args(json!({ "message_id": "7" }))), None);
+        assert_eq!(target("get_message", &args(json!({ "message_id": -1 }))), None);
+        assert_eq!(target("search_mail", &args(json!({ "query": "счёт" }))), None);
+        assert_eq!(target("create_draft", &args(json!({ "message_id": 7 }))), None);
     }
 }

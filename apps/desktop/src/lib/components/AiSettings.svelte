@@ -11,7 +11,7 @@
    * агентов — что и сколько отдано.
    */
   import { onMount } from "svelte";
-  import { api, errorMessage, formatSize, type AiJournal, type AiMode, type AiPlace, type AiProfile, type AiProviderKind, type AiSettings, type AiSettingsPatch, type AiTest, type McpGroup, type McpSettings } from "../api";
+  import { api, errorMessage, formatSize, type AgentEffort, type AgentSettings, type AgentSettingsPatch, type AiJournal, type AiMode, type AiPlace, type AiProfile, type AiProviderKind, type AiSettings, type AiSettingsPatch, type AiTest, type McpGroup, type McpSettings } from "../api";
   import { copyText } from "../contact";
   import ConfirmPopover from "./ConfirmPopover.svelte";
 
@@ -49,10 +49,42 @@
     if (patch.mode) void loadMcp();
   }
 
+  // --- агент (docs/agent-design.md § 12) -----------------------------------------------------
+
+  let agent = $state<AgentSettings | null>(null);
+  let agentError = $state<string | null>(null);
+  const AGENT_EFFORT: { id: AgentEffort; label: string }[] = [
+    { id: "low", label: "неглубокие — быстрее" },
+    { id: "medium", label: "средние" },
+    { id: "high", label: "глубокие" },
+    { id: "xhigh", label: "очень глубокие — медленнее, точнее" },
+    { id: "max", label: "предельные" },
+  ];
+
+  async function loadAgent() {
+    agentError = null;
+    try {
+      agent = await api.agentSettings();
+    } catch (e) {
+      agentError = errorMessage(e);
+    }
+  }
+
+  async function updateAgent(patch: AgentSettingsPatch) {
+    try {
+      agent = await api.agentSettingsSet(patch);
+      flash("Сохранено");
+    } catch (e) {
+      flash(errorMessage(e), true);
+      await loadAgent();
+    }
+  }
+
   onMount(() => {
     void load();
     void loadJournal();
     void loadMcp();
+    void loadAgent();
     return () => clearTimeout(statusTimer);
   });
 
@@ -520,6 +552,48 @@
         </div>
       </section>
     {/if}
+
+    <section class="block" aria-labelledby="{uid}-agent">
+      <h4 class="label" id="{uid}-agent">Агент</h4>
+      <p class="hint">Своё окно, где можно попросить обычным языком: найти письма, сверить документы, подготовить ответ. Агент сам ищет и читает почту, и всё прочитанное уходит в назначенную ему модель. Отправить, удалить или переместить письмо он не может.</p>
+      {#if agentError}
+        <p class="err">{agentError}</p>
+      {:else if agent}
+        {@const a = agent}
+        {@const chosen = s.profiles.find((p) => p.id === a.profile)}
+        <label class="check">
+          <input type="checkbox" checked={a.enabled} onchange={(e) => void updateAgent({ enabled: e.currentTarget.checked })} />
+          Включить агента
+        </label>
+        {#if a.enabled}
+          <p class="hint">Окно открывается кнопкой «Агент» вверху главного окна, рядом с настройками.{s.enabled ? "" : " ИИ-функции сейчас выключены выключателем вверху: пока они выключены, агент не заработает."}</p>
+          <div class="field">
+            <label class="label sub" for="{uid}-agent-model">Модель агента</label>
+            <select id="{uid}-agent-model" value={chosen ? chosen.id : ""} onchange={(e) => void updateAgent({ profile: e.currentTarget.value || null })}>
+              <option value="">— не назначено —</option>
+              {#each s.profiles as p (p.id)}<option value={p.id}>{p.name}{p.model ? ` · ${p.model}` : ""} · {PLACE[p.place]}</option>{/each}
+            </select>
+            {#if chosen?.place === "cloud"}
+              <p class="hint">Эта модель облачная: письма и вложения, которые агент прочитает по твоей просьбе, уйдут её провайдеру.</p>
+            {:else}
+              <p class="hint">Нужна сильная модель, умеющая вызывать инструменты. Без назначенной модели агент не работает.</p>
+            {/if}
+          </div>
+          <div class="field">
+            <label class="label sub" for="{uid}-agent-effort">Рассуждения модели</label>
+            <select id="{uid}-agent-effort" value={a.effort ?? ""} onchange={(e) => void updateAgent({ effort: (e.currentTarget.value || null) as AgentEffort | null })}>
+              <option value="">как решит сервер модели</option>
+              {#each AGENT_EFFORT as level (level.id)}<option value={level.id}>{level.label}</option>{/each}
+            </select>
+          </div>
+          <label class="check">
+            <input type="checkbox" checked={a.drafts} onchange={(e) => void updateAgent({ drafts: e.currentTarget.checked })} />
+            Разрешить агенту готовить письма
+          </label>
+          <p class="hint">Письмо не уходит: оно ждёт тебя в полосе «Черновик от агента». Адрес, которого не было в переписке, и вложение из чужой беседы AIOWA помечает и переспрашивает о них при отправке.</p>
+        {/if}
+      {/if}
+    </section>
 
     <section class="block" aria-labelledby="{uid}-mcp">
       <div class="head-row">

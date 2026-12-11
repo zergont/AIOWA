@@ -10,8 +10,10 @@
 use aiowa_ai::turn::{Part, TurnMessage};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
-use std::path::Path;
-use std::sync::Mutex;
+use std::collections::HashSet;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 /// Версия схемы `agent.db` (`PRAGMA user_version`).
 pub const SCHEMA_VERSION: i64 = 1;
@@ -89,6 +91,8 @@ pub enum DbError {
     Json(#[from] serde_json::Error),
     #[error("базу агента создала более новая AIOWA (схема {found}, эта версия знает {expected})")]
     Newer { found: i64, expected: i64 },
+    #[error("база агента: замок хода: {0}")]
+    Lock(std::io::Error),
 }
 
 pub type DbResult<T> = Result<T, DbError>;
@@ -102,7 +106,7 @@ pub enum ConversationState {
 }
 
 impl ConversationState {
-    fn code(self) -> &'static str {
+    pub fn code(self) -> &'static str {
         match self {
             ConversationState::Idle => "idle",
             ConversationState::Running => "running",
@@ -140,6 +144,20 @@ pub struct StoredResult {
     pub is_error: bool,
 }
 
+/// Сохранённый результат без текста — для ленты окна.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResultBrief {
+    pub id: i64,
+    pub tool: String,
+    pub is_error: bool,
+    /// Длина текста результата, символов.
+    pub chars: i64,
+    /// Сколько картинок сохранено с результатом.
+    pub images: i64,
+    /// Текст — только у инструментов, для которых его просили.
+    pub text: Option<String>,
+}
+
 /// Запись о письме, подготовленном агентом.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoredDraft {
@@ -159,8 +177,39 @@ pub struct JournalRow {
     pub data: Value,
 }
 
+/// Разговор в списке окна.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationRow {
+    pub id: i64,
+    pub title: String,
+    pub state: ConversationState,
+    /// Шаг, на котором идёт или оборвался ход.
+    pub step: i64,
+    pub created_ms: i64,
+    pub updated_ms: i64,
+}
+
 pub struct Db {
     conn: Mutex<Connection>,
+    /// Каталог замков идущих ходов рядом с файлом базы; у базы в памяти его нет.
+    locks: Option<PathBuf>,
+    /// Ходы, идущие в этом процессе.
+    held: Arc<Mutex<HashSet<i64>>>,
+}
+
+/// Идущий ход: пока значение живо, разговор занят — и для этого процесса, и для соседнего
+/// (окно и запуск `--agent-run` работают с одной базой). Замок — файл, запертый средствами
+/// системы: если процесс упал, система отпирает его сама, и разговор перестаёт считаться идущим.
+pub struct TurnGuard {
+    conversation: i64,
+    held: Arc<Mutex<HashSet<i64>>>,
+    _file: Option<File>,
+}
+
+impl Drop for TurnGuard {
+    fn drop(&mut self) {
+        self.held.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.conversation);
+    }
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -168,17 +217,20 @@ pub(crate) fn now_ms() -> i64 {
 }
 
 impl Db {
-    /// Открыть базу агента; нет файла — создать. Разговоры, оставшиеся «в работе» от прежнего
-    /// запуска, помечаются оборванными (§ 4.3).
+    /// Открыть базу агента; нет файла — создать. Разговоры, оставшиеся «в работе» от запуска,
+    /// которого уже нет, помечаются оборванными (§ 4.3); ход, идущий в соседнем процессе, не
+    /// трогается.
     pub fn open(path: &Path) -> DbResult<Self> {
-        Self::init(Connection::open(path)?)
+        let mut locks = path.as_os_str().to_owned();
+        locks.push(".locks");
+        Self::init(Connection::open(path)?, Some(PathBuf::from(locks)))
     }
 
     pub fn open_in_memory() -> DbResult<Self> {
-        Self::init(Connection::open_in_memory()?)
+        Self::init(Connection::open_in_memory()?, None)
     }
 
-    fn init(conn: Connection) -> DbResult<Self> {
+    fn init(conn: Connection, locks: Option<PathBuf>) -> DbResult<Self> {
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
@@ -189,8 +241,68 @@ impl Db {
         if found < 1 {
             conn.execute_batch(&format!("BEGIN;{SCHEMA_V1}PRAGMA user_version = 1;COMMIT;"))?;
         }
-        conn.execute("UPDATE conversations SET state = 'interrupted' WHERE state = 'running'", [])?;
-        Ok(Self { conn: Mutex::new(conn) })
+        let db = Self { conn: Mutex::new(conn), locks, held: Arc::new(Mutex::new(HashSet::new())) };
+        db.recover()?;
+        Ok(db)
+    }
+
+    fn lock_path(&self, conversation: i64) -> Option<PathBuf> {
+        self.locks.as_ref().map(|dir| dir.join(format!("{conversation}.lock")))
+    }
+
+    /// Идёт ли ход разговора — в этом процессе или в соседнем.
+    pub fn turn_alive(&self, conversation: i64) -> bool {
+        if self.held.lock().unwrap_or_else(|p| p.into_inner()).contains(&conversation) {
+            return true;
+        }
+        let Some(path) = self.lock_path(conversation) else { return false };
+        match OpenOptions::new().read(true).write(true).open(&path) {
+            // Файл заперт соседним процессом — ход идёт. Запереть удалось — хозяина нет.
+            Ok(file) => matches!(file.try_lock(), Err(TryLockError::WouldBlock)),
+            Err(_) => false,
+        }
+    }
+
+    /// Разговоры «в работе», чей ход уже никто не ведёт, — в оборванные. Сколько таких нашлось.
+    pub fn recover(&self) -> DbResult<usize> {
+        let running: Vec<i64> = self.with(|c| {
+            let mut st = c.prepare("SELECT id FROM conversations WHERE state = 'running'")?;
+            let rows = st.query_map([], |r| r.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<i64>>>()?)
+        })?;
+        let dead: Vec<i64> = running.into_iter().filter(|id| !self.turn_alive(*id)).collect();
+        for id in &dead {
+            self.with(|c| Ok(c.execute("UPDATE conversations SET state = 'interrupted', updated_ms = ?2 WHERE id = ?1 AND state = 'running'", params![id, now_ms()])?))?;
+            if let Some(path) = self.lock_path(*id) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        Ok(dead.len())
+    }
+
+    /// Начать ход: `None` — разговор занят (ход идёт здесь или в соседнем процессе). Разговор
+    /// становится «в работе»; конечное состояние ставит тот, кто ведёт ход (`conversation_set`).
+    pub fn turn_begin(&self, conversation: i64) -> DbResult<Option<TurnGuard>> {
+        {
+            let mut held = self.held.lock().unwrap_or_else(|p| p.into_inner());
+            if !held.insert(conversation) {
+                return Ok(None);
+            }
+        }
+        let mut guard = TurnGuard { conversation, held: self.held.clone(), _file: None };
+        if let Some(path) = self.lock_path(conversation) {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir).map_err(DbError::Lock)?;
+            }
+            let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).map_err(DbError::Lock)?;
+            match file.try_lock() {
+                Ok(()) => guard._file = Some(file),
+                Err(TryLockError::WouldBlock) => return Ok(None),
+                Err(TryLockError::Error(e)) => return Err(DbError::Lock(e)),
+            }
+        }
+        self.conversation_set(conversation, ConversationState::Running, 0)?;
+        Ok(Some(guard))
     }
 
     fn with<T>(&self, f: impl FnOnce(&Connection) -> DbResult<T>) -> DbResult<T> {
@@ -214,6 +326,47 @@ impl Db {
     pub fn conversation_set(&self, id: i64, state: ConversationState, step: usize) -> DbResult<()> {
         self.with(|c| {
             c.execute("UPDATE conversations SET state = ?2, step = ?3, updated_ms = ?4 WHERE id = ?1", params![id, state.code(), step as i64, now_ms()])?;
+            Ok(())
+        })
+    }
+
+    /// Разговоры, свежие первыми. Заодно замечает ходы, оборванные вместе со своим процессом.
+    pub fn conversations(&self) -> DbResult<Vec<ConversationRow>> {
+        self.recover()?;
+        self.with(|c| {
+            let mut st = c.prepare("SELECT id, title, state, step, created_ms, updated_ms FROM conversations ORDER BY updated_ms DESC, id DESC")?;
+            let rows = st.query_map([], |r| Ok(ConversationRow { id: r.get(0)?, title: r.get(1)?, state: ConversationState::parse(&r.get::<_, String>(2)?), step: r.get(3)?, created_ms: r.get(4)?, updated_ms: r.get(5)? }))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+    }
+
+    pub fn conversation(&self, id: i64) -> DbResult<Option<ConversationRow>> {
+        Ok(self.conversations()?.into_iter().find(|c| c.id == id))
+    }
+
+    pub fn conversation_rename(&self, id: i64, title: &str) -> DbResult<bool> {
+        self.with(|c| Ok(c.execute("UPDATE conversations SET title = ?2 WHERE id = ?1", params![id, title])? > 0))
+    }
+
+    /// Удалить разговор с сообщениями и сохранёнными результатами. Идущий ход не удаляется
+    /// (`false`). Журнал и пометки подготовленных писем остаются: журнал только дополняется, а
+    /// пометка нужна письму до отправки.
+    pub fn conversation_delete(&self, id: i64) -> DbResult<bool> {
+        if self.turn_alive(id) {
+            return Ok(false);
+        }
+        self.with(|c| Ok(c.execute("DELETE FROM conversations WHERE id = ?1", [id])? > 0))
+    }
+
+    // --- настройки агента в его базе ---------------------------------------------------------
+
+    pub fn meta_get(&self, key: &str) -> DbResult<Option<String>> {
+        self.with(|c| Ok(c.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)).optional()?))
+    }
+
+    pub fn meta_set(&self, key: &str, value: &str) -> DbResult<()> {
+        self.with(|c| {
+            c.execute("INSERT INTO meta(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value", params![key, value])?;
             Ok(())
         })
     }
@@ -244,6 +397,28 @@ impl Db {
             let mut out = Vec::new();
             for row in rows {
                 let (id, role, body, result_id, collapsed) = row?;
+                out.push(StoredMessage { id, role, message: serde_json::from_str(&body)?, result_id, collapsed: collapsed != 0 });
+            }
+            Ok(out)
+        })
+    }
+
+    /// Сообщения разговора для ленты окна: у результатов инструментов, сохранённых целиком в
+    /// `results`, — только номер вызова, без текста и картинок. Лента перечитывается на каждом шаге
+    /// хода, а в сообщениях лежат страницы вложений картинками.
+    pub fn messages_light(&self, conversation: i64) -> DbResult<Vec<StoredMessage>> {
+        self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT id, role, result_id, collapsed,
+                        CASE WHEN role = 'tool' AND result_id IS NOT NULL
+                             THEN json_object('role', 'tool', 'call_id', json_extract(body, '$.call_id'), 'name', json_extract(body, '$.name'), 'parts', json_array())
+                             ELSE body END
+                 FROM messages WHERE conversation_id = ?1 ORDER BY id",
+            )?;
+            let rows = st.query_map([conversation], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, i64>(3)?, r.get::<_, String>(4)?)))?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (id, role, result_id, collapsed, body) = row?;
                 out.push(StoredMessage { id, role, message: serde_json::from_str(&body)?, result_id, collapsed: collapsed != 0 });
             }
             Ok(out)
@@ -303,6 +478,20 @@ impl Db {
                 }
             }
             Ok(out)
+        })
+    }
+
+    /// Сведения о сохранённых результатах разговора. Текст отдаётся только у инструментов из
+    /// `with_text`: остальным окну хватает размера.
+    pub fn results_brief(&self, conversation: i64, with_text: &[&str]) -> DbResult<Vec<ResultBrief>> {
+        self.with(|c| {
+            let mut st = c.prepare("SELECT id, tool, is_error, length(text), json_array_length(images), text FROM results WHERE conversation_id = ?1 ORDER BY id")?;
+            let rows = st.query_map([conversation], |r| {
+                let tool: String = r.get(1)?;
+                let text = if with_text.contains(&tool.as_str()) { Some(r.get::<_, String>(5)?) } else { None };
+                Ok(ResultBrief { id: r.get(0)?, tool, is_error: r.get::<_, i64>(2)? != 0, chars: r.get(3)?, images: r.get::<_, Option<i64>>(4)?.unwrap_or(0), text })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
     }
 
@@ -410,21 +599,93 @@ mod tests {
         assert_eq!((rows[0].kind.as_str(), &rows[0].data), ("tool_call", &json!({ "name": "search_mail" })));
     }
 
-    #[test]
-    fn running_conversations_become_interrupted_on_open() {
-        let dir = std::env::temp_dir().join(format!("aiowa-agent-db-{}-{}", std::process::id(), now_ms()));
+    fn temp_db(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("aiowa-agent-db-{tag}-{}-{}", std::process::id(), now_ms()));
         std::fs::create_dir_all(&dir).expect("папка");
         let path = dir.join("agent.db");
+        (dir, path)
+    }
+
+    #[test]
+    fn abandoned_turn_becomes_interrupted_on_open() {
+        let (dir, path) = temp_db("dead");
         let c = {
             let db = Db::open(&path).expect("база");
             let c = db.conversation_new("").expect("разговор");
+            let turn = db.turn_begin(c).expect("замок").expect("свободен");
             db.conversation_set(c, ConversationState::Running, 2).expect("в работе");
+            // Процесс «упал»: замок отпущен, а состояние осталось «в работе».
+            drop(turn);
             c
         };
         let db = Db::open(&path).expect("повторное открытие");
         assert_eq!(db.conversation_state(c).expect("состояние"), Some((ConversationState::Interrupted, 2)));
+        assert!(db.turn_begin(c).expect("замок").is_some(), "оборванный разговор можно продолжить");
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn turn_of_a_neighbour_is_left_alone() {
+        let (dir, path) = temp_db("alive");
+        // Два подключения к одному файлу — как окно и запуск без окна.
+        let window = Db::open(&path).expect("окно");
+        let c = window.conversation_new("").expect("разговор");
+        let turn = window.turn_begin(c).expect("замок").expect("свободен");
+        window.conversation_set(c, ConversationState::Running, 4).expect("шаг");
+
+        let cli = Db::open(&path).expect("сосед");
+        assert_eq!(cli.conversation_state(c).expect("состояние"), Some((ConversationState::Running, 4)), "открытие базы соседом ход не обрывает");
+        assert!(cli.turn_begin(c).expect("замок").is_none(), "сосед не начнёт ход в занятом разговоре");
+        assert!(window.turn_begin(c).expect("замок").is_none(), "и сам хозяин — второй ход тоже");
+        assert!(!cli.conversation_delete(c).expect("удаление"), "идущий разговор не удаляется");
+        assert_eq!(cli.conversations().expect("список")[0].state, ConversationState::Running);
+
+        // Ход закончен: хозяин ставит состояние и отпускает замок — разговор свободен для обоих.
+        window.conversation_set(c, ConversationState::Idle, 4).expect("итог");
+        drop(turn);
+        let again = cli.turn_begin(c).expect("замок").expect("свободен");
+        drop(again);
+        // Хозяин исчез, не поставив итог: сосед замечает это при чтении списка.
+        assert_eq!(cli.conversations().expect("список")[0].state, ConversationState::Interrupted);
+        drop((window, cli));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conversations_are_listed_renamed_and_deleted() {
+        let db = Db::open_in_memory().expect("база");
+        let a = db.conversation_new("первый").expect("разговор");
+        let b = db.conversation_new("второй").expect("разговор");
+        db.message_add(a, "user", &TurnMessage::user("привет"), None).expect("сообщение");
+        db.result_add(a, "search_mail", "{}", "текст", &[], false).expect("результат");
+        db.journal_add(Some(a), "user_request", &json!({})).expect("журнал");
+        db.draft_put(&StoredDraft { draft_id: "d".into(), conversation_id: a, reference_message_id: None, marks: json!([]), sources: json!([]) }).expect("письмо");
+        db.raw(|c| c.execute("UPDATE conversations SET updated_ms = updated_ms + 5 WHERE id = ?1", [b])).expect("время");
+        let list = db.conversations().expect("список");
+        assert_eq!(list.iter().map(|c| (c.id, c.title.as_str())).collect::<Vec<_>>(), [(b, "второй"), (a, "первый")], "свежие первыми");
+        assert!(db.conversation_rename(a, "счета").expect("имя"));
+        assert_eq!(db.conversation(a).expect("строка").map(|c| c.title), Some("счета".to_string()));
+        assert!(!db.conversation_rename(99, "нет").expect("имя"));
+
+        // В памяти замков нет, но ход этого же процесса виден: разговор занят.
+        let turn = db.turn_begin(a).expect("замок").expect("свободен");
+        assert!(!db.conversation_delete(a).expect("удаление"));
+        db.conversation_set(a, ConversationState::Idle, 1).expect("итог");
+        drop(turn);
+        assert!(db.conversation_delete(a).expect("удаление"));
+        assert!(db.messages(a).expect("сообщения").is_empty() && db.result_get(a, 1).expect("результат").is_none(), "сообщения и результаты ушли вместе с разговором");
+        assert_eq!(db.journal(a).expect("журнал").len(), 1, "журнал остаётся");
+        assert!(db.draft_get("d").expect("письмо").is_some(), "пометки письма остаются до отправки");
+    }
+
+    #[test]
+    fn settings_live_in_meta() {
+        let db = Db::open_in_memory().expect("база");
+        assert_eq!(db.meta_get("instructions").expect("чтение"), None);
+        db.meta_set("instructions", "Отвечай коротко").expect("запись");
+        db.meta_set("instructions", "Отвечай по делу").expect("правка");
+        assert_eq!(db.meta_get("instructions").expect("чтение").as_deref(), Some("Отвечай по делу"));
     }
 
     #[test]

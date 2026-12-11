@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount, tick, untrack } from "svelte";
-  import { api, draftAgent, errorMessage, failNetwork, failOriginalGone, failRetryable, formatSize, fullDate, isInlinePicture, isPreviewable, messageNeedsFetch, onSyncProgress, personLabel, type Attachment, type ComposeContext, type ComposeRecipient, type ComposeRequest, type DraftAttachment, type DraftRef, type Importance, type LocalDraft, type Message, type PickedFile, type SignatureDto, type UploadProgress } from "../api";
+  import { api, BUILTIN_AGENT, draftAgent, errorMessage, failNetwork, failOriginalGone, failRetryable, formatSize, fullDate, isInlinePicture, isPreviewable, messageNeedsFetch, onSyncProgress, personLabel, type Attachment, type ComposeContext, type ComposeRecipient, type ComposeRequest, type DraftAttachment, type DraftRef, type Importance, type LocalDraft, type Message, type PickedFile, type SignatureDto, type UploadProgress } from "../api";
   import { COMPOSE_TITLE, ICON } from "../actions";
   import { isValidEmail, mergeRecipients } from "../addresses";
   import { cleanDraftHtml, dropInlineImage, htmlToText, inlineImageHtml, restoreDraftHtml, showInlineImages } from "../html";
@@ -11,6 +11,8 @@
   import RecipientsInput from "./RecipientsInput.svelte";
   import Editor from "./Editor.svelte";
   import ChoicePopover from "./ChoicePopover.svelte";
+  import { liveMarks, markOrigin, markQuestion, markText } from "../agent";
+  import type { AgentMark } from "../api";
   import SignatureDialog from "./SignatureDialog.svelte";
   import AdvicePanel from "./AdvicePanel.svelte";
   import type { AdviceKind, AiAdviceStatus } from "../api";
@@ -254,6 +256,26 @@
   let signature = $state<SignatureDto>(untrack(() => ctx.signature));
   /** Письмо подготовил агент через MCP-сервер: его имя — в полосе над полями, пока письмо открыто. */
   const agent = untrack(() => draftAgent(ctx.restore));
+  /**
+   * Пометки письма встроенного агента (docs/agent-design.md § 6): адрес, которого не было в
+   * переписке, вложение из чужой беседы, файл с диска. Пометка живёт, пока помеченное ещё в письме;
+   * при отправке окно один раз спрашивает о том, что осталось.
+   */
+  let agentMarks = $state<AgentMark[]>([]);
+  /** На вопрос уже ответили «отправить»: второй раз (повтор после сбоя сети) не спрашиваем. */
+  let marksAnswered = false;
+  let markAsk = $state<AgentMark[] | null>(null);
+  let sendBtn = $state<HTMLButtonElement | null>(null);
+  onMount(() => {
+    const id = ctx.restore?.draft_id;
+    if (agent !== BUILTIN_AGENT || !id) return;
+    api
+      .agentDraftMarks(id)
+      .then((m) => {
+        if (alive && m) agentMarks = m.marks;
+      })
+      .catch((e) => console.warn("agent_draft_marks:", errorMessage(e)));
+  });
   let original = $state<Message | null>(untrack(() => ctx.original));
   /**
    * Вид письма и исходное письмо для запросов. После «Развернуть» (expandQuote) письмо — черновик на
@@ -824,12 +846,51 @@
 
   // --- отправка, сохранение, отмена -------------------------------------------------------
 
+  /** Пометки агента, которые ещё относятся к письму. */
+  const marksLeft = $derived(liveMarks(agentMarks, [...to, ...cc, ...bcc], attachments));
+  const markedAddresses = $derived(marksLeft.filter((m) => m.kind === "new_address").map((m) => m.value.toLowerCase()));
+  const markAsked = $derived(markAsk ? markQuestion(markAsk) : null);
+
+  /** Ответ на вопрос о помеченном — в журнал агента; отказ журнала отправке не мешает. */
+  function noteMarkAnswer(decision: "remove_and_send" | "send_as_is" | "back", marks: AgentMark[]) {
+    const id = ctx.restore?.draft_id;
+    if (id) api.agentDraftDecision(id, decision, marks.map((m) => m.value)).catch((e) => console.warn("agent_draft_decision:", errorMessage(e)));
+  }
+
+  function pickMark(choice: string) {
+    const marks = markAsk ?? [];
+    markAsk = null;
+    if (choice === "remove") {
+      const addresses = marks.filter((m) => m.kind === "new_address").map((m) => m.value.toLowerCase());
+      const files = marks.filter((m) => m.kind !== "new_address").map((m) => m.value.toLowerCase());
+      const keep = (rs: ComposeRecipient[]) => rs.filter((r) => !addresses.includes(r.email.trim().toLowerCase()));
+      to = keep(to);
+      cc = keep(cc);
+      bcc = keep(bcc);
+      attachments = attachments.filter((a) => !files.includes(a.name.toLowerCase()));
+    }
+    noteMarkAnswer(choice === "remove" ? "remove_and_send" : "send_as_is", marks);
+    marksAnswered = true;
+    void send();
+  }
+
+  function backFromMark() {
+    noteMarkAnswer("back", markAsk ?? []);
+    markAsk = null;
+    focusBack(sendBtn);
+  }
+
   async function send() {
     if (busy) return;
     const problem = validate(true);
     if (problem) {
       error = problem;
       lastAction = null;
+      return;
+    }
+    // Помеченное агентом ещё в письме: один вопрос, прежде чем письмо уйдёт.
+    if (marksLeft.length && !marksAnswered) {
+      markAsk = marksLeft;
       return;
     }
     busy = "send";
@@ -1365,7 +1426,7 @@
     // Клавишу уже обработала панель «Совета» (Ctrl+Enter там — «Посоветовать», а не «Отправить»).
     if (e.defaultPrevented) return;
     if (!root || !(e.target instanceof Node) || !root.contains(e.target)) return;
-    if (sigOpen || cancelAsk || layerOpen()) return;
+    if (sigOpen || cancelAsk || markAsk || layerOpen()) return;
     const ctrl = e.ctrlKey || e.metaKey;
     if (ctrl && e.key === "Enter") {
       e.preventDefault();
@@ -1390,7 +1451,7 @@
   <div class="bar" bind:this={barEl} data-squeeze={squeeze}>
     <span class="kind">{title}</span>
     <!-- В узкой области чтения подписи трёх кнопок по очереди уступают место значкам (fitBar): строка остаётся одной. -->
-    <button class="btn primary act-send" onclick={send} disabled={busy != null} title={hint("Отправить", "composer-send")} aria-label="Отправить">
+    <button class="btn primary act-send" bind:this={sendBtn} onclick={send} disabled={busy != null} title={hint("Отправить", "composer-send")} aria-label="Отправить">
       <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8 14 2.5 11.5 14 8.5 9.5 2 8Zm6.5 1.5L12 5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" /></svg>
       <span class="act-label">Отправить</span>
     </button>
@@ -1452,13 +1513,19 @@
   {/if}
 
   {#if agent}
-    <div class="agent-note" role="note">Письмо подготовил агент «{agent}». Проверь адресатов, текст и вложения: отправишь его ты, от своего имени.</div>
+    <div class="agent-note" role="note">
+      Письмо подготовил агент «{agent}». Проверь адресатов, текст и вложения: отправишь его ты, от своего имени.
+      {#each marksLeft as m (m.kind + m.value)}
+        {@const origin = markOrigin(m)}
+        <p class="agent-mark"><strong>{m.value}</strong>{` — ${markText(m)}.${origin ? ` Откуда: ${origin}.` : ""}`}</p>
+      {/each}
+    </div>
   {/if}
 
   <div class="fields">
     <div class="row">
       <label class="lbl" for="{uid}-to">Кому</label>
-      <RecipientsInput bind:this={toField} id="{uid}-to" bind:recipients={to} disabled={busy != null} placeholder="Адрес или имя" field="to" dragGroup={uid} moveTargets={MOVE_TARGETS.to} ontransfer={(r, t, i, c) => transferRecipient("to", r, t, i, c)} />
+      <RecipientsInput bind:this={toField} id="{uid}-to" bind:recipients={to} marked={markedAddresses} disabled={busy != null} placeholder="Адрес или имя" field="to" dragGroup={uid} moveTargets={MOVE_TARGETS.to} ontransfer={(r, t, i, c) => transferRecipient("to", r, t, i, c)} />
       {#if !showBcc}
         <button class="link-btn" onclick={() => (showBcc = true)} disabled={busy != null}>Скрытая</button>
       {/if}
@@ -1468,12 +1535,12 @@
     {/if}
     <div class="row">
       <label class="lbl" for="{uid}-cc">Копия</label>
-      <RecipientsInput bind:this={ccField} id="{uid}-cc" bind:recipients={cc} disabled={busy != null} field="cc" dragGroup={uid} moveTargets={MOVE_TARGETS.cc} ontransfer={(r, t, i, c) => transferRecipient("cc", r, t, i, c)} />
+      <RecipientsInput bind:this={ccField} id="{uid}-cc" bind:recipients={cc} marked={markedAddresses} disabled={busy != null} field="cc" dragGroup={uid} moveTargets={MOVE_TARGETS.cc} ontransfer={(r, t, i, c) => transferRecipient("cc", r, t, i, c)} />
     </div>
     {#if showBcc || draggingRecipient}
       <div class="row">
         <label class="lbl" for="{uid}-bcc">Скрытая</label>
-        <RecipientsInput bind:this={bccField} id="{uid}-bcc" bind:recipients={bcc} disabled={busy != null} field="bcc" dragGroup={uid} moveTargets={MOVE_TARGETS.bcc} ontransfer={(r, t, i, c) => transferRecipient("bcc", r, t, i, c)} />
+        <RecipientsInput bind:this={bccField} id="{uid}-bcc" bind:recipients={bcc} marked={markedAddresses} disabled={busy != null} field="bcc" dragGroup={uid} moveTargets={MOVE_TARGETS.bcc} ontransfer={(r, t, i, c) => transferRecipient("bcc", r, t, i, c)} />
       </div>
     {/if}
     <div class="row">
@@ -1579,6 +1646,21 @@
       cancelLabel="Вернуться"
       onpick={pickCancel}
       oncancel={keepWriting}
+    />
+  {/if}
+  {#if markAsk && markAsked && sendBtn}
+    <ChoicePopover
+      anchor={sendBtn}
+      align="start"
+      title={markAsked.title}
+      text={markAsked.text}
+      options={[
+        { id: "remove", label: markAsked.remove, primary: true },
+        { id: "as_is", label: "Отправить как есть" },
+      ]}
+      cancelLabel="Вернуться"
+      onpick={pickMark}
+      oncancel={backFromMark}
     />
   {/if}
   {#if sigOpen}
@@ -1790,6 +1872,14 @@
     background: var(--bg-layer-alt);
     border-bottom: 1px solid var(--stroke-1);
     user-select: text;
+  }
+  .agent-mark {
+    margin: var(--space-1) 0 0;
+    padding: var(--space-1) var(--space-2);
+    border-radius: var(--radius-control);
+    box-shadow: inset 0 0 0 1px var(--warning);
+    color: var(--fg-1);
+    overflow-wrap: anywhere;
   }
 
   /* --- поля --- */

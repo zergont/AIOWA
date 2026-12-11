@@ -1,0 +1,229 @@
+/**
+ * Общие слова и разбор для окна «Агент», полосы «Черновик от агента» и окна письма
+ * (docs/agent-design.md § 6 и § 12): пометки подготовленного письма, предмет шага, итог хода.
+ */
+import type { AgentHint, AgentItem, AgentMark, AgentSource, AgentStep, AgentTarget, AgentTurnEnd, ComposeRecipient } from "./api";
+
+/** Что читает вызов инструмента: письмо, беседу или вложение. Тот же разбор, что в `labels.rs`. */
+export function targetOf(tool: string, args: Record<string, unknown> | null | undefined): AgentTarget | null {
+  const pick = (kind: AgentTarget["kind"], key: string): AgentTarget | null => {
+    const id = args?.[key];
+    return typeof id === "number" && Number.isSafeInteger(id) && id > 0 ? { kind, id } : null;
+  };
+  if (tool === "get_message") return pick("message", "message_id");
+  if (tool === "get_conversation") return pick("conversation", "conversation_id");
+  if (tool === "get_attachment" || tool === "get_attachment_pages") return pick("attachment", "attachment_id");
+  return null;
+}
+
+export const hintKey = (t: AgentTarget): string => `${t.kind}:${t.id}`;
+
+const TARGET_WORD: Record<AgentTarget["kind"], string> = { message: "письмо", conversation: "беседа", attachment: "вложение" };
+
+/** Предмет шага словами: «письмо „Счёт“ (Иванов)»; без подписи из базы — просто вид. */
+export function targetText(t: AgentTarget, hints: Record<string, AgentHint>): string {
+  const h = hints[hintKey(t)];
+  if (!h) return TARGET_WORD[t.kind];
+  const title = h.title.trim() || "(без темы)";
+  return `${TARGET_WORD[t.kind]} «${title}»${h.from ? ` (${h.from})` : ""}`;
+}
+
+/** Что читалось до подготовки письма: без повторов, только то, что можно открыть. */
+export function sourceTargets(sources: AgentSource[]): AgentTarget[] {
+  const seen = new Set<string>();
+  const out: AgentTarget[] = [];
+  for (const s of sources) {
+    const t = targetOf(s.tool, s.args);
+    if (!t || seen.has(hintKey(t))) continue;
+    seen.add(hintKey(t));
+    out.push(t);
+  }
+  return out;
+}
+
+/** Пометка словами для владельца ящика (в базе агента её текст написан для модели и журнала). */
+export function markText(m: AgentMark): string {
+  switch (m.kind) {
+    case "new_address":
+      return m.origin ? "новый адрес: в переписке и в адресной книге его нет, агент взял его из текста письма" : "новый адрес: в переписке и в адресной книге его нет, и ты его не называл";
+    case "foreign_attachment":
+      return "вложение из другой переписки: ты его не называл";
+    case "disk_file":
+      return "файл с диска: ты его не называл";
+  }
+}
+
+/** Откуда взято помеченное: предмет шага и строка, где оно стояло. */
+export function markOrigin(m: AgentMark, hints: Record<string, AgentHint> = {}): string | null {
+  if (!m.origin) return null;
+  let args: Record<string, unknown> | null = null;
+  try {
+    const parsed: unknown = JSON.parse(m.origin.args);
+    if (parsed && typeof parsed === "object") args = parsed as Record<string, unknown>;
+  } catch {
+    args = null;
+  }
+  const t = targetOf(m.origin.tool, args);
+  const where = t ? targetText(t, hints) : m.origin.tool === "search_mail" ? "выдача поиска" : "прочитанное агентом";
+  const line = m.origin.line.trim();
+  return line ? `${where}, строка «${line}»` : where;
+}
+
+const sameAddress = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
+
+/** Пометки, которые ещё относятся к письму: адрес ещё среди получателей, файл ещё приложен. */
+export function liveMarks(marks: AgentMark[], recipients: ComposeRecipient[], files: { name: string }[]): AgentMark[] {
+  return marks.filter((m) => (m.kind === "new_address" ? recipients.some((r) => sameAddress(r.email, m.value)) : files.some((f) => f.name.toLowerCase() === m.value.toLowerCase())));
+}
+
+/** Вопрос окна письма при отправке помеченного: заголовок, пояснение и подпись кнопки «убрать». */
+export function markQuestion(marks: AgentMark[], hints: Record<string, AgentHint> = {}): { title: string; text: string; remove: string } {
+  const addresses = marks.filter((m) => m.kind === "new_address");
+  const files = marks.filter((m) => m.kind !== "new_address");
+  const title =
+    marks.length === 1
+      ? addresses.length
+        ? `В письме новый адрес: ${addresses[0].value}`
+        : `В письме файл, который ты не называл: ${files[0].value}`
+      : addresses.length && files.length
+        ? "В письме новые адреса и файлы, которые ты не называл"
+        : addresses.length
+          ? `В письме новые адреса: ${addresses.map((m) => m.value).join(", ")}`
+          : `В письме файлы, которые ты не называл: ${files.map((m) => m.value).join(", ")}`;
+  // У одной пометки помеченное названо в заголовке; у нескольких строка начинается с него самого
+  // (адрес с заглавной буквы не пишем).
+  const lines = marks.map((m) => {
+    const origin = markOrigin(m, hints);
+    const what = markText(m);
+    const head = marks.length === 1 ? what.charAt(0).toUpperCase() + what.slice(1) : `${m.value} — ${what}`;
+    return `${head}.${origin ? ` Откуда: ${origin}.` : ""}`;
+  });
+  const text = `${lines.join("\n")}\nПисьмо подготовил агент: проверь, что это не подброшено чужим письмом.`;
+  const remove = addresses.length && files.length ? "Убрать помеченное и отправить" : addresses.length ? (addresses.length === 1 ? "Убрать адрес и отправить" : "Убрать адреса и отправить") : files.length === 1 ? "Убрать файл и отправить" : "Убрать файлы и отправить";
+  return { title, text, remove };
+}
+
+/** Чем кончился ход — словами; у обычного ответа пояснения нет. */
+export function endText(end: AgentTurnEnd, error: string | null): string | null {
+  switch (end) {
+    case "answer":
+      return null;
+    case "step_limit":
+      return "Достигнут предел шагов: ответ дан по тому, что агент успел найти.";
+    case "time_limit":
+      return "Вышло время хода.";
+    case "cancelled":
+      return "Ход остановлен.";
+    case "repeated_errors":
+      return "Модель несколько раз подряд неверно вызвала инструмент — ход остановлен.";
+    case "refusal":
+      return "Модель отказалась отвечать на эту просьбу.";
+    case "truncated":
+      return "Ответ оборван: модель упёрлась в предел длины ответа.";
+    case "model_error":
+      return `Сервер модели не ответил${error ? `: ${error}` : "."}`;
+  }
+}
+
+/** Вид письма агента. */
+export const LETTER_KIND: Record<string, string> = { new: "Новое письмо", reply: "Ответ", reply_all: "Ответ всем", forward: "Пересылка" };
+
+/** Ход разговора: просьба, ответы модели с шагами и итог. */
+export interface AgentTurn {
+  user: Extract<AgentItem, { kind: "user" }> | null;
+  /** Все шаги хода по порядку. */
+  steps: AgentStep[];
+  /** Попутные слова модели рядом с вызовами — не ответ. */
+  remarks: string[];
+  /** Ответ: текст последнего сообщения модели без вызовов. */
+  answer: string;
+  answerId: number | null;
+  end: Extract<AgentItem, { kind: "turn_end" }> | null;
+}
+
+/** Лента из базы агента — по ходам. */
+export function turnsOf(items: AgentItem[]): AgentTurn[] {
+  const turns: AgentTurn[] = [];
+  let cur: AgentTurn | null = null;
+  const open = (user: AgentTurn["user"]): AgentTurn => {
+    const t: AgentTurn = { user, steps: [], remarks: [], answer: "", answerId: null, end: null };
+    turns.push(t);
+    return t;
+  };
+  for (const item of items) {
+    if (item.kind === "user") {
+      cur = open(item);
+    } else if (item.kind === "assistant") {
+      cur ??= open(null);
+      if (item.steps.length) {
+        cur.steps.push(...item.steps);
+        if (item.text.trim()) cur.remarks.push(item.text.trim());
+        // Ответ, данный до этих вызовов, ответом хода уже не был.
+        if (cur.answer) cur.remarks.push(cur.answer);
+        cur.answer = "";
+        cur.answerId = null;
+      } else if (item.text.trim()) {
+        if (cur.answer) cur.remarks.push(cur.answer);
+        cur.answer = item.text.trim();
+        cur.answerId = item.id;
+      }
+    } else {
+      cur ??= open(null);
+      cur.end = item;
+      cur = null;
+    }
+  }
+  return turns;
+}
+
+/** Письма, подготовленные в ходе: одно письмо — одна запись в последнем виде. */
+export interface AgentLetter {
+  draft_id: string;
+  /** Письмо в этом ходе не создано, а поправлено (или создано и тут же поправлено). */
+  updated: boolean;
+  kind: string;
+  subject: string;
+  to: string[];
+  cc: string[];
+  attachments: string[];
+  body: string;
+  marks: AgentMark[];
+  sources: AgentSource[];
+}
+
+export function lettersOf(steps: AgentStep[]): AgentLetter[] {
+  const byId = new Map<string, AgentLetter>();
+  for (const s of steps) {
+    const d = s.draft;
+    if (!d || !d.draft_id) continue;
+    const prev = byId.get(d.draft_id);
+    const l = d.letter ?? {};
+    byId.set(d.draft_id, {
+      draft_id: d.draft_id,
+      updated: !!prev || d.tool === "update_draft",
+      kind: l.kind ?? prev?.kind ?? "new",
+      subject: l.subject ?? prev?.subject ?? "",
+      to: l.to ?? prev?.to ?? [],
+      cc: l.cc ?? prev?.cc ?? [],
+      attachments: l.attachments ? l.attachments.map((a) => a.name) : (prev?.attachments ?? []),
+      body: d.body ?? prev?.body ?? "",
+      marks: d.marks,
+      sources: d.sources,
+    });
+  }
+  return [...byId.values()];
+}
+
+/** Длительность словами: «51 с», «2 мин 05 с». */
+export function duration(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000));
+  return s < 60 ? `${s} с` : `${Math.floor(s / 60)} мин ${String(s % 60).padStart(2, "0")} с`;
+}
+
+/** Размер результата шага: «3,2 тыс. знаков», «2 картинки». */
+export function stepSize(step: AgentStep): string {
+  const parts: string[] = [];
+  if (step.chars != null && step.chars > 0) parts.push(step.chars < 1000 ? `${step.chars} зн.` : `${(step.chars / 1000).toFixed(1).replace(".", ",")} тыс. зн.`);
+  if (step.images) parts.push(`картинок: ${step.images}`);
+  return parts.join(", ");
+}

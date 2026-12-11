@@ -97,6 +97,9 @@
   }
   .text {
     margin: var(--space-1) 0 0;
+    /* Вопрос о письме агента — несколько строк, в них адреса и имена файлов. */
+    white-space: pre-line;
+    overflow-wrap: anywhere;
   }
   .buttons {
     display: flex;

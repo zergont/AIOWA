@@ -92,11 +92,23 @@ impl Agent {
         if text.is_empty() {
             return Err(AgentError::EmptyRequest);
         }
-        match self.db.conversation_state(conversation)? {
-            None => return Err(AgentError::NoConversation(conversation)),
-            Some((ConversationState::Running, _)) => return Err(AgentError::Busy),
-            Some(_) => {}
+        if self.db.conversation_state(conversation)?.is_none() {
+            return Err(AgentError::NoConversation(conversation));
         }
+        // Замок хода: разговор занят и для этого процесса, и для соседнего, пока ход не закончен.
+        let Some(_turn) = self.db.turn_begin(conversation)? else { return Err(AgentError::Busy) };
+        let mut report = TurnReport { conversation, answer: String::new(), end: TurnEnd::Answer, steps: 0, tool_calls: 0, rejected_calls: 0, input_tokens: None, cached_tokens: None, output_tokens: 0, drafts: Vec::new(), duration_ms: 0 };
+        match self.ask_locked(conversation, text, cancel, &mut report).await {
+            Ok(()) => Ok(report),
+            Err(e) => {
+                // Сбой базы посреди хода: разговор остаётся оборванным, а не «в работе».
+                let _ = self.db.conversation_set(conversation, ConversationState::Interrupted, report.steps);
+                Err(e)
+            }
+        }
+    }
+
+    async fn ask_locked(&self, conversation: i64, text: &str, cancel: &Cancel, report: &mut TurnReport) -> Result<(), AgentError> {
         let started = Instant::now();
         let system = prompt::system(&self.cfg.instructions);
         let specs = self.specs();
@@ -105,18 +117,8 @@ impl Agent {
         let user = TurnMessage::User { parts: vec![Part::text(text), Part::text(prompt::clock_note(&(self.clock)()))] };
         self.push(&mut ctx, conversation, "user", user, None)?;
         self.journal(conversation, "user_request", json!({ "text": text }));
-        self.db.conversation_set(conversation, ConversationState::Running, 0)?;
 
-        let mut report = TurnReport { conversation, answer: String::new(), end: TurnEnd::Answer, steps: 0, tool_calls: 0, rejected_calls: 0, input_tokens: None, cached_tokens: None, output_tokens: 0, drafts: Vec::new(), duration_ms: 0 };
-        let outcome = self.turn(&mut ctx, conversation, &system, &specs, started, cancel, &mut report).await;
-        let (end, answer, written) = match outcome {
-            Ok(done) => done,
-            Err(e) => {
-                // Сбой базы посреди хода: разговор остаётся оборванным, а не «в работе».
-                let _ = self.db.conversation_set(conversation, ConversationState::Interrupted, report.steps);
-                return Err(e);
-            }
-        };
+        let (end, answer, written) = self.turn(&mut ctx, conversation, &system, &specs, started, cancel, report).await?;
         // Объяснение, которое написал код, а не модель, тоже ложится в разговор: модель должна
         // видеть, что пользователю уже сказано.
         if !written {
@@ -126,13 +128,15 @@ impl Agent {
             TurnEnd::Cancelled | TurnEnd::TimeLimit | TurnEnd::ModelError(_) => ConversationState::Interrupted,
             _ => ConversationState::Idle,
         };
-        self.db.conversation_set(conversation, state, report.steps)?;
         report.duration_ms = started.elapsed().as_millis() as u64;
         report.answer = answer;
         report.end = end;
-        self.journal(conversation, "turn_end", json!({ "end": report.end.code(), "steps": report.steps, "tool_calls": report.tool_calls, "rejected_calls": report.rejected_calls, "ms": report.duration_ms }));
+        // Чем кончился ход, пишется раньше, чем разговор освобождается: окно, перечитав разговор,
+        // уже видит итог.
+        self.journal(conversation, "turn_end", json!({ "end": report.end.code(), "steps": report.steps, "tool_calls": report.tool_calls, "rejected_calls": report.rejected_calls, "ms": report.duration_ms, "error": if let TurnEnd::ModelError(e) = &report.end { Some(e.as_str()) } else { None } }));
+        self.db.conversation_set(conversation, state, report.steps)?;
         info!(conversation, end = report.end.code(), steps = report.steps, tool_calls = report.tool_calls, rejected = report.rejected_calls, ms = report.duration_ms, "агент: ход завершён");
-        Ok(report)
+        Ok(())
     }
 
     fn push(&self, ctx: &mut Context, conversation: i64, role: &str, message: TurnMessage, result: Option<ResultRef>) -> Result<(), AgentError> {
@@ -406,6 +410,7 @@ impl Agent {
             report.tool_calls += 1;
             let ToolReply { text, images, is_error, outcome, note } = reply;
             let mut trailer = note;
+            let mut draft_check: Option<DraftCheck> = None;
             // Картинки: предел на шаг (ФТ-4.3, 4.4).
             let offered = images.len();
             let mut kept = Vec::new();
@@ -430,8 +435,7 @@ impl Agent {
                 match checked {
                     Some(check) => {
                         trailer.push_str(&guard::marks_note(&check.marks));
-                        self.note_draft(conversation, step, &call.name, &check);
-                        report.drafts.push(check);
+                        draft_check = Some(check);
                     }
                     // Инструмент ответил успехом, а письма в ответе не видно: сверить нечего, но и
                     // молчать нельзя — иначе непроверенное письмо выглядело бы проверенным.
@@ -445,6 +449,11 @@ impl Agent {
             let args_text = Value::Object(args).to_string();
             let chars = text.chars().count();
             let result_id = self.db.result_add(conversation, &call.name, &args_text, &text, &kept, is_error)?;
+            // Сведения о письме — с номером результата: по нему окно находит их у своего шага.
+            if let Some(check) = draft_check {
+                self.note_draft(conversation, step, &call.name, result_id, &check);
+                report.drafts.push(check);
+            }
             let mut shown = if is_error && call.name == READ_RESULT {
                 // Отказ своего инструмента написан этим кодом.
                 text
@@ -474,8 +483,8 @@ impl Agent {
         Ok(failed)
     }
 
-    fn note_draft(&self, conversation: i64, step: usize, tool: &str, check: &DraftCheck) {
-        self.journal(conversation, "draft", json!({ "step": step, "tool": tool, "draft_id": check.draft_id, "marks": check.marks, "sources": check.sources }));
+    fn note_draft(&self, conversation: i64, step: usize, tool: &str, result_id: i64, check: &DraftCheck) {
+        self.journal(conversation, "draft", json!({ "step": step, "tool": tool, "result_id": result_id, "draft_id": check.draft_id, "marks": check.marks, "sources": check.sources }));
         if !check.marks.is_empty() {
             info!(conversation, marks = check.marks.len(), "агент: в подготовленном письме есть пометки");
         }

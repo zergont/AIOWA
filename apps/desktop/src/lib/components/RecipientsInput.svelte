@@ -28,8 +28,13 @@
      * `copy`) или из меню чипа (`index` — null, в конец). Массивы полей меняет композер.
      */
     ontransfer?: (r: ComposeRecipient, to: string, index: number | null, copy: boolean) => void;
+    /**
+     * Адреса, которые агент поставил в письмо, хотя в переписке их не было (docs/agent-design.md
+     * § 6): чип такого адресата выделен. В нижнем регистре.
+     */
+    marked?: string[];
   }
-  let { id, recipients = $bindable([]), disabled = false, placeholder = "", field, dragGroup, moveTargets = [], ontransfer }: Props = $props();
+  let { id, recipients = $bindable([]), disabled = false, placeholder = "", field, dragGroup, moveTargets = [], ontransfer, marked = [] }: Props = $props();
 
   /** Карточка контакта (её держит App); вне App чипы её не открывают. */
   const openContact = contactCardOpener();
@@ -763,7 +768,8 @@
 
   function chipTitle(r: ComposeRecipient, ok: boolean, list: boolean): string | undefined {
     if (!ok) return "Неверный адрес";
-    const lines = [r.name ? r.email : null, list ? "Список рассылки: правый щелчок — развернуть" : null, openContact ? "Двойной щелчок — карточка контакта" : null].filter(Boolean);
+    const lines = [
+      marked.includes(r.email.trim().toLowerCase()) ? "Новый адрес: в переписке его не было, его поставил агент" : null,r.name ? r.email : null, list ? "Список рассылки: правый щелчок — развернуть" : null, openContact ? "Двойной щелчок — карточка контакта" : null].filter(Boolean);
     return lines.length ? lines.join("\n") : undefined;
   }
 
@@ -784,7 +790,7 @@
       {@const ok = isValidEmail(r.email)}
       {@const list = ok && isKnownList(r.email)}
       {@const busy = expanding?.key === emailKey(r.email)}
-      <span class="chip" class:invalid={!ok} class:list class:dragged={draggedKey === emailKey(r.email)} data-chip title={chipTitle(r, ok, list)}>
+      <span class="chip" class:invalid={!ok} class:marked={ok && marked.includes(r.email.trim().toLowerCase())} class:list class:dragged={draggedKey === emailKey(r.email)} data-chip title={chipTitle(r, ok, list)}>
         {#if busy}
           <span class="spinner" aria-hidden="true"></span>
         {:else if list}
@@ -981,6 +987,9 @@
   /* Выбранный (в фокусе) чип: с него работают Enter, Delete и меню. */
   .chip:has(.chip-text:focus) {
     box-shadow: inset 0 0 0 1px var(--accent);
+  }
+  .chip.marked {
+    box-shadow: inset 0 0 0 1px var(--warning);
   }
   .chip.invalid {
     background: transparent;

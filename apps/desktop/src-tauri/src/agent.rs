@@ -24,10 +24,10 @@ use tracing::{info, warn};
 pub(crate) const FLAG: &str = "--agent-run";
 /// Под этим именем письма агента видны в окне («Черновик от агента»).
 const CLIENT: &str = "Агент AIOWA";
-/// Выключатели агента в настройках учётной записи. Окна с ними пока нет (шаг А3), поэтому в
-/// выпущенной сборке запуск закрыт; отладочная сборка их не спрашивает.
-const ENABLED_KEY: &str = "agent.enabled";
-const DRAFTS_KEY: &str = "agent.drafts";
+/// Выключатели агента в настройках учётной записи (вкладка «ИИ», `agent_window.rs`). Запуск без
+/// окна в выпущенной сборке спрашивает их же; отладочная сборка — нет: прогоны идут на копиях базы.
+pub(crate) const ENABLED_KEY: &str = "agent.enabled";
+pub(crate) const DRAFTS_KEY: &str = "agent.drafts";
 /// Проверочный режим: метка в теме письма; агенту отдаются только письма с ней.
 const ONLY_SUBJECT_ENV: &str = "AIOWA_AGENT_ONLY_SUBJECT";
 /// Инструменты MCP-сервера, которые встроенному агенту не нужны: файл на диске ему нечем открыть.
@@ -40,6 +40,7 @@ const USAGE: &str = "Запуск: aiowa --agent-run [параметры] \"пр
   --effort УРОВЕНЬ     low, medium, high, xhigh или max
   --drafts             разрешить готовить письма (create_draft, update_draft)
   --conversation N     продолжить разговор N из базы агента
+  --instructions-file ПУТЬ  инструкции владельца ящика из файла (UTF-8) вместо записанных в базе агента
   --steps N            предел обращений к модели за ход (по умолчанию 40)
   --minutes N          предел времени хода (по умолчанию 15)
   --window N           окно модели в токенах (по умолчанию 100000)
@@ -263,9 +264,16 @@ struct Opts {
     db: Option<PathBuf>,
     json: bool,
     out: Option<PathBuf>,
+    /// Инструкции владельца ящика вместо записанных в базе агента.
+    instructions: Option<String>,
 }
 
-fn effort(text: &str) -> Result<Effort, String> {
+/// Текст из файла UTF-8, без метки порядка байтов и пробелов по краям.
+fn read_text(path: &std::path::Path) -> Result<String, String> {
+    Ok(std::fs::read_to_string(path).map_err(|e| format!("Не удалось прочитать {}: {e}", path.display()))?.trim_start_matches('\u{feff}').trim().to_string())
+}
+
+pub(crate) fn effort(text: &str) -> Result<Effort, String> {
     Ok(match text {
         "low" => Effort::Low,
         "medium" => Effort::Medium,
@@ -302,12 +310,13 @@ impl Opts {
                 "--db" => out.db = Some(value("--db")?.into()),
                 "--out" => out.out = Some(value("--out")?.into()),
                 "--prompt-file" => file = Some(value("--prompt-file")?.into()),
+                "--instructions-file" => out.instructions = Some(read_text(std::path::Path::new(&value("--instructions-file")?))?),
                 other if other.starts_with("--") => return Err(format!("Неизвестный параметр {other}")),
                 _ => prompt.push(arg),
             }
         }
         out.prompt = match file {
-            Some(path) => std::fs::read_to_string(&path).map_err(|e| format!("Не удалось прочитать {}: {e}", path.display()))?.trim_start_matches('\u{feff}').trim().to_string(),
+            Some(path) => read_text(&path)?,
             None => prompt.join(" ").trim().to_string(),
         };
         if out.prompt.is_empty() {
@@ -343,8 +352,13 @@ fn pick_model(store: &Store, account: AccountId, opts: &Opts) -> Result<(Profile
     Ok((profile, key, cfg.mode))
 }
 
+/// Проверочный режим: метка в теме, без которой письмо агенту не показывается (`AIOWA_AGENT_ONLY_SUBJECT`).
+pub(crate) fn only_subject() -> Option<String> {
+    std::env::var(ONLY_SUBJECT_ENV).ok().map(|m| m.trim().to_string()).filter(|m| !m.is_empty())
+}
+
 /// Подключение из окружения: то же описание, что хранится в настройках, одной строкой JSON.
-fn env_profile() -> Result<Option<(Profile, Option<SecretString>)>, String> {
+pub(crate) fn env_profile() -> Result<Option<(Profile, Option<SecretString>)>, String> {
     let Ok(text) = std::env::var("AIOWA_AGENT_PROFILE") else { return Ok(None) };
     let profile: Profile = serde_json::from_str(&text).map_err(|e| format!("AIOWA_AGENT_PROFILE — описание подключения в JSON: {e}"))?;
     Ok(Some((profile, std::env::var("AIOWA_AGENT_KEY").ok().filter(|k| !k.is_empty()).map(SecretString::from))))
@@ -377,8 +391,9 @@ impl Observer for Console {
     }
 }
 
-fn report_json(r: &TurnReport) -> Value {
+fn report_json(r: &TurnReport, transcript: &Value) -> Value {
     json!({
+        "transcript": transcript,
         "conversation": r.conversation,
         "end": r.end.code(),
         "error": if let TurnEnd::ModelError(e) = &r.end { Some(e.as_str()) } else { None },
@@ -394,7 +409,11 @@ fn report_json(r: &TurnReport) -> Value {
     })
 }
 
-async fn run(core: Arc<Core>, opts: Opts) -> Result<TurnReport, String> {
+/// Ключ инструкций владельца ящика в базе агента (`meta`).
+pub(crate) const INSTRUCTIONS_KEY: &str = "instructions";
+
+/// Ход без окна: итог и лента разговора (та же, что рисует окно).
+async fn run(core: Arc<Core>, opts: Opts) -> Result<(TurnReport, Value), String> {
     let (store, account) = (core.state.store.clone(), core.state.account);
     let setting = |key: &str| store.get_state(account, key).ok().flatten().is_some_and(|v| v == "1");
     let dev = cfg!(debug_assertions);
@@ -406,7 +425,7 @@ async fn run(core: Arc<Core>, opts: Opts) -> Result<TurnReport, String> {
         return Err("Готовить письма агенту не разрешено в настройках AIOWA.".into());
     }
     let (profile, key, mode) = pick_model(&store, account, &opts)?;
-    let only = std::env::var(ONLY_SUBJECT_ENV).ok().map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+    let only = only_subject();
     let gateway: Gateway = crate::ai::AiState::new(store.clone(), account)?.gateway;
     let db_path = opts.db.clone().unwrap_or_else(|| store.path().with_file_name("agent.db"));
     let db = Arc::new(Db::open(&db_path).map_err(|e| format!("Не удалось открыть базу агента ({}): {e}", db_path.display()))?);
@@ -421,11 +440,15 @@ async fn run(core: Arc<Core>, opts: Opts) -> Result<TurnReport, String> {
         max_duration: opts.minutes.map_or(defaults.max_duration, |m| Duration::from_secs(m * 60)),
         window_tokens: opts.window.unwrap_or(defaults.window_tokens),
         effort: opts.effort,
+        instructions: match &opts.instructions {
+            Some(text) => text.clone(),
+            None => db.meta_get(INSTRUCTIONS_KEY).ok().flatten().unwrap_or_default(),
+        },
         ..defaults
     };
     let model = Arc::new(GatewayModel { gateway: Arc::new(gateway), profile, key, mode });
     let tools = Arc::new(MailTools::new(core, drafts, only, db.clone()));
-    let agent = Agent::new(model, tools, Arc::new(Console), db, cfg);
+    let agent = Agent::new(model, tools, Arc::new(Console), db.clone(), cfg);
     let conversation = match opts.conversation {
         Some(id) => id,
         None => agent.conversation_new(&opts.prompt.chars().take(80).collect::<String>()).map_err(|e| e.to_string())?,
@@ -438,7 +461,9 @@ async fn run(core: Arc<Core>, opts: Opts) -> Result<TurnReport, String> {
             stop.cancel();
         }
     });
-    agent.ask(conversation, &opts.prompt, &cancel).await.map_err(|e| e.to_string())
+    let report = agent.ask(conversation, &opts.prompt, &cancel).await.map_err(|e| e.to_string())?;
+    let transcript = aiowa_agent::transcript::build(&db, conversation).map(|items| json!(items)).unwrap_or(Value::Null);
+    Ok((report, transcript))
 }
 
 /// Точка входа `--agent-run`; возвращает код завершения процесса: 0 — ответ получен, 1 — ход не
@@ -464,9 +489,9 @@ pub(crate) fn run_cli() -> i32 {
     let result = tauri::async_runtime::block_on(run(core, opts));
     sync.shutdown();
     let (text, code) = match &result {
-        Ok(report) => {
+        Ok((report, transcript)) => {
             eprintln!("Итог: {}, шагов {}, вызовов {} (отклонено {}), {} мс, разговор {}", report.end.code(), report.steps, report.tool_calls, report.rejected_calls, report.duration_ms, report.conversation);
-            let text = if as_json { report_json(report).to_string() } else { report.answer.clone() };
+            let text = if as_json { report_json(report, transcript).to_string() } else { report.answer.clone() };
             (text, if matches!(report.end, TurnEnd::Answer | TurnEnd::StepLimit) { 0 } else { 1 })
         }
         Err(e) => {

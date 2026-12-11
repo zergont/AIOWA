@@ -5,6 +5,7 @@ import SetupWizard from "./lib/components/SetupWizard.svelte";
 import AttachmentWindow from "./lib/components/AttachmentWindow.svelte";
 import MessageWindow from "./lib/components/MessageWindow.svelte";
 import ComposeWindow from "./lib/components/ComposeWindow.svelte";
+import AgentWindow from "./lib/components/AgentWindow.svelte";
 import { api, errorMessage, type AppMode } from "./lib/api";
 import { restoreTheme } from "./lib/settings.svelte";
 
@@ -14,7 +15,7 @@ restoreTheme();
 const target = document.getElementById("app")!;
 
 // Отдельные окна — та же страница с `?view=…` (src-tauri/src/child_windows.rs), без почты главного
-// окна: просмотр вложений (п. 31), беседа и письмо в работе (п. 32).
+// окна: просмотр вложений (п. 31), беседа и письмо в работе (п. 32), агент (docs/agent-design.md § 12).
 const query = new URLSearchParams(location.search);
 const view = query.get("view");
 const num = (name: string): number | null => {
@@ -33,6 +34,8 @@ if (view === "attachments" && itemPk != null && attachmentPk != null) {
   mount(MessageWindow, { target, props: { conversationPk } });
 } else if (view === "compose" && localId) {
   mount(ComposeWindow, { target, props: { localId, draftPk: num("draft") } });
+} else if (view === "agent") {
+  mount(AgentWindow, { target });
 } else if (view) {
   // Отдельное окно с неверным адресом: почту главного окна (синхронизацию, таймеры) в нём не поднимать.
   target.textContent = "Окно не открылось: неверный адрес";

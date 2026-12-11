@@ -1444,7 +1444,181 @@ export const api = {
     return invoke<void>("ai_advice", { req, onEvent: channel });
   },
   aiAdviceCancel: (requestId: string) => invoke<void>("ai_advice_cancel", { requestId }),
+
+  // --- агент (docs/agent-design.md § 12) -----------------------------------------------------
+  /** Открыть окно «Агент» или поднять уже открытое. */
+  agentWindow: () => invoke<void>("agent_window"),
+  agentSettings: () => invoke<AgentSettings>("agent_settings"),
+  agentSettingsSet: (patch: AgentSettingsPatch) => invoke<AgentSettings>("agent_settings_set", { patch }),
+  /** Готов ли агент к просьбе и какая модель будет работать. */
+  agentStatus: () => invoke<AgentStatus>("agent_status"),
+  agentConversations: () => invoke<AgentConversation[]>("agent_conversations"),
+  /** Лента разговора из базы агента: её же окно перечитывает по событиям хода. */
+  agentConversation: (id: number) => invoke<AgentConversationView>("agent_conversation", { id }),
+  agentConversationRename: (id: number, title: string) => invoke<void>("agent_conversation_rename", { id, title }),
+  agentConversationDelete: (id: number) => invoke<void>("agent_conversation_delete", { id }),
+  /** Начать ход (без `conversation` — новый разговор). Возвращает номер разговора сразу; ход идёт в фоне. */
+  agentAsk: (conversation: number | null, text: string) => invoke<number>("agent_ask", { conversation, text }),
+  /** Продолжить прерванный ход. */
+  agentContinue: (conversation: number) => invoke<number>("agent_continue", { conversation }),
+  agentCancel: (conversation: number) => invoke<void>("agent_cancel", { conversation }),
+  agentInstructions: () => invoke<string>("agent_instructions"),
+  agentInstructionsSet: (text: string) => invoke<void>("agent_instructions_set", { text }),
+  /** Пометки письма, подготовленного встроенным агентом; `null` — пометок нет или письмо не его. */
+  agentDraftMarks: (draftId: string) => invoke<AgentDraftMarks | null>("agent_draft_marks", { draftId }),
+  /** Ответ на вопрос окна письма при отправке помеченного письма — в журнал агента. */
+  agentDraftDecision: (draftId: string, decision: AgentDraftDecision, values: string[]) => invoke<void>("agent_draft_decision", { draftId, decision, values }),
+  /** Открыть письмо, беседу или вложение, на которое смотрел шаг агента. */
+  agentOpenTarget: (kind: AgentTarget["kind"], id: number) => invoke<void>("agent_open_target", { kind, id }),
 };
+
+// --- агент --------------------------------------------------------------------------------------
+
+/** Глубина рассуждений модели. */
+export type AgentEffort = "low" | "medium" | "high" | "xhigh" | "max";
+
+export interface AgentSettings {
+  enabled: boolean;
+  /** Агенту разрешено готовить письма. */
+  drafts: boolean;
+  /** Подключение из вкладки «ИИ»; `null` — не назначено. */
+  profile: string | null;
+  effort: AgentEffort | null;
+}
+
+/** `null` у подключения и глубины — снять; отсутствие поля — не менять. */
+export interface AgentSettingsPatch {
+  enabled?: boolean;
+  drafts?: boolean;
+  profile?: string | null;
+  effort?: AgentEffort | null;
+}
+
+export interface AgentStatus {
+  ready: boolean;
+  /** Почему агент не готов и где это исправить. */
+  problem: string | null;
+  profile_name: string | null;
+  model: string | null;
+  place: AiPlace | null;
+  drafts: boolean;
+  effort: AgentEffort | null;
+}
+
+export interface AgentConversation {
+  id: number;
+  title: string;
+  state: "idle" | "running" | "interrupted";
+  step: number;
+  created_ms: number;
+  updated_ms: number;
+}
+
+/** Пометка письма агента: новый адрес, вложение из чужой беседы, файл с диска. */
+export interface AgentMark {
+  kind: "new_address" | "foreign_attachment" | "disk_file";
+  /** Адрес или имя файла. */
+  value: string;
+  note: string;
+  /** Откуда взято: какой шаг и какая строка его результата. */
+  origin?: { result_id: number; tool: string; args: string; line: string } | null;
+}
+
+/** Что читалось до подготовки письма: вызов чтения с аргументами. */
+export interface AgentSource {
+  tool: string;
+  args: Record<string, unknown> | null;
+}
+
+export interface AgentTarget {
+  kind: "message" | "conversation" | "attachment";
+  id: number;
+}
+
+/** Письмо, подготовленное или поправленное шагом. */
+export interface AgentDraftNote {
+  draft_id: string;
+  tool: string;
+  marks: AgentMark[];
+  sources: AgentSource[];
+  /** Ответ инструмента: вид письма, тема, адресаты, вложения. */
+  letter: { kind?: string; subject?: string; to?: string[]; cc?: string[]; attachments?: { name: string; size?: number }[] } | null;
+  /** Текст письма из вызова; у правки, не менявшей текст, его нет. */
+  body: string | null;
+}
+
+export interface AgentStep {
+  call_id: string;
+  tool: string;
+  /** Подпись составил код AIOWA, а не модель. */
+  label: string;
+  state: "pending" | "ok" | "error" | "rejected" | "skipped";
+  note: string | null;
+  chars: number | null;
+  images: number | null;
+  ms: number | null;
+  draft: AgentDraftNote | null;
+  target: AgentTarget | null;
+}
+
+export type AgentItem =
+  | { kind: "user"; id: number; text: string; at_ms: number | null }
+  | { kind: "assistant"; id: number; text: string; steps: AgentStep[] }
+  | { kind: "turn_end"; end: AgentTurnEnd; steps: number; tool_calls: number; ms: number; model: string | null; input_tokens: number | null; error: string | null };
+
+export type AgentTurnEnd = "answer" | "step_limit" | "time_limit" | "cancelled" | "repeated_errors" | "refusal" | "truncated" | "model_error";
+
+export interface AgentHint {
+  title: string;
+  from: string | null;
+  at_ms: number | null;
+}
+
+export interface AgentConversationView {
+  conversation: AgentConversation;
+  items: AgentItem[];
+  /** Ключ — `вид:номер` предмета шага. */
+  hints: Record<string, AgentHint>;
+  /** Письмо → ждёт владельца, открыто им, уже ушло из ждущих. */
+  drafts: Record<string, "waiting" | "opened" | "gone">;
+  /** Ход идёт в этой программе: его можно остановить. */
+  stoppable: boolean;
+}
+
+export interface AgentDraftMarks {
+  conversation: number;
+  marks: AgentMark[];
+  sources: AgentSource[];
+}
+
+export type AgentDraftDecision = "remove_and_send" | "send_as_is" | "back";
+
+/** Событие хода агента: в нём нет писем — ленту окно читает из базы. */
+export type AgentEvent = { conversation: number } & (
+  | { type: "turn_start" }
+  | { type: "thinking"; step: number }
+  | { type: "text"; text: string }
+  | { type: "reasoning"; text: string }
+  | { type: "usage"; step: number; input_tokens: number | null; output_tokens: number | null; ms: number }
+  | { type: "changed" }
+  | { type: "guard"; text: string }
+  | { type: "notice"; text: string }
+  | { type: "turn_end"; end: AgentTurnEnd; error: string | null }
+  | { type: "failed"; error: string }
+);
+
+/** События хода агента — окну «Агент». Возвращает функцию отписки. */
+export function onAgentEvent(cb: (e: AgentEvent) => void): Promise<UnlistenFn> {
+  return getCurrentWebviewWindow().listen<AgentEvent>("agent-event", (e) => cb(e.payload));
+}
+
+/** Настройки агента изменились (вкладка «ИИ»). Возвращает функцию отписки. */
+export function onAgentSettingsChanged(cb: () => void): Promise<UnlistenFn> {
+  return listen<void>("agent-settings-changed", () => cb());
+}
+
+/** Имя встроенного агента в отметке письма (`origin`): у его писем есть пометки в базе агента. */
+export const BUILTIN_AGENT = "Агент AIOWA";
 
 // --- ИИ ----------------------------------------------------------------------------------------
 

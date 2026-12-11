@@ -409,3 +409,130 @@ async fn draft_that_cannot_be_checked_is_reported() {
     assert!(r.seen.all().iter().any(|e| matches!(e, Event::Guard(t) if t.contains("не проверено"))));
     assert!(r.agent.db().journal(r.conversation).expect("журнал").iter().any(|j| j.kind == "guard" && j.data["why"] == json!("draft_unchecked")));
 }
+
+// --- лента разговора для окна (шаг А3) -------------------------------------------------------
+
+#[tokio::test]
+async fn transcript_shows_requests_steps_and_letters() {
+    use aiowa_agent::transcript::{self, Item};
+    let model = FakeModel::new(|_, n| match n {
+        // Чтение, вызов с неверными аргументами и вызов несуществующего инструмента одним ответом.
+        0 => call(n, vec![("get_message", json!({ "message_id": 2 })), ("get_message", json!({ "message_id": "второе" })), ("delete_message", json!({ "message_id": 2 }))]),
+        1 => call(n, vec![("create_draft", json!({ "kind": "reply", "message_id": 1, "to": ["sidorov@stroy.example"], "body": "Направляю счёт." }))]),
+        2 => say("Письмо подготовлено, **проверьте адресата**."),
+        3 => call(n, vec![("update_draft", json!({ "draft_id": "d1", "to": ["ivanov@techsnab.example"] })), ("get_message", json!({ "message_id": 99 }))]),
+        _ => say("Адресат исправлен."),
+    });
+    let r = rig(model, mailbox(), AgentConfig::default());
+    r.agent.ask(r.conversation, "Ответь по счёту", &Cancel::new()).await.expect("первый ход");
+    r.agent.ask(r.conversation, "Оставь только Иванова", &Cancel::new()).await.expect("второй ход");
+    let items = transcript::build(r.agent.db(), r.conversation).expect("лента");
+    let kinds: Vec<&str> = items.iter().map(|i| match i { Item::User { .. } => "user", Item::Assistant { .. } => "assistant", Item::TurnEnd { .. } => "end" }).collect();
+    assert_eq!(kinds, ["user", "assistant", "assistant", "assistant", "end", "user", "assistant", "assistant", "end"]);
+
+    // Просьба — без служебной строки о времени; время просьбы — из журнала.
+    let Item::User { text, at_ms, .. } = &items[0] else { panic!("просьба") };
+    assert_eq!(text, "Ответь по счёту");
+    assert!(at_ms.is_some());
+
+    // Шаги первого ответа: выполнен, отклонён с объяснением, отклонён — нет такого инструмента.
+    let Item::Assistant { steps, .. } = &items[1] else { panic!("ответ с вызовами") };
+    let seen: Vec<(&str, &str, &str)> = steps.iter().map(|s| (s.tool.as_str(), s.label.as_str(), s.state)).collect();
+    assert_eq!(seen, [("get_message", "Читаю письмо", "ok"), ("get_message", "Читаю письмо", "rejected"), ("delete_message", "Вызываю delete_message", "rejected")]);
+    assert!(steps[0].chars.is_some_and(|n| n > 0) && steps[0].note.is_none() && steps[0].draft.is_none());
+    assert!(steps[1].note.as_deref().is_some_and(|n| n.contains("message_id")), "{:?}", steps[1].note);
+    assert!(steps[2].note.as_deref().is_some_and(|n| n.contains("Инструмента delete_message нет")));
+
+    // Письмо: что ответил инструмент, текст из вызова, пометка с местом, откуда взят адрес.
+    let Item::Assistant { steps, .. } = &items[2] else { panic!("ответ с письмом") };
+    let draft = steps[0].draft.as_ref().expect("сведения о письме");
+    assert_eq!((draft.draft_id.as_str(), draft.tool.as_str(), draft.body.as_deref()), ("d1", "create_draft", Some("Направляю счёт.")));
+    assert_eq!(draft.letter["to"], json!(["sidorov@stroy.example"]));
+    assert_eq!(draft.marks.len(), 1);
+    assert_eq!((draft.marks[0].kind, draft.marks[0].value.as_str()), (MarkKind::NewAddress, "sidorov@stroy.example"));
+    assert!(draft.marks[0].origin.as_ref().is_some_and(|o| o.tool == "get_message"), "адрес стоял в прочитанном письме");
+    assert!(!draft.sources.is_empty());
+
+    // Текст модели отдаётся как есть: разметку рисует окно своим кодом.
+    let Item::Assistant { text, steps, .. } = &items[3] else { panic!("ответ") };
+    assert_eq!((text.as_str(), steps.len()), ("Письмо подготовлено, **проверьте адресата**.", 0));
+    let Item::TurnEnd { end, steps, tool_calls, model, .. } = &items[4] else { panic!("итог хода") };
+    assert_eq!((end.as_str(), *steps, *tool_calls, model.is_some()), ("answer", 3, 2, true));
+
+    // Второй ход: правка письма (пометка снята, текста в вызове нет) и отказ инструмента.
+    let Item::Assistant { steps, .. } = &items[6] else { panic!("правка") };
+    let fixed = steps[0].draft.as_ref().expect("правка письма");
+    assert_eq!((fixed.tool.as_str(), fixed.marks.len(), fixed.body.as_deref()), ("update_draft", 0, None));
+    assert_eq!((steps[1].state, steps[1].draft.is_none()), ("error", true));
+    // Лента ничего не пишет: повторная сборка даёт то же самое.
+    assert_eq!(transcript::build(r.agent.db(), r.conversation).expect("лента"), items);
+}
+
+#[tokio::test]
+async fn transcript_of_a_broken_turn_has_no_end() {
+    use aiowa_agent::transcript::{self, Item};
+    let model = FakeModel::new(|_, n| match n {
+        0 => call(n, vec![("search_mail", json!({ "query": "счёт" }))]),
+        _ => say("Готово."),
+    });
+    let mut mail = mailbox();
+    mail.delay = Duration::from_secs(30);
+    let r = rig(model, mail, AgentConfig::default());
+    let cancel = Cancel::new();
+    let stop = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        stop.cancel();
+    });
+    let report = r.agent.ask(r.conversation, "Найди счёт", &cancel).await.expect("ход");
+    assert_eq!(report.end, TurnEnd::Cancelled);
+    let items = transcript::build(r.agent.db(), r.conversation).expect("лента");
+    let Item::Assistant { steps, .. } = &items[1] else { panic!("вызов") };
+    assert_eq!(steps[0].state, "skipped");
+    assert!(steps[0].note.as_deref().is_some_and(|n| n.contains("ход отменён")));
+    let Item::TurnEnd { end, .. } = items.last().expect("итог") else { panic!("итог отменённого хода есть в журнале") };
+    assert_eq!(end, "cancelled");
+
+    // Ход, оборванный вместе с программой: ответ модели с вызовом записан, результата и итога нет.
+    let db = r.agent.db();
+    let lost = db.conversation_new("обрыв").expect("разговор");
+    db.message_add(lost, "user", &TurnMessage::user("Найди договор"), None).expect("просьба");
+    db.journal_add(Some(lost), "user_request", &json!({ "text": "Найди договор" })).expect("журнал");
+    let Ok(outcome) = call(0, vec![("search_mail", json!({ "query": "договор" }))]) else { panic!("вызов") };
+    db.message_add(lost, "assistant", &TurnMessage::Assistant(outcome.message), None).expect("ответ модели");
+    let items = transcript::build(db, lost).expect("лента");
+    assert_eq!(items.len(), 2, "итога хода нет");
+    let Item::Assistant { steps, .. } = &items[1] else { panic!("вызов") };
+    assert_eq!((steps[0].state, steps[0].label.as_str()), ("pending", "Ищу письма: договор"));
+}
+
+#[tokio::test]
+async fn transcript_does_not_carry_results_and_points_at_letters() {
+    use aiowa_agent::transcript::{self, Item};
+    let model = FakeModel::new(|_, n| match n {
+        0 => call(n, vec![("get_message", json!({ "message_id": 1 })), ("get_attachment_pages", json!({ "attachment_id": 101 }))]),
+        _ => say("Готово."),
+    });
+    let r = rig(model, mailbox(), AgentConfig::default());
+    r.agent.ask(r.conversation, "Покажи счёт", &Cancel::new()).await.expect("ход");
+    let db = r.agent.db();
+    // В сообщениях лежит всё, что ушло модели, — и текст письма, и картинка страницы.
+    let full = db.messages(r.conversation).expect("сообщения");
+    assert!(full.iter().any(|m| matches!(&m.message, TurnMessage::Tool(t) if t.parts.iter().any(|p| matches!(p, Part::Image { .. })))));
+    // Лента их из базы не достаёт: у результата инструмента остаётся только номер вызова.
+    let light = db.messages_light(r.conversation).expect("сообщения для ленты");
+    assert_eq!(light.len(), full.len());
+    for (a, b) in light.iter().zip(&full) {
+        assert_eq!((a.id, &a.role, a.result_id), (b.id, &b.role, b.result_id));
+        match (&a.message, &b.message) {
+            (TurnMessage::Tool(short), TurnMessage::Tool(long)) => assert_eq!((short.call_id.as_str(), short.name.as_str(), short.parts.len()), (long.call_id.as_str(), long.name.as_str(), 0)),
+            (short, long) => assert_eq!(short, long),
+        }
+    }
+    let items = transcript::build(db, r.conversation).expect("лента");
+    let Item::Assistant { steps, .. } = &items[1] else { panic!("вызовы") };
+    let targets: Vec<(&str, i64)> = steps.iter().filter_map(|s| s.target.map(|t| (t.kind, t.id))).collect();
+    assert_eq!(targets, [("message", 1), ("attachment", 101)]);
+    assert_eq!((steps[0].state, steps[1].state, steps[1].images), ("ok", "ok", Some(1)));
+    assert!(!serde_json::to_string(&items).expect("JSON").contains("562 200"), "текста писем в ленте нет");
+}

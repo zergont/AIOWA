@@ -18,10 +18,11 @@ pub mod labels;
 pub mod prompt;
 mod run;
 pub mod schema;
+pub mod transcript;
 pub mod untrusted;
 
 pub use context::Compressed;
-pub use db::{ConversationState, Db, DbError};
+pub use db::{ConversationRow, ConversationState, Db, DbError};
 pub use guard::{AttachmentFact, DraftCheck, Mark, MarkKind, Origin};
 pub use run::Agent;
 
