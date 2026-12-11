@@ -229,8 +229,10 @@ impl FakeMail {
                     draft["cc"] = json!(cc);
                 }
                 let added: Vec<Value> = args.get("add_attachment_ids").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_i64).filter_map(|a| self.attachment_name(a)).map(|n| json!({ "name": n, "size": 1000 })).collect();
+                let files: Vec<Value> = list("add_files").unwrap_or_default().iter().map(|p| json!({ "name": p.rsplit(['\\', '/']).next().unwrap_or(p), "size": 1000 })).collect();
                 if let Some(list) = draft["attachments"].as_array_mut() {
                     list.extend(added);
+                    list.extend(files);
                 }
                 ToolReply::ok(draft.to_string())
             }

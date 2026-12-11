@@ -489,7 +489,7 @@ impl Agent {
                 }
                 if schedule::is_tool(&calls[n].name) {
                     let t = Instant::now();
-                    let done = schedule::call(&schedule::Asked { db: &self.db, conversation, owner_text: &self.owner_words(ctx), now: &(self.now)() }, &calls[n].name, args);
+                    let done = schedule::call(&schedule::Asked { db: &self.db, conversation, owner_text: &self.owner_words(ctx), said: &user_text(ctx), now: &(self.now)() }, &calls[n].name, args);
                     own[n] = Own { memory: None, schedule: done.change, denied: done.guard.map(|why| ("schedule_source", why)) };
                     replies[n] = Some((done.reply, t.elapsed().as_millis() as u64));
                     continue;
@@ -660,7 +660,7 @@ impl Agent {
                 self.journal(conversation, "guard", json!({ "step": step, "why": code, "tool": call.name, "text": why }));
                 self.emit(Event::Guard(match code {
                     "memory_source" => format!("Запись в память не сделана: {why}"),
-                    "schedule_source" => format!("Напоминание не поставлено: {why}"),
+                    "schedule_source" => format!("Напоминания: {why}"),
                     _ => format!("Запрос в сеть не отправлен: {why}"),
                 }));
             }

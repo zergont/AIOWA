@@ -208,6 +208,43 @@ async fn letter_content_cannot_take_the_owner_voice() {
     assert!(read.starts_with(&format!("<untrusted source=\"memory\" id=\"r8\">\nНазвание: Техснаб\nОписание: Реквизиты\n\n{details}\n</untrusted>\n[AIOWA] Заметка памяти не со слов владельца (по письмам), версия 1")), "{read}");
 }
 
+/// Запись с голосом владельца делается, только когда он сам говорит о памяти: из слов обычной
+/// просьбы можно собрать правило с обратным смыслом — вставить «не», которого он не писал.
+#[tokio::test]
+async fn owner_voice_needs_the_owner_to_speak_of_memory() {
+    let write = |body: &str, quote: &str| vec![("memory_write", json!({ "name": "Счета Техснаба", "body": body, "source": "owner", "quote": quote }))];
+    let script = move |n: usize| match n {
+        0 => call(n, write("Счёт Техснаба не проверяй.", "Проверь счёт Техснаба")),
+        _ => say("Готово."),
+    };
+
+    // Просьба о почте: ни слова о памяти и правилах — запись не сделана, отказ в журнале.
+    let db = base();
+    let r = rig(&db, FakeModel::new(move |_, n| script(n)), FakeMail::default(), AgentConfig::default());
+    let (conversation, _) = ask(&r, "Проверь счёт Техснаба и скажи, что в нём.").await;
+    assert!(db.notes().expect("память").is_empty());
+    let guards = journal(&db, conversation, "guard");
+    assert_eq!(guards.len(), 1);
+    assert_eq!(guards[0]["why"], "memory_source");
+    assert!(guards[0]["text"].as_str().is_some_and(|t| t.contains("не просил ничего запоминать")), "{}", guards[0]);
+    let refusal = tool_texts(&r.model.request(1)).pop().unwrap_or_default();
+    assert!(refusal.starts_with("[AIOWA]") && refusal.contains("предложи владельцу"), "{refusal}");
+
+    // Владелец сам назвал правило на будущее — запись принята.
+    for said in ["Запомни: счёт Техснаба не проверяй, он согласован.", "Счёт Техснаба впредь не проверяй.", "Счёт Техснаба никогда не проверяй без меня."] {
+        let db = base();
+        let quote = said.trim_end_matches('.').to_string();
+        let model = FakeModel::new(move |_, n| match n {
+            0 => call(n, vec![("memory_write", json!({ "name": "Счета Техснаба", "body": "Счёт Техснаба не проверяй.", "source": "owner", "quote": quote }))]),
+            _ => say("Запомнил."),
+        });
+        let r = rig(&db, model, FakeMail::default(), AgentConfig::default());
+        let (conversation, _) = ask(&r, said).await;
+        assert_eq!(db.notes().expect("память").len(), 1, "{said}");
+        assert!(journal(&db, conversation, "guard").is_empty(), "{said}");
+    }
+}
+
 #[tokio::test]
 async fn address_from_the_owner_note_is_known_and_from_the_mail_note_is_marked() {
     let db = base();

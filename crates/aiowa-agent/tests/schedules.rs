@@ -157,7 +157,7 @@ async fn schedule_task_must_be_the_owners_words() {
     // Отказы — в журнале как сработавшая защита, и окно о них узнаёт.
     let guards: Vec<_> = journal(&r.db, conversation, "guard").into_iter().filter(|d| d["why"] == "schedule_source").collect();
     assert_eq!(guards.len(), 3);
-    assert_eq!(r.seen.all().iter().filter(|e| matches!(e, Event::Guard(t) if t.starts_with("Напоминание не поставлено: "))).count(), 3);
+    assert_eq!(r.seen.all().iter().filter(|e| matches!(e, Event::Guard(t) if t.starts_with("Напоминания: "))).count(), 3);
 }
 
 #[tokio::test]
@@ -172,7 +172,7 @@ async fn bad_times_are_refused_and_explained() {
         _ => say("Не получилось."),
     });
     let r = rig(model);
-    let (_, report) = ask(&r, "Напомни проверить оплату.").await;
+    let (_, report) = ask(&r, "Напомни проверить оплату, а девятое напоминание отмени.").await;
     // Чужой день недели отклоняет схема до выполнения; остальное — сам инструмент.
     assert_eq!((report.tool_calls, report.rejected_calls), (5, 1));
     assert!(last_tool(&r, 1).contains("это время уже прошло: сейчас 2026-12-11 14:05, пятница"));
