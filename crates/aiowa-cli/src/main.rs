@@ -227,6 +227,16 @@ enum Cmd {
         #[arg(long, default_value_t = 25)]
         limit: usize,
     },
+    /// Проба «список вложений без текста письма» без записи (docs/attachment-lists.md): GetItem
+    /// только со свойством item:Attachments по письмам с вложениями, текст которых не загружен, —
+    /// три формы запроса, пачки разного размера, сверка с письмами, у которых список уже есть, и
+    /// для сравнения те же письма формами списка и текста; перед этим — выдача «Входящих»
+    /// (FindItem, SyncFolderItems) с тем же свойством. Только счётчики, размеры и время
+    AttachmentListProbe {
+        /// Размеры пачек через запятую, каждая от 1 до 1000
+        #[arg(long, default_value = "25,100,250,500")]
+        batches: String,
+    },
     /// Проверка выборки последних писем папки без записи (FindItem с IndexedPageView и сортировкой
     /// по DateTimeReceived по убыванию): формы перебираются, печатаются только ключи, счётчики,
     /// длины, порядок дат и совпадение идентификаторов с локальной базой, без содержимого
@@ -2004,6 +2014,168 @@ async fn reply_to_probe(t: &OwaTransport, store: &Store, account: AccountId, fol
     let results = t.get_items(&sample, aiowa_transport::ItemFetchShape::WithUniqueBody).await.map_err(|e| anyhow!("GetItem (get_items): {e}"))?;
     let parsed_non_empty = results.iter().filter(|r| matches!(r, aiowa_transport::ItemResult::Ok(m) if !m.reply_to.is_empty())).count();
     println!("get_items WithUniqueBody по {} письмам: Ok за {} мс; с непустым reply_to {}", results.len(), started.elapsed().as_millis(), parsed_non_empty);
+    Ok(())
+}
+
+/// Проба списков вложений (docs/attachment-lists.md): только чтение, печатаются только счётчики.
+async fn attachment_list_probe(t: &OwaTransport, store: &Store, account: AccountId, batches: &str, host: &str) -> Result<()> {
+    use aiowa_transport::{ItemFetchShape, ItemResult};
+    use aiowa_transport_owa::AttachmentListProbe;
+    let sizes: Vec<usize> = batches.split(',').filter_map(|s| s.trim().parse().ok()).filter(|n| (1..=1000).contains(n)).collect();
+    if sizes.is_empty() {
+        bail!("--batches: нужны размеры пачек через запятую, каждая от 1 до 1000");
+    }
+    let acc = account.0;
+    let rows = |sql: String| -> Result<Vec<String>> { Ok(store.debug_query(&sql)?.into_iter().skip(1).collect()) };
+    let item = |id: &str| ItemId { id: id.to_string(), change_key: None };
+    let brief = |e: &dyn std::fmt::Display| e.to_string().replace(host, "***").chars().take(200).collect::<String>();
+    let unknown = format!("account_id = {acc} AND deleted = 0 AND has_attachments = 1 AND body_state = 0");
+    let total: i64 = rows(format!("SELECT COUNT(*) FROM items WHERE {unknown}"))?.first().and_then(|s| s.parse().ok()).unwrap_or(0);
+    // Половина — самые свежие, половина — вразброс по всему ящику; в пачке они чередуются.
+    let need = sizes.iter().sum::<usize>() + 50;
+    let newest = rows(format!("SELECT server_id FROM items WHERE {unknown} ORDER BY COALESCE(received_at, sent_at) DESC LIMIT {}", need / 2))?;
+    let spread = rows(format!("SELECT server_id FROM items WHERE {unknown} ORDER BY (item_pk * 7919) % 100003 LIMIT {}", need))?;
+    let mut pool: Vec<ItemId> = Vec::with_capacity(need);
+    let mut seen = std::collections::HashSet::new();
+    let (mut a, mut b) = (newest.iter(), spread.iter());
+    while pool.len() < need {
+        let (x, y) = (a.next(), b.next());
+        if x.is_none() && y.is_none() {
+            break;
+        }
+        for id in [x, y].into_iter().flatten() {
+            if seen.insert(id.clone()) {
+                pool.push(item(id));
+            }
+        }
+    }
+    println!("писем с вложениями без загруженного текста в базе: {total}; в пробу взято {}", pool.len());
+
+    // 0. Выдача папки: даёт ли сервер список вложений без GetItem (базе не нужна).
+    for (op, ms, r) in t.probe_attachments_in_listing(50).await {
+        match r {
+            Ok(p) => println!(
+                "выдача папки, {op} + item:Attachments, «Входящие»: Ok за {ms} мс; писем {}, с отметкой HasAttachments {}, с ключом Attachments {}, вложений в списках {}, ключей в элементе до {}",
+                p.items, p.with_flag, p.with_key, p.attachments, p.item_keys
+            ),
+            Err(e) => println!("выдача папки, {op} + item:Attachments: отвергнута за {ms} мс: {}", brief(&e)),
+        }
+    }
+    if pool.len() < 50 {
+        bail!("мало писем для пробы");
+    }
+    let sum = |p: &[AttachmentListProbe]| -> String {
+        let n = |f: fn(&AttachmentListProbe) -> usize| p.iter().map(f).sum::<usize>();
+        format!(
+            "отказов по письму {}, с ключом Attachments {}, пустой список {}, вложений {} (файлов {}, встроенных {}, писем {}), без имени {}, без типа {}, без размера {}, HasAttachments дан у {}, ключей в элементе до {}",
+            p.iter().filter(|x| x.error.is_some()).count(),
+            p.iter().filter(|x| x.has_key).count(),
+            p.iter().filter(|x| x.error.is_none() && x.files + x.inline == 0).count(),
+            n(|x| x.raw_count),
+            n(|x| x.files),
+            n(|x| x.inline),
+            n(|x| x.letters),
+            n(|x| x.no_name),
+            n(|x| x.no_type),
+            n(|x| x.no_size),
+            p.iter().filter(|x| x.has_attachments.is_some()).count(),
+            p.iter().map(|x| x.item_keys).max().unwrap_or(0)
+        )
+    };
+
+    // 1. Три формы запроса на одних и тех же 25 письмах: какая принята и сколько весит ответ.
+    let first: Vec<ItemId> = pool.drain(..25).collect();
+    let variants: [(&str, Option<&str>, bool); 3] = [("IdOnly + item:Attachments + item:HasAttachments", None, true), ("IdOnly + item:Attachments", None, false), ("MailListItem + item:Attachments", Some("MailListItem"), false)];
+    let mut chosen: Option<(Option<&str>, bool)> = None;
+    for (label, shape, flag) in variants {
+        let started = std::time::Instant::now();
+        match t.probe_attachment_lists(&first, shape, flag).await {
+            Ok((p, bytes)) => {
+                println!("форма «{label}», 25 писем: Ok за {} мс, ответ {bytes} байт; {}", started.elapsed().as_millis(), sum(&p));
+                if let Some(x) = p.iter().find(|x| !x.shape.is_empty()) {
+                    println!("  форма вложения (строки — длинами): {}", x.shape);
+                }
+                if let Some(x) = p.iter().find(|x| x.error.is_some()) {
+                    println!("  отказ по письму: {}", brief(&x.error.clone().unwrap_or_default()));
+                }
+                if chosen.is_none() && p.len() == first.len() && p.iter().filter(|x| x.has_key).count() * 2 > p.len() {
+                    chosen = Some((shape, flag));
+                }
+            }
+            Err(e) => println!("форма «{label}»: отвергнута за {} мс: {}", started.elapsed().as_millis(), brief(&e)),
+        }
+    }
+    let Some((shape, flag)) = chosen else { bail!("ни одна форма запроса не дала списков вложений") };
+
+    // 2. Те же 25 писем формами приложения: список (без тел) и текст письма — для сравнения.
+    let started = std::time::Instant::now();
+    match t.get_items(&first, ItemFetchShape::Meta).await {
+        Ok(r) => println!(
+            "для сравнения, форма списка (MailListItem), 25 писем: Ok за {} мс; писем с непустым списком вложений {}",
+            started.elapsed().as_millis(),
+            r.iter().filter(|x| matches!(x, ItemResult::Ok(m) if !m.attachments.is_empty())).count()
+        ),
+        Err(e) => println!("форма списка: отказ: {}", brief(&e)),
+    }
+    let started = std::time::Instant::now();
+    match t.get_items(&first, ItemFetchShape::WithUniqueBody).await {
+        Ok(r) => {
+            let ok: Vec<_> = r.iter().filter_map(|x| if let ItemResult::Ok(m) = x { Some(m) } else { None }).collect();
+            println!(
+                "для сравнения, форма текста (ItemPart), 25 писем: Ok за {} мс; прочитано {}, вложений {}, текста {} байт",
+                started.elapsed().as_millis(),
+                ok.len(),
+                ok.iter().map(|m| m.attachments.len()).sum::<usize>(),
+                ok.iter().map(|m| m.body.as_ref().and_then(|b| b.unique_body.as_ref()).map(String::len).unwrap_or(0)).sum::<usize>()
+            );
+        }
+        Err(e) => println!("форма текста: отказ: {}", brief(&e)),
+    }
+
+    // 3. Пачки разного размера выбранной формой, каждый раз новые письма.
+    let mut best: Option<(usize, f64)> = None;
+    for size in sizes {
+        if pool.len() < size {
+            println!("пачка {size}: писем в пробе не осталось");
+            break;
+        }
+        let ids: Vec<ItemId> = pool.drain(..size).collect();
+        let started = std::time::Instant::now();
+        match t.probe_attachment_lists(&ids, shape, flag).await {
+            Ok((p, bytes)) => {
+                let ms = started.elapsed().as_millis().max(1) as f64;
+                let rate = p.len() as f64 * 1000.0 / ms;
+                println!("пачка {size}: Ok за {ms:.0} мс ({rate:.0} писем в секунду), ответ {bytes} байт ({} на письмо), ответов {}; {}", bytes / p.len().max(1), p.len(), sum(&p));
+                if p.len() == size && p.iter().all(|x| x.error.is_none()) && best.is_none_or(|(_, r)| rate > r) {
+                    best = Some((size, rate));
+                }
+            }
+            Err(e) => {
+                println!("пачка {size}: отказ за {} мс: {}", started.elapsed().as_millis(), brief(&e));
+                break;
+            }
+        }
+    }
+
+    // 4. Сверка: письма, у которых список вложений уже есть в базе.
+    let known = rows(format!(
+        "SELECT i.server_id, (SELECT COUNT(*) FROM attachments a WHERE a.item_pk = i.item_pk AND a.server_id NOT LIKE 'aiowa:%') FROM items i WHERE i.account_id = {acc} AND i.deleted = 0 AND i.has_attachments = 1 AND i.body_state = 1 ORDER BY COALESCE(i.received_at, i.sent_at) DESC LIMIT 50"
+    ))?;
+    let known: Vec<(ItemId, usize)> = known.iter().filter_map(|r| r.split_once('\t')).map(|(id, n)| (item(id), n.parse().unwrap_or(0))).collect();
+    if !known.is_empty() {
+        let ids: Vec<ItemId> = known.iter().map(|(id, _)| id.clone()).collect();
+        match t.probe_attachment_lists(&ids, shape, flag).await {
+            Ok((p, _)) if p.len() == known.len() => {
+                let same = p.iter().zip(&known).filter(|(x, (_, n))| x.error.is_none() && x.files + x.inline == *n).count();
+                println!("сверка с базой, {} писем с известным списком: число вложений совпало у {same}, отказов {}", known.len(), p.iter().filter(|x| x.error.is_some()).count());
+            }
+            Ok((p, _)) => println!("сверка с базой: ответов {} на {} писем", p.len(), known.len()),
+            Err(e) => println!("сверка с базой: отказ: {}", brief(&e)),
+        }
+    }
+    if let Some((size, rate)) = best {
+        println!("лучшая пачка {size}: {rate:.0} писем в секунду; на {total} писем — около {:.0} с одних запросов", total as f64 / rate);
+    }
     Ok(())
 }
 
@@ -3819,6 +3991,15 @@ async fn real_main() -> Result<()> {
             if let Some(p) = probe {
                 p?;
             }
+        }
+        Cmd::AttachmentListProbe { batches } => {
+            let store = Store::open(&db_path)?;
+            // Учётная запись базы, как её находит окно: логин в базе может быть записан иначе.
+            let account = store.resolve_account(&cli.host, &cli.user)?;
+            let t = connect(&cli).await?;
+            let result = attachment_list_probe(&t, &store, account, batches, &cli.host).await;
+            t.logoff().await.ok();
+            result?;
         }
         Cmd::ReplyToProbe { folder, limit } => {
             let store = Store::open(&db_path)?;

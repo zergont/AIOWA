@@ -1220,6 +1220,35 @@ EffectiveRights, UnreadCount`; `ShapeName: "Folder"` отдаёт размер �
 снимаются; выгрузка не закончилась, в ней нет «Входящих» из базы или снимать пришлось бы больше трёх
 папок и больше четверти своих — не снимается ничего. На ящике автора 02.11: 55 папок, снимать нечего.
 
+## 5v. Список вложений без текста письма: `GetItem` со свойством `item:Attachments` (клиент `aiowa`, 11.12.2026)
+
+Проба для `docs/attachment-lists.md` (команда `aiowa attachment-list-probe`, только чтение).
+Форма — `GetItem` без именованной формы, одно свойство в `AdditionalProperties`,
+`RequestServerVersion: V2017_08_18`:
+
+```json
+{ "__type": "GetItemRequest:#Exchange",
+  "ItemShape": { "__type": "ItemResponseShape:#Exchange", "BaseShape": "IdOnly",
+    "AdditionalProperties": [ { "__type": "PropertyUri:#Exchange", "FieldURI": "item:Attachments" } ] },
+  "ItemIds": [ { "__type": "ItemId:#Exchange", "Id": "<Id>" } ],
+  "ShapeName": null }
+```
+
+Ответ — по одному сообщению на идентификатор в порядке запроса; у письма четыре ключа: `__type`,
+`ItemId`, `HasAttachments` (приходит и без запроса) и `Attachments`. Вложение:
+`{__type, AttachmentId: {Id}, ContentType, LastModifiedTime, Name, Size}`, у встроенных ещё
+`IsInline` и `ContentId`; вложенное письмо — `ItemAttachment`. Читается общим разбором письма
+(`parse_message_full`). Снято 11.12.2026 на 900 письмах: отказов нет, пустых списков нет, имя, тип
+и размер есть у каждого вложения; пачки 25 / 100 / 250 / 500 идентификаторов — 0,9 / 4,0 / 10,5 /
+16,0 с (24–31 письмо в секунду, от размера пачки не зависит), около 1,3 КБ ответа на письмо. То же
+свойство поверх `ShapeName: "MailListItem"` принимается (29 ключей, втрое больше ответ). Форма:
+`protocol::get_item_attachments_body`.
+
+В выдаче папки списка нет: `FindItem` и `SyncFolderItems` с `item:HasAttachments` и
+`item:Attachments` в форме запрос принимают, но ключа `Attachments` нет ни у одного из 50 писем
+(у 22 из них `HasAttachments: true`); форма списка `MailListItem` в `GetItem` его тоже не даёт.
+`SyncFolderItems` без состояния по «Входящим» — 50 с на первый вызов.
+
 ## 6. Что это значит для клиента
 
 1. Вход: POST формы, затем `sessiondata.ashx` даёт профиль, дерево папок и первую страницу входящих.

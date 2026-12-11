@@ -1304,6 +1304,79 @@ impl OwaTransport {
         Ok(out)
     }
 
+    /// Проба «список вложений без текста письма» (docs/attachment-lists.md), только чтение:
+    /// `GetItem` формой `protocol::get_item_attachments_body`. Возвращает итог по каждому письму
+    /// в порядке ответа и размер ответа в байтах (JSON после разбора, без пробелов).
+    pub async fn probe_attachment_lists(&self, ids: &[ItemId], shape_name: Option<&str>, with_flag: bool) -> Result<(Vec<AttachmentListProbe>, usize)> {
+        let v = self.call("GetItem", protocol::V_2017, protocol::get_item_attachments_body(ids, shape_name, with_flag)).await?;
+        let bytes = serde_json::to_vec(&v).map(|b| b.len()).unwrap_or(0);
+        let msgs = protocol::response_messages(&v);
+        let mut out = Vec::with_capacity(msgs.len());
+        for msg in msgs {
+            if let Some((code, message)) = protocol::message_error(msg) {
+                out.push(AttachmentListProbe { error: Some(format!("{code}: {message}")), ..AttachmentListProbe::default() });
+                continue;
+            }
+            let item = msg.pointer("/Items/0");
+            let raw = item.and_then(|i| i.get("Attachments"));
+            let list = item.and_then(protocol::parse_message_full).map(|m| m.attachments).unwrap_or_default();
+            out.push(AttachmentListProbe {
+                has_key: raw.is_some(),
+                raw_count: raw.and_then(Value::as_array).map(Vec::len).unwrap_or(0),
+                files: list.iter().filter(|a| !a.is_inline).count(),
+                inline: list.iter().filter(|a| a.is_inline).count(),
+                letters: list.iter().filter(|a| a.content_type.as_deref() == Some(protocol::MESSAGE_RFC822)).count(),
+                no_name: list.iter().filter(|a| a.name.as_deref().is_none_or(str::is_empty)).count(),
+                no_type: list.iter().filter(|a| a.content_type.as_deref().is_none_or(str::is_empty)).count(),
+                no_size: list.iter().filter(|a| a.size.is_none()).count(),
+                has_attachments: item.and_then(|i| i.get("HasAttachments")).and_then(Value::as_bool),
+                item_keys: item.and_then(Value::as_object).map(|o| o.len()).unwrap_or(0),
+                shape: raw.and_then(Value::as_array).and_then(|a| a.first()).map(|a| protocol::json_shape(a, 2)).unwrap_or_default(),
+                error: None,
+            });
+        }
+        Ok((out, bytes))
+    }
+
+    /// Проба: даёт ли выдача папки список вложений (docs/attachment-lists.md). Свежие письма
+    /// «Входящих» операциями `FindItem` и `SyncFolderItems` (с нуля, без сохранённого состояния)
+    /// со свойством `item:Attachments` в форме. По каждой операции — время и либо отказ, либо
+    /// счётчики без содержимого.
+    pub async fn probe_attachments_in_listing(&self, max: u32) -> Vec<(&'static str, u128, std::result::Result<ListingAttachmentsProbe, String>)> {
+        let inbox = FolderRef::Distinguished(aiowa_core::DistinguishedFolder::Inbox);
+        let mut out = Vec::new();
+        for (op, version, sync) in [("FindItem", protocol::V_2017, false), ("SyncFolderItems", protocol::V_2013, true)] {
+            let started = Instant::now();
+            let result = self.call(op, version, protocol::listing_with_attachments_body(&inbox, max, sync)).await;
+            let ms = started.elapsed().as_millis();
+            let summary = match result {
+                Err(e) => Err(e.to_string()),
+                Ok(v) => match Self::first_message(op, &v) {
+                    Err(e) => Err(e.to_string()),
+                    Ok(msg) => match protocol::message_error(msg) {
+                        Some((code, message)) => Err(format!("{code}: {message}")),
+                        None => {
+                            let items: Vec<&Value> = if sync {
+                                protocol::changes_array(msg).into_iter().filter_map(|ch| ch.get("Item")).collect()
+                            } else {
+                                msg.get("RootFolder").unwrap_or(msg).get("Items").and_then(Value::as_array).map(|a| a.iter().collect()).unwrap_or_default()
+                            };
+                            Ok(ListingAttachmentsProbe {
+                                items: items.len(),
+                                with_flag: items.iter().filter(|i| i.get("HasAttachments").and_then(Value::as_bool) == Some(true)).count(),
+                                with_key: items.iter().filter(|i| i.get("Attachments").is_some()).count(),
+                                attachments: items.iter().filter_map(|i| i.get("Attachments").and_then(Value::as_array)).map(Vec::len).sum(),
+                                item_keys: items.iter().filter_map(|i| i.as_object()).map(|o| o.len()).max().unwrap_or(0),
+                            })
+                        }
+                    },
+                },
+            };
+            out.push((op, ms, summary));
+        }
+        out
+    }
+
     /// Операция с папкой через `call`: версия схемы подбирается один раз на сессию
     /// (`V2017_08_18`, при HTTP 500 на форму — `Exchange2013`). Возвращает первое сообщение ответа.
     async fn folder_call(&self, op: &str, body: Value) -> Result<Value> {
@@ -1365,6 +1438,48 @@ impl OwaTransport {
         }
         Ok(first)
     }
+}
+
+/// Итог пробы списка вложений по одному письму (`OwaTransport::probe_attachment_lists`), без
+/// содержимого.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AttachmentListProbe {
+    /// Ключ `Attachments` присутствует в элементе ответа.
+    pub has_key: bool,
+    /// Элементов в `Attachments` до разбора.
+    pub raw_count: usize,
+    /// Разобрано вложений-файлов (не встроенных) и встроенных.
+    pub files: usize,
+    pub inline: usize,
+    /// Из них вложенных писем (`ItemAttachment`).
+    pub letters: usize,
+    /// У скольких вложений нет имени, типа, размера.
+    pub no_name: usize,
+    pub no_type: usize,
+    pub no_size: usize,
+    /// Значение `HasAttachments`, если сервер его дал.
+    pub has_attachments: Option<bool>,
+    /// Ключей у элемента ответа.
+    pub item_keys: usize,
+    /// Форма первого вложения без содержимого (`json_shape`), пусто без вложений.
+    pub shape: String,
+    /// Отказ сервера по этому письму (`код: текст`).
+    pub error: Option<String>,
+}
+
+/// Итог пробы «список вложений в выдаче папки» (`OwaTransport::probe_attachments_in_listing`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListingAttachmentsProbe {
+    /// Писем в выдаче.
+    pub items: usize,
+    /// Из них с отметкой `HasAttachments: true`.
+    pub with_flag: usize,
+    /// Из них с ключом `Attachments`.
+    pub with_key: usize,
+    /// Вложений во всех списках.
+    pub attachments: usize,
+    /// Ключей у элемента выдачи, не больше.
+    pub item_keys: usize,
 }
 
 /// Итог проверки `Reply-To` по одному письму (`OwaTransport::probe_reply_to`), без содержимого.
