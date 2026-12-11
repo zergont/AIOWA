@@ -9,12 +9,14 @@
 //!
 //! Что делает код, а не модель: набор инструментов ([`ToolDef`]; чего в нём нет, вызвать нельзя),
 //! проверка аргументов ([`schema`]), пределы хода, разметка недоверенных данных ([`untrusted`]),
-//! пометки подготовленных писем ([`guard`]), размер контекста ([`context`]) и журнал ([`db`]).
+//! пометки подготовленных писем ([`guard`]), размер контекста ([`context`]), журнал ([`db`]) и
+//! источник каждой записи в память ([`memory`]).
 
 pub mod context;
 pub mod db;
 pub mod guard;
 pub mod labels;
+pub mod memory;
 pub mod prompt;
 mod run;
 pub mod schema;
@@ -24,6 +26,7 @@ pub mod untrusted;
 pub use context::Compressed;
 pub use db::{ConversationRow, ConversationState, Db, DbError};
 pub use guard::{AttachmentFact, DraftCheck, Mark, MarkKind, Origin};
+pub use memory::{MemoryChange, Note, NoteKind, NoteVersion};
 pub use run::Agent;
 
 use aiowa_ai::turn::{DeltaSink, Part, TurnOutcome, TurnRequest};
@@ -74,6 +77,11 @@ pub struct ToolReply {
     pub outcome: String,
     /// Пояснение программы к данным: идёт модели после результата, вне недоверенного блока.
     pub note: String,
+    /// Текст целиком написан программой или владельцем ящика (отказ своего инструмента, заметка
+    /// памяти со слов владельца): идёт модели как есть, без недоверенного блока.
+    pub trusted: bool,
+    /// Откуда данные — метка недоверенного блока; пусто — `mail`.
+    pub source: &'static str,
 }
 
 impl ToolReply {
@@ -148,6 +156,8 @@ pub enum Event {
     StepDone { call_id: String, outcome: String, chars: usize, images: usize, ms: u64 },
     /// Подготовлено или поправлено письмо: пометки и что читалось.
     Draft(DraftCheck),
+    /// Агент записал в память.
+    Memory(MemoryChange),
     /// Сработала защита: вызов отклонён.
     Guard(String),
     /// Контекст сжат.
@@ -195,6 +205,8 @@ pub struct AgentConfig {
     pub invalid_streak: usize,
     /// Инструкции пользователя: идут после системного промпта.
     pub instructions: String,
+    /// Память: инструменты `memory_*` в наборе и оглавление заметок в запросе.
+    pub memory: bool,
     /// Функция для журнала обращений к моделям.
     pub feature: &'static str,
 }
@@ -216,6 +228,7 @@ impl Default for AgentConfig {
             parallel_reads: 4,
             invalid_streak: 3,
             instructions: String::new(),
+            memory: true,
             feature: "агент",
         }
     }

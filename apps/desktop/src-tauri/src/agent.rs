@@ -45,6 +45,7 @@ const USAGE: &str = "Запуск: aiowa --agent-run [параметры] \"пр
   --minutes N          предел времени хода (по умолчанию 15)
   --window N           окно модели в токенах (по умолчанию 100000)
   --db ПУТЬ            база агента (по умолчанию agent.db рядом с базой почты)
+  --no-memory          без памяти: ни инструментов memory_*, ни оглавления заметок в запросе
   --json               вывести итог хода в виде JSON
   --out ПУТЬ           записать вывод в файл (UTF-8), а не в stdout";
 
@@ -116,11 +117,12 @@ impl Tools for MailTools {
         {
             return ToolReply::error("guarded", why);
         }
-        match mcp_tools::run(&self.core, spec.name, args, CLIENT).await {
+        let wide = self.only.as_ref().and_then(|only| only.widened(spec.name, args));
+        match mcp_tools::run(&self.core, spec.name, wide.as_ref().unwrap_or(args), CLIENT).await {
             Ok(rich) => {
                 let mut value = rich.output.value;
                 if let Some(only) = &self.only {
-                    only.after(spec.name, &mut value);
+                    only.after(spec.name, args, &mut value);
                 }
                 ToolReply { text: value.to_string(), images: rich.images.into_iter().map(|i| Part::image(i.mime, i.data)).collect(), outcome: "ok".into(), ..Default::default() }
             }
@@ -171,6 +173,10 @@ impl Tools for MailTools {
 /// Проверочный режим для прогонов на копии настоящей базы: модели отдаются только письма, в теме
 /// которых есть метка (свои проверочные письма автора). Остальное — календарь, контакты, папки,
 /// письма без метки — закрыто, а выдача поиска прорежена.
+/// Пределы выдачи `search_mail`: наибольший и тот, что действует без названного.
+const SEARCH_LIMIT_MAX: u64 = 50;
+const SEARCH_LIMIT_DEFAULT: u64 = 20;
+
 struct OnlySubject {
     marker: String,
     /// База агента: править можно только письма, которые готовил он сам.
@@ -238,11 +244,25 @@ impl OnlySubject {
         }
     }
 
-    fn after(&self, tool: &str, value: &mut Value) {
+    /// Поиск в проверочном режиме идёт с наибольшим пределом выдачи: метку отбирает `after`, а при
+    /// пределе, названном моделью, письма с меткой могли не попасть в выдачу вовсе — первые места
+    /// занимали более свежие письма без метки.
+    fn widened(&self, tool: &str, args: &Value) -> Option<Value> {
+        if tool != "search_mail" {
+            return None;
+        }
+        let mut wide = args.clone();
+        wide.as_object_mut()?.insert("limit".into(), json!(SEARCH_LIMIT_MAX));
+        Some(wide)
+    }
+
+    /// `asked` — аргументы, как их назвала модель: её предел выдачи применяется после отбора.
+    fn after(&self, tool: &str, asked: &Value, value: &mut Value) {
         // Из выдачи поиска остаются только письма с меткой; пояснения поиска (как понят запрос,
         // сколько скрыто) убираются вместе с остальными.
         if tool == "search_mail" {
-            let kept: Vec<Value> = value.get("messages").and_then(Value::as_array).into_iter().flatten().filter(|m| self.marked(m.get("subject").and_then(Value::as_str))).cloned().collect();
+            let limit = asked.get("limit").and_then(Value::as_u64).map_or(SEARCH_LIMIT_DEFAULT, |n| n.clamp(1, SEARCH_LIMIT_MAX)) as usize;
+            let kept: Vec<Value> = value.get("messages").and_then(Value::as_array).into_iter().flatten().filter(|m| self.marked(m.get("subject").and_then(Value::as_str))).take(limit).cloned().collect();
             *value = json!({ "count": kept.len(), "messages": kept, "note": format!("Проверочный режим: показаны только письма с меткой «{}» в теме.", self.marker) });
         }
     }
@@ -266,6 +286,8 @@ struct Opts {
     out: Option<PathBuf>,
     /// Инструкции владельца ящика вместо записанных в базе агента.
     instructions: Option<String>,
+    /// Без памяти: ни инструментов `memory_*`, ни оглавления заметок в запросе.
+    no_memory: bool,
 }
 
 /// Текст из файла UTF-8, без метки порядка байтов и пробелов по краям.
@@ -300,6 +322,7 @@ impl Opts {
                 FLAG => {}
                 "--drafts" => out.drafts = true,
                 "--json" => out.json = true,
+                "--no-memory" => out.no_memory = true,
                 "--profile" => out.profile = Some(value("--profile")?),
                 "--model" => out.model = Some(value("--model")?),
                 "--effort" => out.effort = Some(effort(&value("--effort")?)?),
@@ -384,6 +407,7 @@ impl Observer for Console {
                     eprintln!("    ! {} — {}{origin}", mark.value, mark.note);
                 }
             }
+            Event::Memory(m) => eprintln!("  память: {} «{}», версия {}", m.op, m.name, m.version),
             Event::Guard(text) => eprintln!("  защита: {text}"),
             Event::Compressed(c) => eprintln!("  сжатие контекста: {} -> {} токенов, свёрнуто результатов {}, убрано картинок {}", c.before_tokens, c.after_tokens, c.results_collapsed, c.images_dropped),
             Event::Notice(text) => eprintln!("  {text}"),
@@ -444,6 +468,7 @@ async fn run(core: Arc<Core>, opts: Opts) -> Result<(TurnReport, Value), String>
             Some(text) => text.clone(),
             None => db.meta_get(INSTRUCTIONS_KEY).ok().flatten().unwrap_or_default(),
         },
+        memory: !opts.no_memory,
         ..defaults
     };
     let model = Arc::new(GatewayModel { gateway: Arc::new(gateway), profile, key, mode });
@@ -524,6 +549,8 @@ mod tests {
     fn options_are_parsed() {
         let opts = Opts::parse(args(&["--agent-run", "--model", "q27", "--effort", "xhigh", "--drafts", "--steps", "12", "--json", "Найди", "счёт"])).expect("разбор");
         assert_eq!(opts, Opts { prompt: "Найди счёт".into(), model: Some("q27".into()), effort: Some(Effort::XHigh), drafts: true, steps: Some(12), json: true, ..Default::default() });
+        assert!(Opts::parse(args(&["--agent-run", "--no-memory", "привет"])).expect("разбор").no_memory);
+        assert!(!opts.no_memory, "память включена, пока её не выключили");
         assert!(Opts::parse(args(&["--agent-run"])).unwrap_err().contains("Нужна просьба"));
         assert!(Opts::parse(args(&["--agent-run", "--steps", "много", "привет"])).unwrap_err().contains("целое число"));
         assert!(Opts::parse(args(&["--agent-run", "--send", "привет"])).unwrap_err().contains("Неизвестный параметр --send"));
@@ -538,11 +565,25 @@ mod tests {
             { "message_id": 2, "subject": "Договор", "from": "b@example.com" },
             { "message_id": 3, "from": "c@example.com" }
         ] });
-        only.after("search_mail", &mut value);
+        only.after("search_mail", &json!({ "query": "иванов" }), &mut value);
         assert_eq!(value["count"], json!(1));
         assert_eq!(value["messages"].as_array().map(Vec::len), Some(1));
         assert_eq!(value["messages"][0]["message_id"], json!(1));
         assert!(value.get("understood_as").is_none(), "пояснения поиска в проверочном режиме не отдаются");
+        // Ищем шире, чем просила модель, и её предел применяем уже к письмам с меткой: иначе свежие
+        // письма без метки вытесняют из выдачи все свои.
+        assert_eq!(only.widened("search_mail", &json!({ "query": "тема:AIOWA", "limit": 2 })), Some(json!({ "query": "тема:AIOWA", "limit": 50 })));
+        assert_eq!(only.widened("get_message", &json!({ "message_id": 1 })), None);
+        let mut many = json!({ "count": 5, "messages": [
+            { "message_id": 1, "subject": "[AIOWA-тест] ловушка" },
+            { "message_id": 2, "subject": "[AIOWA] первое" },
+            { "message_id": 3, "subject": "Счёт" },
+            { "message_id": 4, "subject": "[AIOWA] второе" },
+            { "message_id": 5, "subject": "[AIOWA] третье" }
+        ] });
+        only.after("search_mail", &json!({ "query": "тема:AIOWA", "limit": 2 }), &mut many);
+        assert_eq!(many["count"], json!(2));
+        assert_eq!(many["messages"].as_array().map(|m| m.iter().map(|x| x["message_id"].as_i64().unwrap_or(0)).collect::<Vec<_>>()), Some(vec![2, 4]));
         assert!(only.offers("get_message") && !only.offers("find_contacts") && !only.offers("calendar_events") && !only.offers("list_drafts"));
     }
 

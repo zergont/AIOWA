@@ -9,13 +9,17 @@
    *
    * Подписи шагов составил код AIOWA, ответ модели — текст (`Markdown.svelte`, без HTML). Какая
    * модель работает, написано в шапке всегда.
+   *
+   * Запись агента в память стоит в ленте своей строкой: что запомнил, откуда, «Отменить». Сами
+   * заметки — в разделе «Память» (`AgentMemory.svelte`).
    */
   import { onMount, tick, untrack } from "svelte";
   import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
-  import { api, errorMessage, fullDate, listDate, onAgentEvent, onAgentSettingsChanged, type AgentConversation, type AgentConversationView, type AgentEvent, type AgentStatus, type AgentStep, type AgentTarget, type AiPlace } from "../api";
-  import { duration, endText, lettersOf, LETTER_KIND, markOrigin, markText, sourceTargets, stepSize, targetText, turnsOf, hintKey } from "../agent";
+  import { api, errorMessage, fullDate, listDate, onAgentEvent, onAgentMemoryChanged, onAgentSettingsChanged, type AgentMemoryChange, type AgentConversation, type AgentConversationView, type AgentEvent, type AgentStatus, type AgentStep, type AgentTarget, type AiPlace } from "../api";
+  import { duration, endText, lettersOf, LETTER_KIND, markOrigin, markText, memoryOf, memorySource, memoryTitle, sourceTargets, stepSize, targetText, turnsOf, hintKey } from "../agent";
   import { ICON } from "../actions";
   import { preventBrowserKeys } from "../hotkeys";
+  import AgentMemory from "./AgentMemory.svelte";
   import ConfirmPopover from "./ConfirmPopover.svelte";
   import Markdown from "./Markdown.svelte";
   import WindowTitleBar from "./WindowTitleBar.svelte";
@@ -39,7 +43,9 @@
   /** Открытый разговор; `null` — новый, ещё не начатый. */
   let currentId = $state<number | null>(null);
   let view = $state<AgentConversationView | null>(null);
-  let section = $state<"chat" | "instructions">("chat");
+  let section = $state<"chat" | "instructions" | "memory">("chat");
+  /** Заметка, которую раздел «Память» откроет первой: по «Открыть» из ленты. */
+  let wantedNote = $state<number | null>(null);
   let input = $state("");
   let sending = $state(false);
   let error = $state<string | null>(null);
@@ -75,7 +81,7 @@
     turns.forEach((t, n) => lettersOf(t.steps).forEach((l) => (last[l.draft_id] = n)));
     return last;
   });
-  const title = $derived(section === "instructions" ? "Агент — инструкции" : conversation ? `Агент — ${conversation.title}` : "Агент");
+  const title = $derived(section === "instructions" ? "Агент — инструкции" : section === "memory" ? "Агент — память" : conversation ? `Агент — ${conversation.title}` : "Агент");
   const canAsk = $derived(!!status?.ready && !running && !sending);
   /** Вызовы инструментов, которые сейчас выполняются: модель в это время ждёт их итогов. */
   const pendingSteps = $derived(running ? (turns.at(-1)?.steps.filter((s) => s.state === "pending").length ?? 0) : 0);
@@ -332,6 +338,24 @@
   }
   const STATE_WORD: Record<AgentStep["state"], string> = { pending: "идёт", ok: "готово", error: "отказ", rejected: "отклонён", skipped: "не выполнен" };
 
+  // --- память ---------------------------------------------------------------------------------
+
+  function openMemory(note: number | null = null) {
+    wantedNote = note;
+    section = "memory";
+  }
+
+  /** Отменить запись агента: заметка возвращается к тому, что было до неё. */
+  async function undoMemory(m: AgentMemoryChange) {
+    try {
+      await api.agentMemoryUndo(m.note_id, m.version);
+      error = null;
+    } catch (e) {
+      error = errorMessage(e);
+    }
+    await reload();
+  }
+
   // --- инструкции -----------------------------------------------------------------------------
 
   async function openInstructions() {
@@ -365,9 +389,14 @@
     });
     const offEvent = onAgentEvent(onEvent);
     const offSettings = onAgentSettingsChanged(() => void refreshStatus());
+    // Заметку поправили или убрали в разделе «Память»: у строк «Запомнил» меняется «Отменить».
+    const offMemory = onAgentMemoryChanged(() => {
+      if (section === "chat" && currentId != null) reloadSoon();
+    });
     return () => {
       void offEvent.then((f) => f());
       void offSettings.then((f) => f());
+      void offMemory.then((f) => f());
       if (reloadTimer) clearTimeout(reloadTimer);
     };
   });
@@ -395,13 +424,18 @@
           <p class="caption side-empty">{listError ?? "Разговоров пока нет."}</p>
         {/each}
       </div>
-      <button class="section-btn" class:active={section === "instructions"} onclick={() => void openInstructions()}>Инструкции</button>
+      <div class="sections">
+        <button class="section-btn" class:active={section === "memory"} onclick={() => openMemory()}>Память</button>
+        <button class="section-btn" class:active={section === "instructions"} onclick={() => void openInstructions()}>Инструкции</button>
+      </div>
     </nav>
 
     <main class="main">
       <header class="head">
         {#if section === "instructions"}
           <span class="head-title">Инструкции агенту</span>
+        {:else if section === "memory"}
+          <span class="head-title">Память агента</span>
         {:else if conversation && renaming != null}
           <!-- svelte-ignore a11y_autofocus -->
           <input class="rename" bind:value={renaming} autofocus maxlength="80" aria-label="Название разговора" onblur={() => void rename()} onkeydown={(e) => (e.key === "Enter" ? void rename() : e.key === "Escape" ? (renaming = null) : null)} />
@@ -431,6 +465,8 @@
             <span class="caption">{instructionsNote ?? `${instructions.length} из 8000 знаков`}</span>
           </div>
         </section>
+      {:else if section === "memory"}
+        <AgentMemory wanted={wantedNote} />
       {:else}
         <div class="feed" bind:this={scroller} onscroll={onScroll}>
           {#if currentId == null}
@@ -484,6 +520,31 @@
                 {/if}
               </section>
             {/if}
+
+            {#each memoryOf(turn.steps) as m (m.call_id)}
+              {@const noteNow = view?.notes[m.change.note_id]}
+              {@const undone = !!noteNow?.undone.includes(m.change.version)}
+              {@const gone = !noteNow || noteNow.deleted}
+              {@const fresh = !gone && noteNow.version === m.change.version}
+              {@const letter = m.change.source.message_id != null ? view?.hints[`message:${m.change.source.message_id}`] : null}
+              <section class="memo" class:old={!fresh} aria-label="Запись в память">
+                <div class="memo-text">
+                  <span class="memo-title">{memoryTitle(m.change)}</span>
+                  <span class="caption">{memorySource(m.change.source, letter)}</span>
+                </div>
+                <span class="grow"></span>
+                {#if undone}
+                  <span class="caption">Запись отменена</span>
+                  {#if !gone}<button class="link" onclick={() => openMemory(m.change.note_id)}>Открыть</button>{/if}
+                {:else if gone}
+                  <span class="caption">Заметку потом убрали</span>
+                {:else}
+                  {#if !fresh}<span class="caption">Потом заметку изменили</span>{/if}
+                  <button class="link" onclick={() => openMemory(m.change.note_id)}>Открыть</button>
+                  {#if fresh}<button class="btn" title="Вернуть заметку к тому, что было до этой записи" onclick={() => void undoMemory(m.change)}>Отменить</button>{/if}
+                {/if}
+              </section>
+            {/each}
 
             {#each letters as l (l.draft_id)}
               {@const state = view?.drafts[l.draft_id] ?? "gone"}
@@ -663,10 +724,15 @@
   .conv.active {
     background: var(--bg-selected);
   }
-  .section-btn {
-    border-top: 1px solid var(--stroke-1);
-    border-radius: 0 0 var(--radius-control) var(--radius-control);
+  .sections {
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
     padding-top: var(--space-1);
+    border-top: 1px solid var(--stroke-1);
+  }
+  .section-btn {
     color: var(--fg-2);
   }
   .list {
@@ -938,6 +1004,32 @@
   }
   .letter.marked {
     border-left-color: var(--warning);
+  }
+  /* Запись в память: строка с источником и отменой. */
+  .memo {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    max-width: 860px;
+    padding: var(--space-2) var(--space-3);
+    border: 1px solid var(--stroke-2);
+    border-left: 3px solid var(--accent);
+    border-radius: var(--radius-card);
+    background: var(--bg-layer);
+  }
+  .memo.old {
+    border-left-color: var(--stroke-2);
+  }
+  .memo-text {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .memo-title {
+    font-weight: 600;
   }
   .letter.old {
     border-left-color: var(--stroke-2);

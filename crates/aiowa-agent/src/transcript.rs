@@ -8,6 +8,7 @@
 use crate::db::{Db, DbResult, JournalRow};
 use crate::guard::Mark;
 use crate::labels;
+use crate::memory::MemoryChange;
 use aiowa_ai::turn::{Part, TurnMessage};
 use serde::Serialize;
 use serde_json::Value;
@@ -52,6 +53,8 @@ pub struct Step {
     pub images: Option<i64>,
     pub ms: Option<u64>,
     pub draft: Option<DraftNote>,
+    /// Запись в память, сделанная шагом: какая заметка и какая версия получилась.
+    pub memory: Option<MemoryChange>,
     /// Письмо, беседа или вложение, которое читает шаг.
     pub target: Option<labels::Target>,
 }
@@ -106,7 +109,7 @@ pub fn build(db: &Db, conversation: i64) -> DbResult<Vec<Item>> {
         }
     }
     let by_result = |kind: &str| -> HashMap<i64, &JournalRow> { turns.iter().flatten().filter(|r| r.kind == kind).filter_map(|r| Some((r.data.get("result_id")?.as_i64()?, r))).collect() };
-    let (calls, drafts) = (by_result("tool_call"), by_result("draft"));
+    let (calls, drafts, memory) = (by_result("tool_call"), by_result("draft"), by_result("memory"));
 
     let mut items: Vec<Item> = Vec::new();
     // Где в ленте лежит вызов: номер сообщения модели и место шага в нём.
@@ -134,7 +137,7 @@ pub fn build(db: &Db, conversation: i64) -> DbResult<Vec<Item>> {
                     .iter()
                     .map(|c| {
                         let args = c.args().unwrap_or_default();
-                        Step { call_id: c.id.clone(), tool: c.name.clone(), label: labels::label(&c.name, &args), state: "pending", note: None, chars: None, images: None, ms: None, draft: None, target: labels::target(&c.name, &args) }
+                        Step { call_id: c.id.clone(), tool: c.name.clone(), label: labels::label(&c.name, &args), state: "pending", note: None, chars: None, images: None, ms: None, draft: None, memory: None, target: labels::target(&c.name, &args) }
                     })
                     .collect();
                 bodies = a.calls.iter().map(|c| c.args().ok().and_then(|args| args.get("body").and_then(Value::as_str).map(str::to_string))).collect();
@@ -154,6 +157,7 @@ pub fn build(db: &Db, conversation: i64) -> DbResult<Vec<Item>> {
                         step.chars = Some(brief.chars);
                         step.images = Some(brief.images);
                         step.ms = calls.get(&id).and_then(|row| row.data.get("ms").and_then(Value::as_u64));
+                        step.memory = memory.get(&id).and_then(|row| serde_json::from_value(row.data.clone()).ok());
                         step.draft = drafts.get(&id).map(|row| DraftNote {
                             draft_id: row.data.get("draft_id").and_then(Value::as_str).unwrap_or_default().to_string(),
                             tool: brief.tool.clone(),

@@ -43,6 +43,24 @@ pub fn label(tool: &str, args: &Map<String, Value>) -> String {
         "update_draft" => "Правлю подготовленное письмо".into(),
         "list_drafts" => "Смотрю подготовленные письма".into(),
         "read_result" => "Дочитываю результат".into(),
+        "memory_list" => "Смотрю память".into(),
+        "memory_search" => match text(args, "query") {
+            Some(q) => format!("Ищу в памяти: {}", short(q, 60)),
+            None => "Ищу в памяти".into(),
+        },
+        "memory_read" | "memory_write" | "memory_append" | "memory_replace" => {
+            let what = match tool {
+                "memory_read" => "Читаю заметку",
+                "memory_write" => "Записываю в память",
+                "memory_append" => "Дополняю заметку",
+                _ => "Правлю заметку",
+            };
+            match text(args, "name") {
+                Some(name) if tool == "memory_write" => format!("{what}: «{}»", short(name, 60)),
+                Some(name) => format!("{what} «{}»", short(name, 60)),
+                None => what.into(),
+            }
+        }
         other => format!("Вызываю {other}"),
     }
 }
@@ -82,6 +100,12 @@ mod tests {
         assert_eq!(label("get_attachment_pages", &args(json!({ "attachment_id": 5, "pages": "2-4" }))), "Смотрю вложение, стр. 2-4");
         assert_eq!(label("calendar_events", &args(json!({ "from": "2026-12-08", "to": "2026-12-09" }))), "Смотрю календарь: 2026-12-08 — 2026-12-09");
         assert_eq!(label("delete_message", &args(json!({}))), "Вызываю delete_message");
+        assert_eq!(label("memory_search", &args(json!({ "query": "кто такой Иванов" }))), "Ищу в памяти: кто такой Иванов");
+        assert_eq!(label("memory_read", &args(json!({ "name": " Люди и роли " }))), "Читаю заметку «Люди и роли»");
+        assert_eq!(label("memory_write", &args(json!({ "name": "Сокращения", "body": "ПТО" }))), "Записываю в память: «Сокращения»");
+        assert_eq!(label("memory_append", &args(json!({ "name": "Сокращения" }))), "Дополняю заметку «Сокращения»");
+        assert_eq!(label("memory_replace", &args(json!({}))), "Правлю заметку");
+        assert_eq!(label("memory_list", &args(json!({}))), "Смотрю память");
         let long = label("search_mail", &args(json!({ "query": "я".repeat(200) })));
         assert_eq!(long.chars().count(), "Ищу письма: ".chars().count() + 81);
     }

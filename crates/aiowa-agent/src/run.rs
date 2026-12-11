@@ -4,6 +4,7 @@
 use crate::context::{self, Context, Entry, ResultRef};
 use crate::db::{ConversationState, Db};
 use crate::guard::{self, DraftCheck};
+use crate::memory::{self, MemoryChange, NoteKind};
 use crate::{labels, prompt, schema, untrusted, AgentConfig, AgentError, Event, Level, Model, Observer, ToolDef, ToolReply, Tools, TurnEnd, TurnReport};
 use aiowa_ai::turn::{AssistantMessage, Part, ToolCall, ToolResult, ToolSpec, TurnDelta, TurnMessage, TurnOutcome, TurnRequest, TurnStop};
 use aiowa_ai::{AiError, Cancel};
@@ -53,8 +54,12 @@ pub struct Agent {
 
 impl Agent {
     pub fn new(model: Arc<dyn Model>, tools: Arc<dyn Tools>, observer: Arc<dyn Observer>, db: Arc<Db>, cfg: AgentConfig) -> Self {
-        let mut defs: Vec<ToolDef> = tools.defs().into_iter().filter(|d| d.name != READ_RESULT).collect();
+        // Свои инструменты агента чужим набором не подменяются.
+        let mut defs: Vec<ToolDef> = tools.defs().into_iter().filter(|d| d.name != READ_RESULT && !memory::is_tool(&d.name)).collect();
         defs.push(read_result_def());
+        if cfg.memory {
+            defs.extend(memory::defs());
+        }
         Self { model, tools, observer, db, cfg, defs, clock: Arc::new(prompt::clock) }
     }
 
@@ -110,7 +115,9 @@ impl Agent {
 
     async fn ask_locked(&self, conversation: i64, text: &str, cancel: &Cancel, report: &mut TurnReport) -> Result<(), AgentError> {
         let started = Instant::now();
-        let system = prompt::system(&self.cfg.instructions);
+        // Оглавление памяти читается один раз: начало запроса не меняется до конца хода.
+        let index = if self.cfg.memory { Some(memory::index(&self.db.notes()?)) } else { None };
+        let system = prompt::system(&self.cfg.instructions, index.as_deref());
         let specs = self.specs();
         let fixed_chars = system.chars().count() + specs.iter().map(|s| s.name.len() + s.description.chars().count() + s.schema.to_string().chars().count()).sum::<usize>();
         let mut ctx = Context::load(fixed_chars, self.db.messages(conversation)?, &self.db, conversation)?;
@@ -209,7 +216,7 @@ impl Agent {
                 conversation,
                 "model_call",
                 json!({
-                    "step": step, "model": outcome.model.clone().unwrap_or_else(|| self.model.name()), "prompt_version": prompt::VERSION,
+                    "step": step, "model": outcome.model.clone().unwrap_or_else(|| self.model.name()), "prompt_version": prompt::VERSION, "memory": self.cfg.memory,
                     "input_tokens": outcome.input_tokens, "cached_tokens": outcome.cached_tokens, "output_tokens": outcome.output_tokens, "reasoning_tokens": outcome.reasoning_tokens,
                     "stop": format!("{:?}", outcome.stop), "calls": outcome.message.calls.len(), "ms": ms, "reasoning": outcome.message.reasoning,
                 }),
@@ -322,6 +329,8 @@ impl Agent {
 
         // Выполнение: подряд идущие вызовы чтения — одновременно, пишущие — по одному.
         let mut replies: Vec<Option<(ToolReply, u64)>> = (0..calls.len()).map(|_| None).collect();
+        // Что вызов сделал с памятью: запись и отказ по правилу источника.
+        let mut remembered: Vec<(Option<MemoryChange>, Option<String>)> = (0..calls.len()).map(|_| (None, None)).collect();
         let mut i = 0;
         while i < calls.len() {
             let Checked::Ready { def, .. } = &checked[i] else {
@@ -346,6 +355,13 @@ impl Agent {
             let mut set = tokio::task::JoinSet::new();
             for &n in &batch {
                 let Checked::Ready { args, .. } = &checked[n] else { continue };
+                if memory::is_tool(&calls[n].name) {
+                    let t = Instant::now();
+                    let done = memory::call(&memory::Asked { db: &self.db, conversation, user_text: &user_text(ctx) }, &calls[n].name, args);
+                    remembered[n] = (done.change, done.guard);
+                    replies[n] = Some((done.reply, t.elapsed().as_millis() as u64));
+                    continue;
+                }
                 let (name, args) = (calls[n].name.clone(), Value::Object(args.clone()));
                 if name == READ_RESULT {
                     let t = Instant::now();
@@ -408,7 +424,8 @@ impl Agent {
                 continue;
             };
             report.tool_calls += 1;
-            let ToolReply { text, images, is_error, outcome, note } = reply;
+            let ToolReply { text, images, is_error, outcome, note, trusted, source } = reply;
+            let source = if source.is_empty() { "mail" } else { source };
             let mut trailer = note;
             let mut draft_check: Option<DraftCheck> = None;
             // Картинки: предел на шаг (ФТ-4.3, 4.4).
@@ -429,7 +446,7 @@ impl Agent {
             // Письмо агента: пометки адресатов и вложений.
             if !is_error && matches!(call.name.as_str(), "create_draft" | "update_draft") {
                 let checked = match serde_json::from_str::<Value>(&text) {
-                    Ok(json) => guard::check_draft(self.tools.as_ref(), &self.db, conversation, &call.name, &args, &json, &user_text(ctx)).await?,
+                    Ok(json) => guard::check_draft(self.tools.as_ref(), &self.db, conversation, &call.name, &args, &json, &self.owner_words(ctx)).await?,
                     Err(_) => None,
                 };
                 match checked {
@@ -454,21 +471,39 @@ impl Agent {
                 self.note_draft(conversation, step, &call.name, result_id, &check);
                 report.drafts.push(check);
             }
-            let mut shown = if is_error && call.name == READ_RESULT {
-                // Отказ своего инструмента написан этим кодом.
+            // Память: запись — в журнал (по ней окно показывает строку с «Отменить»), отказ по
+            // правилу источника — как сработавшая защита.
+            let (change, denied) = std::mem::take(&mut remembered[n]);
+            if let Some(why) = denied {
+                self.journal(conversation, "guard", json!({ "step": step, "why": "memory_source", "tool": call.name, "text": why }));
+                self.emit(Event::Guard(format!("Запись в память не сделана: {why}")));
+            }
+            if let Some(change) = change {
+                let mut data = serde_json::to_value(&change).unwrap_or_default();
+                if let Some(map) = data.as_object_mut() {
+                    map.insert("step".into(), json!(step));
+                    map.insert("tool".into(), json!(call.name));
+                    map.insert("result_id".into(), json!(result_id));
+                }
+                self.journal(conversation, "memory", data);
+                info!(conversation, note = change.note_id, version = change.version, op = %change.op, "агент: запись в память");
+                self.emit(Event::Memory(change));
+            }
+            let mut shown = if trusted {
+                // Текст написан программой (отказ своего инструмента) или владельцем (его заметка).
                 text
             } else if is_error {
                 // В тексте отказа инструмента почты могут оказаться чужие слова (имя файла, ответ
                 // сервера), поэтому он тоже данные.
-                format!("[AIOWA] Инструмент ответил отказом:\n{}", untrusted::wrap("mail", result_id, &text))
+                format!("[AIOWA] Инструмент ответил отказом:\n{}", untrusted::wrap(source, result_id, &text))
             } else {
                 match context::fit(&text, ctx.chars_of_tokens(self.cfg.big_result_tokens)) {
                     Some((head, total)) => {
                         let read = head.chars().count();
                         trailer.push_str(&format!("\n[AIOWA] Результат длиннее предела: показано {read} из {total} символов. Продолжение — read_result с result_id={result_id} и offset={read}."));
-                        untrusted::wrap("mail", result_id, &head)
+                        untrusted::wrap(source, result_id, &head)
                     }
-                    None => untrusted::wrap("mail", result_id, &text),
+                    None => untrusted::wrap(source, result_id, &text),
                 }
             };
             shown.push_str(&trailer);
@@ -491,20 +526,40 @@ impl Agent {
         self.emit(Event::Draft(check.clone()));
     }
 
+    /// Слова владельца для проверки письма: всё, что он написал в разговоре, и его заметки в
+    /// памяти. Адрес из заметки со слов владельца назвал он сам — новым он не считается; адрес из
+    /// заметки по письмам остаётся чужим.
+    fn owner_words(&self, ctx: &Context) -> String {
+        let mut text = user_text(ctx);
+        if self.cfg.memory {
+            match self.db.notes() {
+                Ok(notes) => {
+                    for note in notes.iter().filter(|n| n.kind == NoteKind::Owner) {
+                        text.push_str(&format!("{}\n{}\n{}\n", note.name, note.description, note.body));
+                    }
+                }
+                Err(e) => warn!(error = %e, "агент: память не прочитана для проверки письма"),
+            }
+        }
+        text
+    }
+
     /// Свой инструмент `read_result`: часть сохранённого результата этого разговора.
     fn read_result(&self, ctx: &Context, conversation: i64, args: &Value) -> ToolReply {
+        // Отказы этого инструмента пишет код: они идут модели как есть.
+        let refuse = |outcome: &str, text: String| ToolReply { trusted: true, ..ToolReply::error(outcome, text) };
         let id = args.get("result_id").and_then(Value::as_i64).unwrap_or(0);
         let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
         let most = ctx.chars_of_tokens(self.cfg.big_result_tokens) * 3 / 4;
         let max = args.get("max_chars").and_then(Value::as_u64).map_or(most, |n| (n as usize).min(most));
         let stored = match self.db.result_get(conversation, id) {
             Ok(Some(r)) if !r.is_error => r,
-            Ok(_) => return ToolReply::error("not_found", format!("Сохранённого результата {id} в этом разговоре нет.")),
-            Err(e) => return ToolReply::error("error", format!("Не удалось прочитать сохранённый результат: {e}")),
+            Ok(_) => return refuse("not_found", format!("Сохранённого результата {id} в этом разговоре нет.")),
+            Err(e) => return refuse("error", format!("Не удалось прочитать сохранённый результат: {e}")),
         };
         let total = stored.text.chars().count();
         if offset >= total {
-            return ToolReply::error("invalid", format!("В результате {id} всего {total} символов: offset {offset} за его концом."));
+            return refuse("invalid", format!("В результате {id} всего {total} символов: offset {offset} за его концом."));
         }
         let text: String = stored.text.chars().skip(offset).take(max).collect();
         let end = offset + text.chars().count();

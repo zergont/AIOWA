@@ -13,14 +13,19 @@
 //! Настройки — в `sync_state` учётной записи: `agent.enabled`, `agent.drafts`, `agent.profile`
 //! (подключение из вкладки «ИИ»), `agent.effort`. Агент выключен, пока его не включат, и модель
 //! ему назначают явно: какая модель читает почту, решает владелец ящика.
+//!
+//! Память (§ 9, шаг А4) — заметки в базе агента. Раздел «Память» окна читает и правит их командами
+//! `agent_memory_*`: правка владельца — такая же новая версия, как запись агента, и с той же
+//! проверкой «заметку тем временем не изменили».
 
 use crate::agent::{effort, MailTools, DRAFTS_KEY, ENABLED_KEY, INSTRUCTIONS_KEY};
 use crate::ai::{key_get, AiConfig, AiState};
 use crate::mcp::Core;
 use crate::sync::SyncState;
 use crate::{err, AppState, CmdResult};
+use aiowa_agent::memory::{self, Draft, Imported, Refusal};
 use aiowa_agent::transcript::{self, Item};
-use aiowa_agent::{Agent, AgentConfig, ConversationRow, Db, Event, GatewayModel, Observer, TurnEnd};
+use aiowa_agent::{Agent, AgentConfig, ConversationRow, Db, Event, GatewayModel, Note, NoteKind, Observer, TurnEnd};
 use aiowa_ai::{Cancel, Effort, Gateway, Place, PrivacyMode, Profile};
 use aiowa_core::AccountId;
 use aiowa_store::Store;
@@ -40,6 +45,10 @@ const EVENT: &str = "agent-event";
 /// Настройки агента изменились: главное окно показывает или прячет кнопку, окно «Агент» — строку
 /// о модели.
 const SETTINGS_EVENT: &str = "agent-settings-changed";
+/// Память изменилась: окно «Агент» перечитывает список заметок и строки «Запомнил» в ленте.
+const MEMORY_EVENT: &str = "agent-memory-changed";
+/// Папка, куда память выгружали в прошлый раз.
+const MEMORY_DIR_KEY: &str = "agent.memory_dir";
 /// Начало имени окна «Агент» (`child_windows.rs`).
 pub(crate) const WINDOW_PREFIX: &str = "agent-";
 /// Предел длины просьбы и инструкций, символов.
@@ -317,8 +326,26 @@ pub(crate) struct ConversationView {
     hints: HashMap<String, Hint>,
     /// Письмо → `waiting`, `opened` или `gone`.
     drafts: HashMap<String, &'static str>,
+    /// Заметки, в которые писали шаги разговора: какая у них версия сейчас. Запись агента можно
+    /// отменить, пока её версия — последняя.
+    notes: HashMap<i64, NoteState>,
     /// Ход этого разговора идёт в этой программе: его можно остановить.
     stoppable: bool,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+struct NoteState {
+    name: String,
+    version: i64,
+    deleted: bool,
+    /// Версии, записи которых владелец отменил.
+    undone: Vec<i64>,
+}
+
+fn note_state(db: &Db, id: i64) -> CmdResult<Option<NoteState>> {
+    let Some(note) = db.note(id).map_err(err)? else { return Ok(None) };
+    let undone = db.note_versions(id).map_err(err)?.iter().filter(|v| v.op == "undo").filter_map(|v| v.source.get("undone").and_then(Value::as_i64)).collect();
+    Ok(Some(NoteState { name: note.name, version: note.version, deleted: note.deleted, undone }))
 }
 
 #[tauri::command(async)]
@@ -332,7 +359,7 @@ pub(crate) fn agent_conversation(id: i64, state: State<'_, AppState>, service: S
     db.recover().map_err(err)?;
     let row = db.conversation(id).map_err(err)?.ok_or_else(|| "Разговора больше нет".to_string())?;
     let items = transcript::build(&db, id).map_err(err)?;
-    let (mut hints, mut drafts) = (HashMap::new(), HashMap::new());
+    let (mut hints, mut drafts, mut notes) = (HashMap::new(), HashMap::new(), HashMap::new());
     for step in items.iter().flat_map(|i| if let Item::Assistant { steps, .. } = i { steps.as_slice() } else { &[] }) {
         if let Some(t) = step.target {
             let key = format!("{}:{}", t.kind, t.id);
@@ -345,8 +372,24 @@ pub(crate) fn agent_conversation(id: i64, state: State<'_, AppState>, service: S
         if let Some(d) = &step.draft {
             drafts.entry(d.draft_id.clone()).or_insert_with(|| draft_state(&state.store, &d.draft_id));
         }
+        if let Some(m) = &step.memory {
+            if !notes.contains_key(&m.note_id)
+                && let Some(now) = note_state(&db, m.note_id)?
+            {
+                notes.insert(m.note_id, now);
+            }
+            // Письмо, названное источником записи: по подписи строка «Запомнил» говорит, откуда сведения.
+            if let Some(message) = m.source.get("message_id").and_then(Value::as_i64) {
+                let key = format!("message:{message}");
+                if !hints.contains_key(&key)
+                    && let Some(h) = hint(&state.store, state.account, "message", message)
+                {
+                    hints.insert(key, h);
+                }
+            }
+        }
     }
-    Ok(ConversationView { conversation: conversation_dto(row), items, hints, drafts, stoppable: service.running(id) })
+    Ok(ConversationView { conversation: conversation_dto(row), items, hints, drafts, notes, stoppable: service.running(id) })
 }
 
 #[tauri::command(async)]
@@ -399,7 +442,7 @@ fn happened(event: Event) -> Happened {
         Event::Text(text) => Happened::Text { text },
         Event::Reasoning(text) => Happened::Reasoning { text },
         Event::Usage { step, input_tokens, output_tokens, ms, .. } => Happened::Usage { step, input_tokens, output_tokens, ms },
-        Event::Step { .. } | Event::StepDone { .. } | Event::Draft(_) => Happened::Changed,
+        Event::Step { .. } | Event::StepDone { .. } | Event::Draft(_) | Event::Memory(_) => Happened::Changed,
         Event::Guard(text) => Happened::Guard { text },
         Event::Compressed(c) => Happened::Notice { text: format!("Разговор длинный: старые результаты свёрнуты ({} → {} тыс. токенов)", c.before_tokens / 1000, c.after_tokens / 1000) },
         Event::Notice(text) => Happened::Notice { text },
@@ -423,6 +466,9 @@ impl Observer for ToWindow {
         // Письмо готово: полоса «Черновик от агента» главного окна узнаёт сразу, а не через опрос.
         if matches!(event, Event::Draft(_)) {
             let _ = self.app.emit_to("main", "local-drafts-changed", ());
+        }
+        if matches!(event, Event::Memory(_)) {
+            memory_changed(&self.app);
         }
         emit(&self.app, self.conversation, happened(event));
     }
@@ -535,6 +581,191 @@ pub(crate) fn agent_instructions_set(text: String, state: State<'_, AppState>, s
     Ok(())
 }
 
+// --- память ------------------------------------------------------------------------------------
+
+fn memory_changed(app: &AppHandle) {
+    for label in app.webview_windows().into_keys().filter(|l| l.starts_with(WINDOW_PREFIX)) {
+        let _ = app.emit_to(label.as_str(), MEMORY_EVENT, ());
+    }
+}
+
+/// Заметка в списке раздела «Память».
+#[derive(Debug, Serialize)]
+pub(crate) struct NoteBriefDto {
+    id: i64,
+    name: String,
+    description: String,
+    /// `owner` — со слов владельца, `mail` — по письмам.
+    kind: NoteKind,
+    version: i64,
+    updated_ms: i64,
+    chars: usize,
+}
+
+/// Версия заметки с подписью к письму-источнику.
+#[derive(Debug, Serialize)]
+struct VersionDto {
+    #[serde(flatten)]
+    version: aiowa_agent::NoteVersion,
+    /// Письмо, названное источником записи, если оно ещё есть в базе.
+    letter: Option<Hint>,
+}
+
+/// Заметка целиком и её история, свежие версии первыми.
+#[derive(Debug, Serialize)]
+pub(crate) struct NoteView {
+    note: Note,
+    versions: Vec<VersionDto>,
+}
+
+/// Что владелец записал в форме заметки.
+#[derive(Debug, Deserialize)]
+pub(crate) struct NoteForm {
+    /// Без номера — новая заметка.
+    id: Option<i64>,
+    name: String,
+    #[serde(default)]
+    description: String,
+    body: String,
+    kind: NoteKind,
+    /// Версия, которую владелец правил: если заметку тем временем изменил агент, правка не
+    /// записывается.
+    base_version: Option<i64>,
+}
+
+fn refused(refusal: Refusal) -> String {
+    let text = refusal.text();
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => text,
+    }
+}
+
+/// Правка памяти владельцем: строка журнала агента и событие окнам.
+fn owner_changed(app: &AppHandle, db: &Db, op: &str, note: &Note) {
+    if let Err(e) = db.journal_add(None, "memory_owner", &json!({ "op": op, "note_id": note.id, "version": note.version, "kind": note.kind })) {
+        warn!(error = %e, "журнал агента: правка памяти не записана");
+    }
+    info!(note = note.id, version = note.version, op, "память агента: правка владельца");
+    memory_changed(app);
+}
+
+#[tauri::command(async)]
+pub(crate) fn agent_memory_list(state: State<'_, AppState>, service: State<'_, Arc<AgentService>>) -> CmdResult<Vec<NoteBriefDto>> {
+    let notes = service.db(&state)?.notes().map_err(err)?;
+    Ok(notes.into_iter().map(|n| NoteBriefDto { id: n.id, chars: n.body.chars().count(), name: n.name, description: n.description, kind: n.kind, version: n.version, updated_ms: n.updated_ms }).collect())
+}
+
+#[tauri::command(async)]
+pub(crate) fn agent_memory_note(id: i64, state: State<'_, AppState>, service: State<'_, Arc<AgentService>>) -> CmdResult<NoteView> {
+    let db = service.db(&state)?;
+    let note = db.note(id).map_err(err)?.ok_or_else(|| "Заметки больше нет".to_string())?;
+    let versions = db
+        .note_versions(id)
+        .map_err(err)?
+        .into_iter()
+        .map(|version| {
+            let letter = version.source.get("message_id").and_then(Value::as_i64).and_then(|message| hint(&state.store, state.account, "message", message));
+            VersionDto { version, letter }
+        })
+        .collect();
+    Ok(NoteView { note, versions })
+}
+
+/// Сохранить заметку из формы: новую или правку существующей.
+#[tauri::command(async)]
+pub(crate) fn agent_memory_save(form: NoteForm, app: AppHandle, state: State<'_, AppState>, service: State<'_, Arc<AgentService>>) -> CmdResult<Note> {
+    let db = service.db(&state)?;
+    let draft = Draft { name: form.name, description: form.description, body: form.body, kind: form.kind, deleted: false };
+    let note = memory::owner_save(&db, form.id, draft, form.base_version).map_err(err)?.map_err(refused)?;
+    owner_changed(&app, &db, "edit", &note);
+    Ok(note)
+}
+
+/// Убрать заметку из памяти. История версий остаётся в базе.
+#[tauri::command(async)]
+pub(crate) fn agent_memory_delete(id: i64, app: AppHandle, state: State<'_, AppState>, service: State<'_, Arc<AgentService>>) -> CmdResult<()> {
+    let db = service.db(&state)?;
+    let note = memory::owner_delete(&db, id).map_err(err)?.map_err(refused)?;
+    owner_changed(&app, &db, "delete", &note);
+    Ok(())
+}
+
+/// Вернуть прежнюю версию заметки: её текст становится новой версией.
+#[tauri::command(async)]
+pub(crate) fn agent_memory_restore(id: i64, version: i64, app: AppHandle, state: State<'_, AppState>, service: State<'_, Arc<AgentService>>) -> CmdResult<Note> {
+    let db = service.db(&state)?;
+    let note = memory::owner_restore(&db, id, version).map_err(err)?.map_err(refused)?;
+    owner_changed(&app, &db, "restore", &note);
+    Ok(note)
+}
+
+/// Отменить запись агента (строка «Запомнил» в ленте): заметка возвращается к тому, что было до
+/// неё. Работает, пока версия записи — последняя.
+#[tauri::command(async)]
+pub(crate) fn agent_memory_undo(id: i64, version: i64, app: AppHandle, state: State<'_, AppState>, service: State<'_, Arc<AgentService>>) -> CmdResult<()> {
+    let db = service.db(&state)?;
+    let note = memory::undo(&db, id, version).map_err(err)?.map_err(|refusal| match refusal {
+        Refusal::Conflict(_) => "Заметку с тех пор изменили: отменить эту запись уже нельзя. Прежние версии — в разделе «Память»".to_string(),
+        other => refused(other),
+    })?;
+    owner_changed(&app, &db, "undo", &note);
+    Ok(())
+}
+
+/// Папка для выгрузки или загрузки: названная или выбранная в системном диалоге. `None` — отмена.
+async fn memory_dir(dir: Option<String>, title: &str, app: &AppHandle, state: &AppState) -> Option<std::path::PathBuf> {
+    if let Some(dir) = dir.map(|d| d.trim().to_string()).filter(|d| !d.is_empty()) {
+        return Some(dir.into());
+    }
+    let mut dialog = rfd::AsyncFileDialog::new().set_title(title);
+    if let Some(last) = state.store.get_state(state.account, MEMORY_DIR_KEY).ok().flatten().filter(|d| std::path::Path::new(d).is_dir()) {
+        dialog = dialog.set_directory(last);
+    }
+    if let Some(window) = app.webview_windows().into_iter().find(|(label, _)| label.starts_with(WINDOW_PREFIX)).map(|(_, w)| w) {
+        dialog = dialog.set_parent(&window);
+    }
+    Some(dialog.pick_folder().await?.path().to_path_buf())
+}
+
+/// Итог выгрузки памяти в файлы.
+#[derive(Debug, Serialize)]
+pub(crate) struct MemoryExportDto {
+    dir: String,
+    files: usize,
+}
+
+/// Выгрузить память в папку файлами `.md`, по одному на заметку. Без `dir` папку выбирает
+/// владелец; отмена выбора — `None`.
+#[tauri::command]
+pub(crate) async fn agent_memory_export(dir: Option<String>, app: AppHandle, state: State<'_, AppState>, service: State<'_, Arc<AgentService>>) -> CmdResult<Option<MemoryExportDto>> {
+    let Some(dir) = memory_dir(dir, "Папка для заметок памяти агента", &app, &state).await else { return Ok(None) };
+    let db = service.db(&state)?;
+    let target = dir.clone();
+    let files = tauri::async_runtime::spawn_blocking(move || memory::export_to(&db, &target)).await.map_err(err)??;
+    let _ = state.store.set_state(state.account, MEMORY_DIR_KEY, Some(&dir.display().to_string()));
+    info!(files, "память агента выгружена в файлы");
+    Ok(Some(MemoryExportDto { dir: dir.display().to_string(), files }))
+}
+
+/// Загрузить заметки из файлов `.md` папки: файл с названием существующей заметки становится её
+/// новой версией. Без `dir` папку выбирает владелец; отмена выбора — `None`.
+#[tauri::command]
+pub(crate) async fn agent_memory_import(dir: Option<String>, app: AppHandle, state: State<'_, AppState>, service: State<'_, Arc<AgentService>>) -> CmdResult<Option<Imported>> {
+    let Some(dir) = memory_dir(dir, "Папка с заметками памяти агента", &app, &state).await else { return Ok(None) };
+    let db = service.db(&state)?;
+    let (source, base) = (dir.clone(), db.clone());
+    let done = tauri::async_runtime::spawn_blocking(move || memory::import_from(&base, &source)).await.map_err(err)??;
+    let _ = state.store.set_state(state.account, MEMORY_DIR_KEY, Some(&dir.display().to_string()));
+    if let Err(e) = db.journal_add(None, "memory_owner", &json!({ "op": "import", "created": done.created, "updated": done.updated, "same": done.same, "skipped": done.skipped.len() })) {
+        warn!(error = %e, "журнал агента: загрузка памяти не записана");
+    }
+    info!(created = done.created, updated = done.updated, same = done.same, skipped = done.skipped.len(), "память агента загружена из файлов");
+    memory_changed(&app);
+    Ok(Some(done))
+}
+
 // --- письма агента: пометки и ответ владельца ---------------------------------------------------
 
 /// Пометки подготовленного письма для полосы «Черновик от агента» и окна письма.
@@ -644,6 +875,18 @@ mod tests {
         let end = AgentEvent { conversation: 3, happened: Happened::TurnEnd { end: "answer", error: None } };
         assert_eq!(serde_json::to_value(end).expect("JSON"), json!({ "conversation": 3, "type": "turn_end", "end": "answer", "error": null }));
         assert_eq!(happened(Event::Text("Счёт".into())), Happened::Text { text: "Счёт".into() });
+        // Запись в память — тоже «лента изменилась»: строку «Запомнил» окно читает из базы.
+        let change = aiowa_agent::MemoryChange { note_id: 1, name: "Правила".into(), version: 2, previous: Some(1), op: "append".into(), kind: NoteKind::Owner, source: json!({ "kind": "owner" }) };
+        assert_eq!(happened(Event::Memory(change)), Happened::Changed);
+    }
+
+    #[test]
+    fn refusal_for_the_owner_is_a_sentence() {
+        assert_eq!(refused(Refusal::Invalid("текст заметки пуст".into())), "Текст заметки пуст");
+        assert_eq!(refused(Refusal::NameTaken("Правила".into())), "Заметка с названием «Правила» уже есть");
+        // Форма окна: вид заметки приходит словом, номера и версии может не быть.
+        let form: NoteForm = serde_json::from_value(json!({ "id": null, "name": "Правила", "body": "Сводки — таблицей.", "kind": "mail", "base_version": null })).expect("форма");
+        assert_eq!((form.id, form.kind, form.description.as_str(), form.base_version), (None, NoteKind::Mail, "", None));
     }
 
     #[test]

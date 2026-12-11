@@ -1470,6 +1470,21 @@ export const api = {
   agentDraftDecision: (draftId: string, decision: AgentDraftDecision, values: string[]) => invoke<void>("agent_draft_decision", { draftId, decision, values }),
   /** Открыть письмо, беседу или вложение, на которое смотрел шаг агента. */
   agentOpenTarget: (kind: AgentTarget["kind"], id: number) => invoke<void>("agent_open_target", { kind, id }),
+  // Память агента (§ 9): заметки с версиями в базе агента.
+  agentMemoryList: () => invoke<AgentNoteBrief[]>("agent_memory_list"),
+  /** Заметка целиком и её история, свежие версии первыми. */
+  agentMemoryNote: (id: number) => invoke<AgentNoteView>("agent_memory_note", { id }),
+  /** Сохранить заметку: без `id` — новая; `base_version` — версия, которую правили. */
+  agentMemorySave: (form: AgentNoteForm) => invoke<AgentNote>("agent_memory_save", { form }),
+  agentMemoryDelete: (id: number) => invoke<void>("agent_memory_delete", { id }),
+  /** Вернуть прежнюю версию: её текст становится новой версией. */
+  agentMemoryRestore: (id: number, version: number) => invoke<AgentNote>("agent_memory_restore", { id, version }),
+  /** Отменить запись агента; работает, пока её версия — последняя. */
+  agentMemoryUndo: (id: number, version: number) => invoke<void>("agent_memory_undo", { id, version }),
+  /** Выгрузить заметки в папку файлами .md; без `dir` папку выбирает владелец, отмена — `null`. */
+  agentMemoryExport: (dir: string | null = null) => invoke<{ dir: string; files: number } | null>("agent_memory_export", { dir }),
+  /** Загрузить заметки из файлов .md папки; отмена выбора — `null`. */
+  agentMemoryImport: (dir: string | null = null) => invoke<AgentMemoryImported | null>("agent_memory_import", { dir }),
 };
 
 // --- агент --------------------------------------------------------------------------------------
@@ -1558,7 +1573,95 @@ export interface AgentStep {
   images: number | null;
   ms: number | null;
   draft: AgentDraftNote | null;
+  /** Запись в память, сделанная шагом. */
+  memory: AgentMemoryChange | null;
   target: AgentTarget | null;
+}
+
+/** `owner` — со слов владельца (агент следует заметке); `mail` — по письмам (для агента это данные). */
+export type AgentNoteKind = "owner" | "mail";
+
+/** Источник версии заметки: слова владельца, письмо, правка в окне или файл. */
+export interface AgentNoteSource {
+  kind?: "owner" | "mail" | "manual" | "import";
+  quote?: string;
+  message_id?: number | null;
+  conversation?: number;
+  restored?: number;
+  undone?: number;
+  file?: string;
+}
+
+export interface AgentMemoryChange {
+  note_id: number;
+  name: string;
+  /** Версия, которая получилась. */
+  version: number;
+  /** Версия до записи; `null` — заметки не было. */
+  previous: number | null;
+  op: "write" | "append" | "replace";
+  kind: AgentNoteKind;
+  source: AgentNoteSource;
+}
+
+export interface AgentNoteBrief {
+  id: number;
+  name: string;
+  description: string;
+  kind: AgentNoteKind;
+  version: number;
+  updated_ms: number;
+  chars: number;
+}
+
+export interface AgentNote {
+  id: number;
+  name: string;
+  description: string;
+  body: string;
+  kind: AgentNoteKind;
+  version: number;
+  created_ms: number;
+  updated_ms: number;
+  deleted: boolean;
+}
+
+export interface AgentNoteVersion {
+  version: number;
+  at_ms: number;
+  author: "agent" | "owner";
+  op: "write" | "append" | "replace" | "edit" | "restore" | "undo" | "delete" | "import";
+  name: string;
+  description: string;
+  body: string;
+  kind: AgentNoteKind;
+  deleted: boolean;
+  source: AgentNoteSource;
+  /** Письмо-источник, если оно ещё есть в базе. */
+  letter: AgentHint | null;
+}
+
+export interface AgentNoteView {
+  note: AgentNote;
+  versions: AgentNoteVersion[];
+}
+
+export interface AgentNoteForm {
+  id: number | null;
+  name: string;
+  description: string;
+  body: string;
+  kind: AgentNoteKind;
+  base_version: number | null;
+}
+
+export interface AgentMemoryImported {
+  created: number;
+  updated: number;
+  /** Файлов, совпавших с заметкой слово в слово. */
+  same: number;
+  /** Файл и причина, по которой он не загружен. */
+  skipped: [string, string][];
 }
 
 export type AgentItem =
@@ -1581,6 +1684,8 @@ export interface AgentConversationView {
   hints: Record<string, AgentHint>;
   /** Письмо → ждёт владельца, открыто им, уже ушло из ждущих. */
   drafts: Record<string, "waiting" | "opened" | "gone">;
+  /** Заметки, в которые писали шаги: какая у них версия сейчас и какие записи агента отменены. */
+  notes: Record<number, { name: string; version: number; deleted: boolean; undone: number[] }>;
   /** Ход идёт в этой программе: его можно остановить. */
   stoppable: boolean;
 }
@@ -1610,6 +1715,11 @@ export type AgentEvent = { conversation: number } & (
 /** События хода агента — окну «Агент». Возвращает функцию отписки. */
 export function onAgentEvent(cb: (e: AgentEvent) => void): Promise<UnlistenFn> {
   return getCurrentWebviewWindow().listen<AgentEvent>("agent-event", (e) => cb(e.payload));
+}
+
+/** Память агента изменилась (запись агента, правка в окне, загрузка из файлов) — окну «Агент». */
+export function onAgentMemoryChanged(cb: () => void): Promise<UnlistenFn> {
+  return getCurrentWebviewWindow().listen<void>("agent-memory-changed", () => cb());
 }
 
 /** Настройки агента изменились (вкладка «ИИ»). Возвращает функцию отписки. */

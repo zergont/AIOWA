@@ -2,7 +2,7 @@
  * Общие слова и разбор для окна «Агент», полосы «Черновик от агента» и окна письма
  * (docs/agent-design.md § 6 и § 12): пометки подготовленного письма, предмет шага, итог хода.
  */
-import type { AgentHint, AgentItem, AgentMark, AgentSource, AgentStep, AgentTarget, AgentTurnEnd, ComposeRecipient } from "./api";
+import type { AgentHint, AgentItem, AgentMark, AgentMemoryChange, AgentNoteKind, AgentNoteSource, AgentNoteVersion, AgentSource, AgentStep, AgentTarget, AgentTurnEnd, ComposeRecipient } from "./api";
 
 /** Что читает вызов инструмента: письмо, беседу или вложение. Тот же разбор, что в `labels.rs`. */
 export function targetOf(tool: string, args: Record<string, unknown> | null | undefined): AgentTarget | null {
@@ -212,6 +212,53 @@ export function lettersOf(steps: AgentStep[]): AgentLetter[] {
     });
   }
   return [...byId.values()];
+}
+
+// --- память ------------------------------------------------------------------------------------
+
+/** Вид заметки словами: чьим голосом она говорит с агентом. */
+export const NOTE_KIND: Record<AgentNoteKind, string> = { owner: "с твоих слов", mail: "по письмам" };
+
+/** Записи в память, сделанные в ходе, по порядку. */
+export function memoryOf(steps: AgentStep[]): { call_id: string; change: AgentMemoryChange }[] {
+  return steps.flatMap((s) => (s.memory ? [{ call_id: s.call_id, change: s.memory }] : []));
+}
+
+/** Текст в кавычках; если в нём свои «ёлочки» — в „лапках“, чтобы кавычки не слипались. */
+const quoted = (text: string) => (/[«»]/.test(text) ? `„${text}“` : `«${text}»`);
+
+/** Что агент сделал с заметкой: «Запомнил: заметка „Люди“», «Дополнил заметку „Люди“». */
+export function memoryTitle(m: AgentMemoryChange): string {
+  if (m.previous == null) return `Запомнил: заметка ${quoted(m.name)}`;
+  return `${m.op === "append" ? "Дополнил заметку" : m.op === "replace" ? "Поправил заметку" : "Переписал заметку"} ${quoted(m.name)}`;
+}
+
+const clip = (text: string, max: number) => (text.length <= max ? text : `${text.slice(0, max)}…`);
+
+/** Откуда запись: слова владельца, письмо, правка в окне, файл. `letter` — подпись письма-источника. */
+export function memorySource(source: AgentNoteSource, letter: AgentHint | null | undefined): string {
+  switch (source.kind) {
+    case "owner":
+      return source.quote ? `с твоих слов: ${quoted(clip(source.quote, 160))}` : "с твоих слов";
+    case "mail":
+      if (letter) return `по письму ${quoted(letter.title.trim() || "(без темы)")}${letter.from ? ` (${letter.from})` : ""}`;
+      return source.message_id != null ? "по письму, которого в базе уже нет" : "не с твоих слов: по прочитанному в разговоре";
+    case "import":
+      return source.file ? `из файла ${source.file}` : "из файла";
+    case "manual":
+      return source.restored != null ? `возвращена версия ${source.restored}` : source.undone != null ? `отменена запись агента (версия ${source.undone})` : "правка в окне";
+    default:
+      return "";
+  }
+}
+
+const VERSION_OP: Record<AgentNoteVersion["op"], string> = { write: "переписал заметку", append: "дополнил заметку", replace: "заменил фрагмент", edit: "поправил заметку", restore: "вернул прежнюю версию", undo: "отменил запись агента", delete: "убрал заметку", import: "загрузил из файла" };
+
+/** Строка истории: кто и что сделал. Первая версия — «завёл заметку». */
+export function versionText(v: AgentNoteVersion): string {
+  const who = v.author === "agent" ? "Агент" : "Ты";
+  if (v.version === 1 && v.op !== "import") return `${who} завёл заметку`;
+  return `${who} ${VERSION_OP[v.op] ?? v.op}`;
 }
 
 /** Длительность словами: «51 с», «2 мин 05 с». */

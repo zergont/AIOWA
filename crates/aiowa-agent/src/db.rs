@@ -1,5 +1,6 @@
 //! База агента `agent.db` (`docs/agent-design.md` § 8): разговоры и сообщения, сохранённые
-//! результаты инструментов, пометки подготовленных писем и журнал.
+//! результаты инструментов, пометки подготовленных писем, журнал и память (заметки с версиями —
+//! работа с ними в модуле `memory`).
 //!
 //! Файл лежит рядом с `mail.db`, но схема своя и почтовую не трогает. В базе — содержимое писем:
 //! требования к файлу те же, что к `mail.db`.
@@ -16,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// Версия схемы `agent.db` (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
@@ -81,6 +82,45 @@ CREATE TRIGGER journal_keep BEFORE DELETE ON journal
 WHEN OLD.at_ms > (CAST(strftime('%s', 'now') AS INTEGER)
     - COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'journal_keep_days'), 365) * 86400) * 1000
 BEGIN SELECT RAISE(ABORT, 'строки журнала агента удаляются только после срока хранения'); END;
+";
+
+/// Схема 2 (шаг А4): память агента. Заметка — документ Markdown; каждое изменение — новая версия,
+/// прежние остаются в `note_versions`.
+const SCHEMA_V2: &str = "
+CREATE TABLE notes(
+    id INTEGER PRIMARY KEY,
+    -- название, как его видит владелец; key — оно же, приведённое для сравнения
+    name TEXT NOT NULL,
+    key TEXT NOT NULL UNIQUE,
+    -- одна строка для оглавления
+    description TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL,
+    -- owner — со слов владельца или его рукой; mail — сведения из писем (модели подаются недоверенными)
+    kind TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    created_ms INTEGER NOT NULL,
+    updated_ms INTEGER NOT NULL,
+    -- убрана: история версий остаётся, запись под тем же названием её возвращает
+    deleted INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE note_versions(
+    note_id INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+    version INTEGER NOT NULL,
+    at_ms INTEGER NOT NULL,
+    -- agent — инструмент агента; owner — правка в окне или загрузка из файла
+    author TEXT NOT NULL,
+    -- write, append, replace, edit, restore, undo, delete, import
+    op TEXT NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL,
+    body TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    deleted INTEGER NOT NULL DEFAULT 0,
+    -- источник записи (JSON): со слов владельца с цитатой, письмо с номером, правка в окне, файл
+    source TEXT NOT NULL DEFAULT '{}',
+    PRIMARY KEY(note_id, version)
+) WITHOUT ROWID;
 ";
 
 #[derive(Debug, thiserror::Error)]
@@ -241,6 +281,19 @@ impl Db {
         if found < 1 {
             conn.execute_batch(&format!("BEGIN;{SCHEMA_V1}PRAGMA user_version = 1;COMMIT;"))?;
         }
+        if found < 2 {
+            // Базу мог успеть обновить сосед (окно и запуск без окна открывают её одновременно).
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            let now: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            let done = if now < 2 { conn.execute_batch(&format!("{SCHEMA_V2}PRAGMA user_version = 2;")) } else { Ok(()) };
+            match done {
+                Ok(()) => conn.execute_batch("COMMIT")?,
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(e.into());
+                }
+            }
+        }
         let db = Self { conn: Mutex::new(conn), locks, held: Arc::new(Mutex::new(HashSet::new())) };
         db.recover()?;
         Ok(db)
@@ -305,8 +358,26 @@ impl Db {
         Ok(Some(guard))
     }
 
-    fn with<T>(&self, f: impl FnOnce(&Connection) -> DbResult<T>) -> DbResult<T> {
+    pub(crate) fn with<T>(&self, f: impl FnOnce(&Connection) -> DbResult<T>) -> DbResult<T> {
         f(&self.conn.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    /// Несколько действий одной пишущей транзакцией: прочитанное в ней не изменит ни другой поток,
+    /// ни соседний процесс, пока она не закончена. Отказ — откат.
+    pub(crate) fn tx<T>(&self, f: impl FnOnce(&Connection) -> DbResult<T>) -> DbResult<T> {
+        self.with(|c| {
+            c.execute_batch("BEGIN IMMEDIATE")?;
+            match f(c) {
+                Ok(v) => {
+                    c.execute_batch("COMMIT")?;
+                    Ok(v)
+                }
+                Err(e) => {
+                    let _ = c.execute_batch("ROLLBACK");
+                    Err(e)
+                }
+            }
+        })
     }
 
     // --- разговоры ---------------------------------------------------------------------------
@@ -464,6 +535,29 @@ impl Db {
         }
     }
 
+    /// Читалось ли письмо в разговоре: есть ли удачный результат инструмента почты, где оно
+    /// названо номером (`"message_id": N` в ответе поиска, письма или беседы). Результаты самой
+    /// памяти не в счёт: заметка не может подтвердить собственный источник.
+    pub fn result_mentions_message(&self, conversation: i64, message_id: i64) -> DbResult<bool> {
+        const KEY: &str = "\"message_id\"";
+        let number = message_id.to_string();
+        self.with(|c| {
+            let mut st = c.prepare("SELECT text FROM results WHERE conversation_id = ?1 AND is_error = 0 AND tool NOT LIKE 'memory_%' AND instr(text, ?2) > 0 ORDER BY id")?;
+            let rows = st.query_map(params![conversation, KEY], |r| r.get::<_, String>(0))?;
+            for text in rows {
+                let text = text?;
+                for (at, _) in text.match_indices(KEY) {
+                    let Some(value) = text[at + KEY.len()..].trim_start().strip_prefix(':') else { continue };
+                    // Номер 12 не должен находиться в номере 123.
+                    if value.trim_start().strip_prefix(number.as_str()).is_some_and(|rest| !rest.starts_with(|ch: char| ch.is_ascii_digit())) {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        })
+    }
+
     /// Удачные вызовы чтения писем, бесед, вложений и событий в разговоре, по порядку: инструмент
     /// и аргументы. Это «что читалось» у подготовленного письма.
     pub fn results_read(&self, conversation: i64) -> DbResult<Vec<(String, String)>> {
@@ -581,6 +675,46 @@ mod tests {
         assert_eq!((found.id, found.tool.as_str(), found.images.len()), (r, "get_message", 1));
         assert_eq!(db.result_find(c, "petrov@example.com").expect("поиск"), None);
         assert_eq!(db.result_get(c + 1, r).expect("чужой разговор"), None);
+    }
+
+    #[test]
+    fn version_1_base_gets_memory_tables_and_keeps_its_data() {
+        let (dir, path) = temp_db("v1");
+        let c = {
+            let db = Db::open(&path).expect("база");
+            let c = db.conversation_new("старый разговор").expect("разговор");
+            db.journal_add(Some(c), "user_request", &json!({ "text": "проба" })).expect("журнал");
+            // Вернуть базе вид версии 1: памяти в ней не было.
+            db.raw(|conn| conn.execute_batch("DROP TABLE note_versions; DROP TABLE notes; PRAGMA user_version = 1;")).expect("откат схемы");
+            c
+        };
+        let db = Db::open(&path).expect("обновление");
+        assert_eq!(db.raw(|conn| conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))).expect("версия"), SCHEMA_VERSION);
+        assert_eq!(db.conversation(c).expect("разговор").map(|row| row.title), Some("старый разговор".to_string()));
+        assert_eq!(db.journal(c).expect("журнал").len(), 1);
+        assert!(db.notes().expect("память").is_empty());
+        // Повторное открытие ничего не ломает; база новее программы не открывается.
+        drop(db);
+        let db = Db::open(&path).expect("повторное открытие");
+        db.raw(|conn| conn.execute_batch("PRAGMA user_version = 99;")).expect("чужая версия");
+        drop(db);
+        assert!(matches!(Db::open(&path), Err(DbError::Newer { found: 99, .. })));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn letter_counts_as_read_only_when_a_mail_tool_named_it() {
+        let db = Db::open_in_memory().expect("база");
+        let c = db.conversation_new("").expect("разговор");
+        db.result_add(c, "search_mail", "{}", "{\"count\":1,\"messages\":[{\"message_id\":123,\"subject\":\"Счёт\"}]}", &[], false).expect("результат");
+        db.result_add(c, "get_message", "{}", "{\n  \"message_id\" : 7,\n  \"text\": \"см. message_id 55\"\n}", &[], false).expect("результат");
+        db.result_add(c, "get_message", "{}", "{\"message_id\":40}", &[], true).expect("отказ");
+        db.result_add(c, "memory_read", "{}", "Заметка: \"message_id\":77", &[], false).expect("память");
+        let read = |id: i64| db.result_mentions_message(c, id).expect("поиск");
+        assert!(read(123) && read(7));
+        // Часть номера, номер из текста письма, из отказа, из заметки памяти и из чужого разговора — не в счёт.
+        assert!(!read(12) && !read(23) && !read(1234) && !read(55) && !read(40) && !read(77));
+        assert!(!db.result_mentions_message(c + 1, 123).expect("поиск"));
     }
 
     #[test]
