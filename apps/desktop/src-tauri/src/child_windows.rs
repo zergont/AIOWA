@@ -295,15 +295,20 @@ pub(crate) async fn compose_window(local_id: Option<String>, draft_item_pk: Opti
     Ok(())
 }
 
-/// Открыть окно «Агент» (или поднять уже открытое): оно одно на программу.
+/// Открыть окно «Агент» (или поднять уже открытое): оно одно на программу. `conversation` —
+/// разговор, который окно покажет сразу (щелчок по уведомлению о выполненном напоминании).
 #[tauri::command]
-pub(crate) async fn agent_window(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
-    if raise(&app, Kind::Agent.prefix()).is_some() {
+pub(crate) async fn agent_window(conversation: Option<i64>, app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
+    if let Some(label) = raise(&app, Kind::Agent.prefix()) {
+        if let Some(id) = conversation {
+            let _ = app.emit_to(label.as_str(), "agent-open-conversation", id);
+        }
         return Ok(());
     }
     let label = format!("{}{}", Kind::Agent.prefix(), NEXT.fetch_add(1, Ordering::Relaxed));
-    open(&app, &state, Kind::Agent, &label, "view=agent", "Агент")?;
-    info!("окно агента открыто");
+    let query = conversation.map_or("view=agent".to_string(), |id| format!("view=agent&conversation={id}"));
+    open(&app, &state, Kind::Agent, &label, &query, "Агент")?;
+    info!(to_conversation = conversation.is_some(), "окно агента открыто");
     Ok(())
 }
 

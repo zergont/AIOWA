@@ -178,12 +178,12 @@ pub struct MemoryChange {
 
 // --- приведение текста -------------------------------------------------------------------------
 
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Текст для сравнения: строчные буквы, «ё» как «е», слова через один пробел, без знаков.
-fn fold(text: &str) -> String {
+pub(crate) fn fold(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut gap = true;
     for ch in text.chars().flat_map(char::to_lowercase) {
@@ -221,7 +221,7 @@ fn stem(word: &str) -> &str {
     }
 }
 
-fn clip(text: &str, max: usize) -> String {
+pub(crate) fn clip(text: &str, max: usize) -> String {
     if text.chars().count() <= max { text.to_string() } else { format!("{}…", text.chars().take(max).collect::<String>()) }
 }
 
@@ -253,7 +253,7 @@ fn day(ms: i64) -> String {
     jiff::Timestamp::from_millisecond(ms).map(|t| t.to_zoned(jiff::tz::TimeZone::system()).strftime("%Y-%m-%d").to_string()).unwrap_or_default()
 }
 
-fn minute(ms: i64) -> String {
+pub(crate) fn minute(ms: i64) -> String {
     jiff::Timestamp::from_millisecond(ms).map(|t| t.to_zoned(jiff::tz::TimeZone::system()).strftime("%Y-%m-%d %H:%M").to_string()).unwrap_or_default()
 }
 
@@ -427,7 +427,7 @@ pub fn undo(db: &Db, id: i64, version: i64) -> DbResult<Result<Note, Refusal>> {
 
 // --- поиск и оглавление ------------------------------------------------------------------------
 
-fn words(text: &str) -> Vec<String> {
+pub(crate) fn words(text: &str) -> Vec<String> {
     fold(text).split(' ').filter(|w| !w.is_empty()).map(str::to_string).collect()
 }
 
@@ -615,7 +615,7 @@ fn text_arg<'a>(args: &'a Map<String, Value>, key: &str) -> &'a str {
 }
 
 /// Ссылки в тексте: всё, что начинается с `http://`, `https://` или `www.`, до пробела или скобки.
-fn links_in(text: &str) -> Vec<String> {
+pub(crate) fn links_in(text: &str) -> Vec<String> {
     let lower = text.to_lowercase();
     let mut out: Vec<String> = Vec::new();
     for start in ["http://", "https://", "www."] {
@@ -640,7 +640,7 @@ fn links_in(text: &str) -> Vec<String> {
 /// добавить заголовок или связку, но не пересказ письма. Половины было мало: владелец спрашивает о
 /// письме словами этого письма, и чужая фраза набирала половину «его» слов сама собой.
 /// Слова сравниваются по основе: «покраску» и «покраске» — одно.
-fn grounded(text: &str, owner: &str) -> bool {
+pub(crate) fn grounded(text: &str, owner: &str) -> bool {
     let mut known = words(owner);
     known.sort();
     known.dedup();

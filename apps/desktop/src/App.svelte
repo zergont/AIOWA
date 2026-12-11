@@ -1716,7 +1716,7 @@
     return folders.find((f) => f.folder_pk === folderPk && f.is_mail) ?? folders.find((f) => f.distinguished === "inbox") ?? null;
   }
 
-  /** Щелчок по тосту: письмо — к его беседе, сводка «N новых писем» — в папку, напоминание — к событию в календаре. */
+  /** Щелчок по тосту: письмо — к его беседе, сводка «N новых писем» — в папку, напоминание — к событию в календаре, итог агента — в окно «Агент». */
   function openFromToast(t: ToastOpen) {
     if (t.kind === "mail") {
       clearTimeout(newMailTimer);
@@ -1734,6 +1734,9 @@
       calendarKind = "day";
       calendarSelectedPk = t.calendar_pk;
       section = "calendar";
+    } else if (t.kind === "agent") {
+      // Агент выполнил напоминание: окно «Агент» открывает разговор с итогом.
+      void api.agentWindow(t.conversation).catch((e) => (error = errorMessage(e)));
     }
   }
 

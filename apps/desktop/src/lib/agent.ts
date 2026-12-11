@@ -2,7 +2,7 @@
  * Общие слова и разбор для окна «Агент», полосы «Черновик от агента» и окна письма
  * (docs/agent-design.md § 6 и § 12): пометки подготовленного письма, предмет шага, итог хода.
  */
-import type { AgentChildRun, AgentHint, AgentItem, AgentMark, AgentMemoryChange, AgentNoteKind, AgentNoteSource, AgentNoteVersion, AgentSource, AgentStep, AgentTarget, AgentTurnEnd, ComposeRecipient } from "./api";
+import type { AgentChildRun, AgentHint, AgentItem, AgentMark, AgentMemoryChange, AgentNoteKind, AgentNoteSource, AgentNoteVersion, AgentSchedule, AgentScheduleChange, AgentScheduleRun, AgentSource, AgentStep, AgentTarget, AgentTurnEnd, ComposeRecipient } from "./api";
 
 /** Что читает вызов инструмента: письмо, беседу или вложение. Тот же разбор, что в `labels.rs`. */
 export function targetOf(tool: string, args: Record<string, unknown> | null | undefined): AgentTarget | null {
@@ -277,6 +277,69 @@ export function childLine(run: AgentChildRun, active: boolean): string {
   if (run.state === "running" && active) return `Исполнитель работает: обращение к модели ${Math.max(1, run.model_calls)}`;
   if (run.state !== "done" || !run.end) return "Работа исполнителя оборвалась вместе с программой";
   return [CHILD_END[run.end], run.ms ? duration(run.ms) : null, run.model].filter(Boolean).join(" · ");
+}
+
+// --- напоминания (docs/agent-design.md § 11) ----------------------------------------------------
+
+/** Напоминания, поставленные или отменённые шагами хода, по порядку. */
+export function schedulesOf(steps: AgentStep[]): { call_id: string; change: AgentScheduleChange }[] {
+  return steps.flatMap((s) => (s.schedule ? [{ call_id: s.call_id, change: s.schedule }] : []));
+}
+
+/** Строка ленты о напоминании: «Поставил напоминание: по будням в 08:30». */
+export function scheduleTitle(c: AgentScheduleChange): string {
+  return c.op === "cancel" ? `Отменил напоминание: ${c.when}` : `Поставил напоминание: ${c.when}`;
+}
+
+/** Дни недели в форме напоминания, с понедельника (бит 0). */
+export const WEEK_DAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
+export const WORK_DAYS = 0b0011111;
+export const ALL_DAYS = 0b1111111;
+
+const RUN_OUTCOME: Record<NonNullable<AgentScheduleRun["outcome"]>, string> = {
+  answer: "выполнено",
+  step_limit: "остановился на пределе шагов",
+  time_limit: "не уложился во время",
+  cancelled: "остановлено",
+  repeated_errors: "прервано: модель неверно вызывала инструменты",
+  refusal: "модель отказалась отвечать",
+  truncated: "ответ оборвался",
+  model_error: "сервер модели не ответил",
+  failed: "ход не начался",
+  interrupted: "оборвано вместе с программой",
+};
+
+/** Чем кончился запуск напоминания; у идущего — «идёт». */
+export function runText(run: AgentScheduleRun): string {
+  return run.outcome ? RUN_OUTCOME[run.outcome] : "идёт";
+}
+
+/** Опоздание запуска словами, если оно заметно (от пяти минут): «на 3 ч 05 мин». */
+export function runLate(run: AgentScheduleRun): string | null {
+  const minutes = Math.floor((run.started_ms - run.due_ms) / 60_000);
+  if (minutes < 5) return null;
+  if (minutes < 60) return `на ${minutes} мин`;
+  if (minutes < 24 * 60) return `на ${Math.floor(minutes / 60)} ч ${String(minutes % 60).padStart(2, "0")} мин`;
+  return `на ${Math.floor(minutes / (24 * 60))} дн. ${Math.floor((minutes % (24 * 60)) / 60)} ч`;
+}
+
+export const SCHEDULE_STATE: Record<AgentSchedule["state"], string> = { active: "ждёт срока", done: "сработало", cancelled: "отменено" };
+
+const two = (n: number) => String(n).padStart(2, "0");
+
+/** Момент для поля `datetime-local`: «2026-12-17T10:00» по часам компьютера. */
+export function localInput(ms: number): string {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}T${two(d.getHours())}:${two(d.getMinutes())}`;
+}
+
+/** Минуты от полуночи ↔ «08:30» для поля `time`. */
+export const timeInput = (minutes: number): string => `${two(Math.floor(minutes / 60))}:${two(minutes % 60)}`;
+export function timeMinutes(value: string): number | null {
+  const m = /^(\d{1,2}):(\d{2})/.exec(value.trim());
+  if (!m) return null;
+  const [h, min] = [Number(m[1]), Number(m[2])];
+  return h < 24 && min < 60 ? h * 60 + min : null;
 }
 
 /** Длительность словами: «51 с», «2 мин 05 с». */

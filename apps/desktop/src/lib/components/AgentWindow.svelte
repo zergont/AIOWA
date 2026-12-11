@@ -15,11 +15,12 @@
    */
   import { onMount, tick, untrack } from "svelte";
   import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
-  import { api, errorMessage, fullDate, listDate, onAgentEvent, onAgentMemoryChanged, onAgentSettingsChanged, type AgentMemoryChange, type AgentConversation, type AgentConversationView, type AgentEvent, type AgentStatus, type AgentStep, type AgentTarget, type AiPlace } from "../api";
-  import { childLine, duration, endText, lettersOf, LETTER_KIND, markOrigin, markText, memoryOf, memorySource, memoryTitle, sourceTargets, stepSize, targetText, turnsOf, hintKey } from "../agent";
+  import { api, errorMessage, fullDate, listDate, onAgentEvent, onAgentMemoryChanged, onAgentOpenConversation, onAgentSchedulesChanged, onAgentSettingsChanged, type AgentMemoryChange, type AgentConversation, type AgentConversationView, type AgentEvent, type AgentStatus, type AgentStep, type AgentTarget, type AiPlace } from "../api";
+  import { childLine, duration, endText, lettersOf, LETTER_KIND, markOrigin, markText, memoryOf, memorySource, memoryTitle, schedulesOf, scheduleTitle, sourceTargets, stepSize, targetText, turnsOf, hintKey } from "../agent";
   import { ICON } from "../actions";
   import { preventBrowserKeys } from "../hotkeys";
   import AgentMemory from "./AgentMemory.svelte";
+  import AgentSchedules from "./AgentSchedules.svelte";
   import ConfirmPopover from "./ConfirmPopover.svelte";
   import Markdown from "./Markdown.svelte";
   import WindowTitleBar from "./WindowTitleBar.svelte";
@@ -43,7 +44,7 @@
   /** Открытый разговор; `null` — новый, ещё не начатый. */
   let currentId = $state<number | null>(null);
   let view = $state<AgentConversationView | null>(null);
-  let section = $state<"chat" | "instructions" | "memory">("chat");
+  let section = $state<"chat" | "instructions" | "memory" | "schedules">("chat");
   /** Заметка, которую раздел «Память» откроет первой: по «Открыть» из ленты. */
   let wantedNote = $state<number | null>(null);
   let input = $state("");
@@ -81,7 +82,7 @@
     turns.forEach((t, n) => lettersOf(t.steps).forEach((l) => (last[l.draft_id] = n)));
     return last;
   });
-  const title = $derived(section === "instructions" ? "Агент — инструкции" : section === "memory" ? "Агент — память" : conversation ? `Агент — ${conversation.title}` : "Агент");
+  const title = $derived(section === "instructions" ? "Агент — инструкции" : section === "memory" ? "Агент — память" : section === "schedules" ? "Агент — напоминания" : conversation ? `Агент — ${conversation.title}` : "Агент");
   const canAsk = $derived(!!status?.ready && !running && !sending);
   /** Вызовы инструментов, которые сейчас выполняются: модель в это время ждёт их итогов. */
   const pendingSteps = $derived(running ? (turns.at(-1)?.steps.filter((s) => s.state === "pending").length ?? 0) : 0);
@@ -103,6 +104,7 @@
           status.effort ? `Рассуждения: ${EFFORT[status.effort] ?? status.effort}.` : null,
           status.drafts ? "Готовить письма агенту разрешено." : "Готовить письма агенту не разрешено.",
           status.executors > 0 ? (status.executor_model ? `Тяжёлое чтение агент может поручить исполнителю — модели ${status.executor_model}.` : "Тяжёлое чтение агент может поручить исполнителю — той же модели с чистым контекстом.") : null,
+          status.web_search ? "Агенту разрешено искать в сети: каждый запрос виден в шагах разговора." : (status.web_search_problem ?? "Искать в сети агенту не разрешено."),
           "Меняется в настройках, на вкладке «ИИ».",
         ]
           .filter(Boolean)
@@ -126,7 +128,7 @@
     try {
       status = await api.agentStatus();
     } catch (e) {
-      status = { ready: false, problem: errorMessage(e), profile_name: null, model: null, place: null, drafts: false, effort: null, executors: 0, executor_model: null };
+      status = { ready: false, problem: errorMessage(e), profile_name: null, model: null, place: null, drafts: false, effort: null, executors: 0, executor_model: null, web_search: false, web_search_problem: null };
     }
   }
 
@@ -361,6 +363,23 @@
     await reload();
   }
 
+  // --- напоминания ----------------------------------------------------------------------------
+
+  function openSchedules() {
+    section = "schedules";
+  }
+
+  /** Отменить напоминание, поставленное шагом, или вернуть отменённое им. */
+  async function setSchedule(id: number, on: boolean) {
+    try {
+      await (on ? api.agentScheduleRestore(id) : api.agentScheduleCancel(id));
+      error = null;
+    } catch (e) {
+      error = errorMessage(e);
+    }
+    await reload();
+  }
+
   // --- инструкции -----------------------------------------------------------------------------
 
   async function openInstructions() {
@@ -386,11 +405,21 @@
 
   onMount(() => {
     void refreshStatus();
+    // Окно открыли щелчком по уведомлению о выполненном напоминании: сразу его разговор.
+    const wanted = Number(new URLSearchParams(location.search).get("conversation")) || null;
     void refreshList().then(() => {
       // Разговор, где ход идёт, — сразу на экран: окно могли открыть посмотреть, как дела.
       const active = untrack(() => conversations.find((c) => c.state === "running"));
-      if (active && untrack(() => currentId) == null) void select(active.id);
+      if (wanted != null && untrack(() => conversations.some((c) => c.id === wanted))) void select(wanted);
+      else if (active && untrack(() => currentId) == null) void select(active.id);
       else inputEl?.focus();
+    });
+    const offOpen = onAgentOpenConversation((id) => void refreshList().then(() => select(id)));
+    // Напоминание поставлено, отменено или сработало: в списке появляется разговор запуска, у строк
+    // «Поставил напоминание» меняется «Отменить».
+    const offSchedules = onAgentSchedulesChanged(() => {
+      void refreshList();
+      if (section === "chat" && currentId != null && !running) reloadSoon();
     });
     const offEvent = onAgentEvent(onEvent);
     const offSettings = onAgentSettingsChanged(() => void refreshStatus());
@@ -402,6 +431,8 @@
       void offEvent.then((f) => f());
       void offSettings.then((f) => f());
       void offMemory.then((f) => f());
+      void offOpen.then((f) => f());
+      void offSchedules.then((f) => f());
       if (reloadTimer) clearTimeout(reloadTimer);
     };
   });
@@ -456,6 +487,7 @@
           <button class="conv" class:active={section === "chat" && currentId === c.id} aria-current={section === "chat" && currentId === c.id ? "true" : undefined} onclick={() => void select(c.id)} title={c.title}>
             <span class="conv-title">{c.title || "Без названия"}</span>
             <span class="conv-meta caption">
+              {#if c.schedule != null}<svg class="clock" width="11" height="11" viewBox="0 0 12 12" aria-label="Начат напоминанием"><circle cx="6" cy="6" r="4.6" fill="none" stroke="currentColor" stroke-width="1.1" /><path d="M6 3.4V6l1.8 1.2" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round" /></svg>{/if}
               {#if c.state === "running"}<span class="dot run" aria-hidden="true"></span>идёт{:else if c.state === "interrupted"}<span class="dot stop" aria-hidden="true"></span>прерван{:else}{listDate(c.updated_ms)}{/if}
             </span>
           </button>
@@ -464,6 +496,7 @@
         {/each}
       </div>
       <div class="sections">
+        <button class="section-btn" class:active={section === "schedules"} onclick={() => openSchedules()}>Напоминания</button>
         <button class="section-btn" class:active={section === "memory"} onclick={() => openMemory()}>Память</button>
         <button class="section-btn" class:active={section === "instructions"} onclick={() => void openInstructions()}>Инструкции</button>
       </div>
@@ -475,6 +508,8 @@
           <span class="head-title">Инструкции агенту</span>
         {:else if section === "memory"}
           <span class="head-title">Память агента</span>
+        {:else if section === "schedules"}
+          <span class="head-title">Напоминания агента</span>
         {:else if conversation && renaming != null}
           <!-- svelte-ignore a11y_autofocus -->
           <input class="rename" bind:value={renaming} autofocus maxlength="80" aria-label="Название разговора" onblur={() => void rename()} onkeydown={(e) => (e.key === "Enter" ? void rename() : e.key === "Escape" ? (renaming = null) : null)} />
@@ -488,7 +523,7 @@
         {/if}
         <span class="model caption" class:cloud={status?.place === "cloud"} title={modelHint}>
           {#if status?.model}
-            {`Модель: ${status.profile_name} (${status.model}) · ${status.place ? PLACE[status.place] : ""}${status.drafts ? "" : " · письма не готовит"}`}
+            {`Модель: ${status.profile_name} (${status.model}) · ${status.place ? PLACE[status.place] : ""}${status.drafts ? "" : " · письма не готовит"}${status.web_search ? " · ищет в сети" : ""}`}
           {:else if status}
             Модель не назначена
           {/if}
@@ -506,6 +541,8 @@
         </section>
       {:else if section === "memory"}
         <AgentMemory wanted={wantedNote} />
+      {:else if section === "schedules"}
+        <AgentSchedules ready={!!status?.ready} onopen={(id) => void refreshList().then(() => select(id))} onletter={(id) => void openTarget({ kind: "message", id })} />
       {:else}
         <div class="feed" bind:this={scroller} onscroll={onScroll}>
           {#if currentId == null}
@@ -515,6 +552,8 @@
             </div>
           {:else if !view}
             <p class="caption pad">{error ? "" : "Открываю разговор…"}</p>
+          {:else if conversation?.schedule != null}
+            <p class="caption by-schedule">Этот разговор начал не ты: агент выполнил напоминание. <button class="link" onclick={() => openSchedules()}>Напоминания</button></p>
           {/if}
 
           {#each turns as turn, n (turn.user?.id ?? `t${n}`)}
@@ -567,6 +606,28 @@
                   {#if !fresh}<span class="caption">Потом заметку изменили</span>{/if}
                   <button class="link" onclick={() => openMemory(m.change.note_id)}>Открыть</button>
                   {#if fresh}<button class="btn" title="Вернуть заметку к тому, что было до этой записи" onclick={() => void undoMemory(m.change)}>Отменить</button>{/if}
+                {/if}
+              </section>
+            {/each}
+
+            {#each schedulesOf(turn.steps) as s (s.call_id)}
+              {@const stateNow = view?.schedules[s.change.schedule_id]}
+              {@const made = s.change.op === "create"}
+              <section class="memo" class:old={made ? stateNow !== "active" : stateNow !== "cancelled"} aria-label="Напоминание">
+                <div class="memo-text">
+                  <span class="memo-title">{scheduleTitle(s.change)}</span>
+                  <span class="caption">{s.change.task}</span>
+                </div>
+                <span class="grow"></span>
+                {#if !stateNow}
+                  <span class="caption">Напоминание потом удалили</span>
+                {:else}
+                  {#if made && stateNow === "done"}<span class="caption">Уже сработало</span>{/if}
+                  {#if made && stateNow === "cancelled"}<span class="caption">Отменено</span>{/if}
+                  {#if !made && stateNow === "active"}<span class="caption">Потом его вернули</span>{/if}
+                  <button class="link" onclick={() => openSchedules()}>Открыть</button>
+                  {#if made && stateNow === "active"}<button class="btn" title="Напоминание не сработает; вернуть его можно в разделе «Напоминания»" onclick={() => void setSchedule(s.change.schedule_id, false)}>Отменить</button>{/if}
+                  {#if !made && stateNow === "cancelled"}<button class="btn" title="Напоминание снова будет ждать срока" onclick={() => void setSchedule(s.change.schedule_id, true)}>Вернуть</button>{/if}
                 {/if}
               </section>
             {/each}
@@ -795,6 +856,15 @@
   }
   .dot.stop {
     background: var(--warning);
+  }
+  .clock {
+    flex: none;
+  }
+  .by-schedule {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin: 0;
   }
   .side-empty {
     padding: var(--space-2);

@@ -51,6 +51,12 @@ pub fn request_body(model: &str, req: &TurnRequest, openai_cloud: bool, extra: O
         for (k, v) in extra {
             obj.entry(k.clone()).or_insert_with(|| v.clone());
         }
+        // Поиск в сети силами самого сервера (поле `search` шлюза автора) в ходе с инструментами
+        // выключен всегда: в запросе лежит почта, а наружу агент пишет только инструментом
+        // `web_search`, после фильтра исходящего. Серверам, не знающим поля, оно не добавляется.
+        if obj.contains_key("search") {
+            obj.insert("search".into(), json!(false));
+        }
     }
     body
 }
@@ -389,6 +395,11 @@ mod tests {
         assert_eq!(own["reasoning_effort"], "xhigh", "глубина хода важнее поля профиля");
         assert_eq!((own["priority"].as_str(), own["search"].as_bool()), (Some("interactive"), Some(false)));
         assert_eq!(own["messages"][3]["content"], "Ошибка: нет поля id");
+        // Поиск силами сервера в ходе с инструментами выключается, даже если профиль его просит;
+        // серверу, которому это поле не задавали, оно не добавляется.
+        let searching: Map<String, Value> = serde_json::from_str(r#"{"search":true}"#).unwrap();
+        assert_eq!(request_body("q27-5090", &req, false, Some(&searching))["search"], json!(false));
+        assert!(request_body("q27-5090", &req, false, Some(&Map::new())).get("search").is_none());
         req.effort = Some(Effort::Max);
         req.tools.clear();
         let cloud = request_body("gpt", &req, true, None);

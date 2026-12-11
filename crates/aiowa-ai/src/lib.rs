@@ -12,6 +12,7 @@ pub mod mailtext;
 pub mod nlsearch;
 pub mod openai;
 pub mod profile;
+pub mod search;
 pub mod sse;
 pub mod turn;
 

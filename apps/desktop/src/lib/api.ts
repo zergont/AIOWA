@@ -1446,8 +1446,18 @@ export const api = {
   aiAdviceCancel: (requestId: string) => invoke<void>("ai_advice_cancel", { requestId }),
 
   // --- агент (docs/agent-design.md § 12) -----------------------------------------------------
-  /** Открыть окно «Агент» или поднять уже открытое. */
-  agentWindow: () => invoke<void>("agent_window"),
+  /** Открыть окно «Агент» или поднять уже открытое; `conversation` — разговор, который оно покажет сразу. */
+  agentWindow: (conversation: number | null = null) => invoke<void>("agent_window", { conversation }),
+  /** Напоминания агента: ждущие срока первыми. */
+  agentSchedules: () => invoke<AgentSchedule[]>("agent_schedules"),
+  /** Поставить напоминание (без номера) или поправить его. */
+  agentScheduleSave: (form: AgentScheduleForm) => invoke<AgentSchedule>("agent_schedule_save", { form }),
+  agentScheduleCancel: (id: number) => invoke<void>("agent_schedule_cancel", { id }),
+  agentScheduleRestore: (id: number) => invoke<void>("agent_schedule_restore", { id }),
+  /** Удалить напоминание вместе с историей запусков. */
+  agentScheduleDelete: (id: number) => invoke<void>("agent_schedule_delete", { id }),
+  /** Запустить напоминание сейчас; возвращает номер разговора, в котором идёт ход. */
+  agentScheduleRun: (id: number) => invoke<number>("agent_schedule_run", { id }),
   agentSettings: () => invoke<AgentSettings>("agent_settings"),
   agentSettingsSet: (patch: AgentSettingsPatch) => invoke<AgentSettings>("agent_settings_set", { patch }),
   /** Готов ли агент к просьбе и какая модель будет работать. */
@@ -1503,6 +1513,10 @@ export interface AgentSettings {
   executors: number;
   /** Подключение для исполнителей; `null` — та же модель, что у агента. */
   executor_profile: string | null;
+  /** Агенту разрешено искать в сети. */
+  web_search: boolean;
+  /** Адрес поиска; `null` — поиск своего сервера модели. */
+  web_search_url: string | null;
 }
 
 /** `null` у подключения и глубины — снять; отсутствие поля — не менять. */
@@ -1513,6 +1527,8 @@ export interface AgentSettingsPatch {
   effort?: AgentEffort | null;
   executors?: number;
   executor_profile?: string | null;
+  web_search?: boolean;
+  web_search_url?: string | null;
 }
 
 export interface AgentStatus {
@@ -1528,6 +1544,10 @@ export interface AgentStatus {
   executors: number;
   /** Модель исполнителей, если она не та же, что у агента. */
   executor_model: string | null;
+  /** Агент ищет в сети: выключатель включён и адрес поиска известен. */
+  web_search: boolean;
+  /** Поиск включён, но работать не будет: почему. */
+  web_search_problem: string | null;
 }
 
 export interface AgentConversation {
@@ -1537,6 +1557,62 @@ export interface AgentConversation {
   step: number;
   created_ms: number;
   updated_ms: number;
+  /** Напоминание, которое начало этот разговор. */
+  schedule: number | null;
+}
+
+/** Когда срабатывает напоминание: разово или по дням недели (биты с понедельника, минуты от полуночи). */
+export type AgentScheduleWhen = { kind: "once"; at_ms: number } | { kind: "repeat"; time_min: number; days: number };
+
+/** Запуск напоминания. */
+export interface AgentScheduleRun {
+  id: number;
+  schedule_id: number;
+  due_ms: number;
+  started_ms: number;
+  finished_ms: number | null;
+  /** Сколько сроков пропущено до этого запуска. */
+  missed: number;
+  conversation: number | null;
+  /** Чем кончился ход; `interrupted` — оборван вместе с программой; `null` — ещё идёт. */
+  outcome: AgentTurnEnd | "failed" | "interrupted" | null;
+}
+
+export interface AgentSchedule {
+  id: number;
+  task: string;
+  message_id: number | null;
+  when: AgentScheduleWhen;
+  /** Когда срабатывает, словами. */
+  when_text: string;
+  state: "active" | "done" | "cancelled";
+  next_ms: number | null;
+  /** Поставил агент по просьбе владельца или владелец в окне. */
+  author: "agent" | "owner";
+  /** Разговор, в котором напоминание поставлено. */
+  conversation: number | null;
+  created_ms: number;
+  updated_ms: number;
+  /** Срок настал, а запуска ещё не было: агент не готов или занят. */
+  overdue: boolean;
+  last_run: AgentScheduleRun | null;
+  /** Письмо, к которому относится напоминание, если оно ещё есть в базе. */
+  letter: AgentHint | null;
+}
+
+export interface AgentScheduleForm {
+  id: number | null;
+  task: string;
+  when: AgentScheduleWhen;
+}
+
+/** Что шаг агента сделал с напоминаниями. */
+export interface AgentScheduleChange {
+  schedule_id: number;
+  op: "create" | "cancel";
+  task: string;
+  when: string;
+  next_ms: number | null;
 }
 
 /** Пометка письма агента: новый адрес, вложение из чужой беседы, файл с диска. */
@@ -1598,6 +1674,8 @@ export interface AgentStep {
   draft: AgentDraftNote | null;
   /** Запись в память, сделанная шагом. */
   memory: AgentMemoryChange | null;
+  /** Напоминание, поставленное или отменённое шагом. */
+  schedule: AgentScheduleChange | null;
   /** Работа исполнителя, если шаг его запустил. */
   child: AgentChildRun | null;
   target: AgentTarget | null;
@@ -1711,6 +1789,8 @@ export interface AgentConversationView {
   drafts: Record<string, "waiting" | "opened" | "gone">;
   /** Заметки, в которые писали шаги: какая у них версия сейчас и какие записи агента отменены. */
   notes: Record<number, { name: string; version: number; deleted: boolean; undone: number[] }>;
+  /** Напоминания, которые ставили или отменяли шаги: что с ними сейчас; удалённого здесь нет. */
+  schedules: Record<number, AgentSchedule["state"]>;
   /** Ход идёт в этой программе: его можно остановить. */
   stoppable: boolean;
 }
@@ -1745,6 +1825,16 @@ export function onAgentEvent(cb: (e: AgentEvent) => void): Promise<UnlistenFn> {
 /** Память агента изменилась (запись агента, правка в окне, загрузка из файлов) — окну «Агент». */
 export function onAgentMemoryChanged(cb: () => void): Promise<UnlistenFn> {
   return getCurrentWebviewWindow().listen<void>("agent-memory-changed", () => cb());
+}
+
+/** Напоминания агента изменились (поставлено, отменено, сработало) — окну «Агент». */
+export function onAgentSchedulesChanged(cb: () => void): Promise<UnlistenFn> {
+  return getCurrentWebviewWindow().listen<void>("agent-schedules-changed", () => cb());
+}
+
+/** Окно «Агент» просят показать разговор (щелчок по уведомлению о выполненном напоминании). */
+export function onAgentOpenConversation(cb: (conversation: number) => void): Promise<UnlistenFn> {
+  return getCurrentWebviewWindow().listen<number>("agent-open-conversation", (e) => cb(e.payload));
 }
 
 /** Настройки агента изменились (вкладка «ИИ»). Возвращает функцию отписки. */
@@ -2072,7 +2162,8 @@ export function onNewMail(cb: (mail: NewMail) => void): Promise<UnlistenFn> {
 export type ToastOpen =
   | { kind: "mail"; mail: NewMail }
   | { kind: "folder"; folder_pk: number | null }
-  | { kind: "reminder"; calendar_pk: number; start_ms: number };
+  | { kind: "reminder"; calendar_pk: number; start_ms: number }
+  | { kind: "agent"; conversation: number };
 
 export function onToastOpen(cb: (t: ToastOpen) => void): Promise<UnlistenFn> {
   return listen<ToastOpen>("toast-open", (e) => cb(e.payload));

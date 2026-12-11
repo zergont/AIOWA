@@ -19,16 +19,20 @@ pub mod labels;
 pub mod memory;
 pub mod prompt;
 mod run;
+pub mod schedule;
 pub mod schema;
 pub mod spawn;
 pub mod transcript;
 pub mod untrusted;
+pub mod web;
 
 pub use context::Compressed;
 pub use db::{ConversationRow, ConversationState, Db, DbError};
 pub use guard::{AttachmentFact, DraftCheck, Mark, MarkKind, Origin};
 pub use memory::{MemoryChange, Note, NoteKind, NoteVersion};
 pub use run::Agent;
+pub use schedule::{Schedule, ScheduleChange};
+pub use web::{WebHit, WebSearch};
 
 use aiowa_ai::turn::{DeltaSink, Part, TurnOutcome, TurnRequest};
 use aiowa_ai::{AiError, Cancel, Effort, Gateway, PrivacyMode, Profile};
@@ -45,6 +49,8 @@ pub enum Level {
     Read,
     /// Запись у себя (письмо агента): выполняется сразу, по одному, в порядке модели.
     Write,
+    /// Действие наружу (запрос в сеть): по одному, после фильтра исходящего; исполнителям не даётся.
+    Outward,
 }
 
 impl Level {
@@ -52,6 +58,7 @@ impl Level {
         match self {
             Level::Read => "read",
             Level::Write => "write",
+            Level::Outward => "outward",
         }
     }
 }
@@ -159,6 +166,8 @@ pub enum Event {
     Draft(DraftCheck),
     /// Агент записал в память.
     Memory(MemoryChange),
+    /// Агент поставил или отменил напоминание.
+    Schedule(ScheduleChange),
     /// Событие хода исполнителя, запущенного вызовом `call_id`.
     Child { call_id: String, event: Box<Event> },
     /// Сработала защита: вызов отклонён.
@@ -217,6 +226,11 @@ pub struct AgentConfig {
     pub executor_duration: Duration,
     pub executor_window_tokens: usize,
     pub executor_summary_tokens: usize,
+    /// Напоминания (§ 11): инструменты `schedule`, `list_schedules`, `cancel_schedule` в наборе.
+    /// У хода, который сам начат напоминанием, их нет.
+    pub schedules: bool,
+    /// Сколько запросов в сеть можно сделать за ход (инструмент есть, только если агенту дан поиск).
+    pub web_searches: usize,
     /// Функция для журнала обращений к моделям.
     pub feature: &'static str,
 }
@@ -244,6 +258,8 @@ impl Default for AgentConfig {
             executor_duration: Duration::from_secs(10 * 60),
             executor_window_tokens: 64_000,
             executor_summary_tokens: 2_000,
+            schedules: true,
+            web_searches: 8,
             feature: "агент",
         }
     }
@@ -306,6 +322,8 @@ pub struct TurnReport {
     pub drafts: Vec<DraftCheck>,
     /// Сколько раз за ход работал исполнитель.
     pub executor_runs: usize,
+    /// Сколько запросов ушло в сеть за ход.
+    pub web_searches: usize,
     pub duration_ms: u64,
 }
 

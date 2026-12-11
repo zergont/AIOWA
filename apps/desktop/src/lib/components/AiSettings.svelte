@@ -80,6 +80,12 @@
     }
   }
 
+  /** Адрес поиска: негодный служба не примет — в поле возвращается то, что сохранено. */
+  async function setSearchUrl(field: HTMLInputElement) {
+    await updateAgent({ web_search_url: field.value.trim() || null });
+    field.value = agent?.web_search_url ?? "";
+  }
+
   onMount(() => {
     void load();
     void loadJournal();
@@ -612,6 +618,22 @@
             <input type="checkbox" checked={a.drafts} onchange={(e) => void updateAgent({ drafts: e.currentTarget.checked })} />
             Разрешить агенту готовить письма
           </label>
+          <label class="check">
+            <input type="checkbox" checked={a.web_search} onchange={(e) => void updateAgent({ web_search: e.currentTarget.checked })} />
+            Разрешить агенту искать в сети
+          </label>
+          <p class="hint">Агент ищет через поиск сервера модели — когда ты просишь найти что-то в сети или когда для ответа нужны общие сведения, которых нет в почте. Запрос уходит за пределы компьютера, поэтому AIOWA проверяет каждый: адреса, телефоны, номера счетов и фразы из писем в запрос не проходят, если ты не написал их сам. Каждый запрос виден в шагах разговора.</p>
+          {#if a.web_search}
+            <div class="field">
+              <label class="label sub" for="{uid}-agent-search">Адрес поиска</label>
+              <input id="{uid}-agent-search" type="text" class="wide mono" value={a.web_search_url ?? ""} placeholder="как у сервера модели: …/v1/search" spellcheck="false" autocomplete="off" onchange={(e) => void setSearchUrl(e.currentTarget)} />
+              {#if chosen?.place === "cloud" && !a.web_search_url}
+                <p class="hint">У облачной модели своего поиска нет: без адреса агент искать не сможет.</p>
+              {:else}
+                <p class="hint">Пусто — поиск того же сервера, что и модель агента.</p>
+              {/if}
+            </div>
+          {/if}
           <p class="hint">Письмо не уходит: оно ждёт тебя в полосе «Черновик от агента». Адрес, которого не было в переписке, и вложение из чужой беседы AIOWA помечает и переспрашивает о них при отправке.</p>
         {/if}
       {/if}

@@ -5,9 +5,12 @@ use crate::context::{self, Context, Entry, ResultRef};
 use crate::db::{ConversationState, Db};
 use crate::guard::{self, DraftCheck};
 use crate::memory::{self, MemoryChange, NoteKind};
+use crate::schedule::{self, ScheduleChange, Started};
+use crate::web::{self, WebSearch};
 use crate::{labels, prompt, schema, spawn, untrusted, AgentConfig, AgentError, Event, Level, Model, Observer, ToolDef, ToolReply, Tools, TurnEnd, TurnReport};
 use aiowa_ai::turn::{AssistantMessage, Part, ToolCall, ToolResult, ToolSpec, TurnDelta, TurnMessage, TurnOutcome, TurnRequest, TurnStop};
 use aiowa_ai::{AiError, Cancel};
+use jiff::Zoned;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::future::Future;
@@ -44,6 +47,15 @@ enum Checked {
     Ready { def: usize, args: Map<String, Value> },
 }
 
+/// Что вызов своего инструмента сделал помимо ответа модели: запись в память, напоминание, отказ
+/// по правилу защиты (причина для журнала и текст для окна).
+#[derive(Default)]
+struct Own {
+    memory: Option<MemoryChange>,
+    schedule: Option<ScheduleChange>,
+    denied: Option<(&'static str, String)>,
+}
+
 /// События хода исполнителя для наблюдателя координатора.
 struct Nested {
     parent: Arc<dyn Observer>,
@@ -74,21 +86,46 @@ pub struct Agent {
     executor_model: Option<Arc<dyn Model>>,
     /// Этот агент — исполнитель: у него свой системный промпт и набор «только чтение».
     executor: bool,
+    /// Поиск в сети; `None` — инструмента `web_search` нет.
+    web: Option<Arc<dyn WebSearch>>,
+    /// Часы для сроков напоминаний.
+    now: Arc<dyn Fn() -> Zoned + Send + Sync>,
 }
 
 impl Agent {
     pub fn new(model: Arc<dyn Model>, tools: Arc<dyn Tools>, observer: Arc<dyn Observer>, db: Arc<Db>, cfg: AgentConfig) -> Self {
         // Свои инструменты агента чужим набором не подменяются.
-        let mut defs: Vec<ToolDef> = tools.defs().into_iter().filter(|d| d.name != READ_RESULT && !memory::is_tool(&d.name) && !spawn::is_tool(&d.name)).collect();
+        let mut defs: Vec<ToolDef> = tools.defs().into_iter().filter(|d| d.name != READ_RESULT && !memory::is_tool(&d.name) && !spawn::is_tool(&d.name) && !schedule::is_tool(&d.name) && !web::is_tool(&d.name)).collect();
         defs.push(read_result_def());
         if cfg.memory {
             defs.extend(memory::defs());
+        }
+        if cfg.schedules {
+            defs.extend(schedule::defs());
         }
         if cfg.executors > 0 {
             let def = spawn::def(&defs);
             defs.push(def);
         }
-        Self { model, tools, observer, db, cfg, defs, clock: Arc::new(prompt::clock), executor_model: None, executor: false }
+        Self { model, tools, observer, db, cfg, defs, clock: Arc::new(prompt::clock), executor_model: None, executor: false, web: None, now: Arc::new(Zoned::now) }
+    }
+
+    /// Дать агенту поиск в сети: в наборе появляется `web_search` с фильтром исходящего.
+    pub fn with_web_search(mut self, search: Arc<dyn WebSearch>) -> Self {
+        if !self.defs.iter().any(|d| web::is_tool(&d.name)) {
+            self.defs.push(web::def());
+        }
+        self.web = Some(search);
+        self
+    }
+
+    /// Свои часы для сроков напоминаний и для строки «Сейчас …» (для проверок).
+    pub fn with_now(mut self, now: impl Fn() -> Zoned + Send + Sync + 'static) -> Self {
+        let now: Arc<dyn Fn() -> Zoned + Send + Sync> = Arc::new(now);
+        let for_clock = now.clone();
+        self.clock = Arc::new(move || prompt::clock_at(&for_clock()));
+        self.now = now;
+        self
     }
 
     /// Модель для исполнителей вместо модели агента.
@@ -107,6 +144,7 @@ impl Agent {
             instructions: String::new(),
             memory: false,
             executors: 0,
+            schedules: false,
             feature: "агент: исполнитель",
             ..self.cfg.clone()
         };
@@ -120,6 +158,8 @@ impl Agent {
             clock: self.clock.clone(),
             executor_model: None,
             executor: true,
+            web: None,
+            now: self.now.clone(),
         }
     }
 
@@ -153,6 +193,17 @@ impl Agent {
 
     /// Один ход: просьба пользователя → ответ. Разговор продолжается с того, что есть в базе.
     pub async fn ask(&self, conversation: i64, text: &str, cancel: &Cancel) -> Result<TurnReport, AgentError> {
+        self.ask_noted(conversation, text, None, cancel).await
+    }
+
+    /// Ход по напоминанию (§ 11): задача напоминания — просьба, к ней строка программы о том, что
+    /// владельца рядом нет, к какому письму относится напоминание и на сколько оно опоздало.
+    pub async fn ask_scheduled(&self, conversation: i64, started: &Started, cancel: &Cancel) -> Result<TurnReport, AgentError> {
+        let note = schedule::run_note(started, (self.now)().time_zone());
+        self.ask_noted(conversation, &started.schedule.task, Some(&note), cancel).await
+    }
+
+    async fn ask_noted(&self, conversation: i64, text: &str, note: Option<&str>, cancel: &Cancel) -> Result<TurnReport, AgentError> {
         let text = text.trim();
         if text.is_empty() {
             return Err(AgentError::EmptyRequest);
@@ -162,8 +213,8 @@ impl Agent {
         }
         // Замок хода: разговор занят и для этого процесса, и для соседнего, пока ход не закончен.
         let Some(_turn) = self.db.turn_begin(conversation)? else { return Err(AgentError::Busy) };
-        let mut report = TurnReport { conversation, answer: String::new(), end: TurnEnd::Answer, steps: 0, tool_calls: 0, rejected_calls: 0, input_tokens: None, cached_tokens: None, output_tokens: 0, drafts: Vec::new(), executor_runs: 0, duration_ms: 0 };
-        match self.ask_locked(conversation, text, cancel, &mut report).await {
+        let mut report = TurnReport { conversation, answer: String::new(), end: TurnEnd::Answer, steps: 0, tool_calls: 0, rejected_calls: 0, input_tokens: None, cached_tokens: None, output_tokens: 0, drafts: Vec::new(), executor_runs: 0, web_searches: 0, duration_ms: 0 };
+        match self.ask_locked(conversation, text, note, cancel, &mut report).await {
             Ok(()) => Ok(report),
             Err(e) => {
                 // Сбой базы посреди хода: разговор остаётся оборванным, а не «в работе».
@@ -173,17 +224,24 @@ impl Agent {
         }
     }
 
-    async fn ask_locked(&self, conversation: i64, text: &str, cancel: &Cancel, report: &mut TurnReport) -> Result<(), AgentError> {
+    async fn ask_locked(&self, conversation: i64, text: &str, note: Option<&str>, cancel: &Cancel, report: &mut TurnReport) -> Result<(), AgentError> {
         let started = Instant::now();
         // Оглавление памяти читается один раз: начало запроса не меняется до конца хода.
         let index = if self.cfg.memory { Some(memory::index(&self.db.notes()?)) } else { None };
-        let system = if self.executor { prompt::executor().to_string() } else { prompt::system(&self.cfg.instructions, index.as_deref(), self.cfg.executors > 0) };
+        let system = if self.executor {
+            prompt::executor().to_string()
+        } else {
+            prompt::system(&prompt::Sections { instructions: &self.cfg.instructions, memory_index: index.as_deref(), executors: self.cfg.executors > 0, schedules: self.cfg.schedules, web_search: self.web.is_some() })
+        };
         let specs = self.specs();
         let fixed_chars = system.chars().count() + specs.iter().map(|s| s.name.len() + s.description.chars().count() + s.schema.to_string().chars().count()).sum::<usize>();
         let mut ctx = Context::load(fixed_chars, self.db.messages(conversation)?, &self.db, conversation)?;
-        let user = TurnMessage::User { parts: vec![Part::text(text), Part::text(prompt::clock_note(&(self.clock)()))] };
-        self.push(&mut ctx, conversation, "user", user, None)?;
-        self.journal(conversation, "user_request", json!({ "text": text }));
+        // Строки программы идут после просьбы отдельными частями: словами владельца они не считаются.
+        let mut parts = vec![Part::text(text)];
+        parts.extend(note.map(Part::text));
+        parts.push(Part::text(prompt::clock_note(&(self.clock)())));
+        self.push(&mut ctx, conversation, "user", TurnMessage::User { parts }, None)?;
+        self.journal(conversation, "user_request", json!({ "text": text, "note": note }));
 
         let (end, answer, written) = self.turn(&mut ctx, conversation, &system, &specs, started, cancel, report).await?;
         // Объяснение, которое написал код, а не модель, тоже ложится в разговор: модель должна
@@ -276,7 +334,7 @@ impl Agent {
                 conversation,
                 "model_call",
                 json!({
-                    "step": step, "model": outcome.model.clone().unwrap_or_else(|| self.model.name()), "prompt_version": prompt::VERSION, "memory": self.cfg.memory, "executors": self.cfg.executors, "executor": self.executor,
+                    "step": step, "model": outcome.model.clone().unwrap_or_else(|| self.model.name()), "prompt_version": prompt::VERSION, "memory": self.cfg.memory, "executors": self.cfg.executors, "executor": self.executor, "schedules": self.cfg.schedules && !self.executor, "web_search": self.web.is_some(),
                     "input_tokens": outcome.input_tokens, "cached_tokens": outcome.cached_tokens, "output_tokens": outcome.output_tokens, "reasoning_tokens": outcome.reasoning_tokens,
                     "stop": format!("{:?}", outcome.stop), "calls": outcome.message.calls.len(), "ms": ms, "reasoning": outcome.message.reasoning,
                 }),
@@ -390,8 +448,8 @@ impl Agent {
         // Выполнение: подряд идущие вызовы чтения — одновременно, пишущие — по одному; исполнители —
         // одновременно столько, сколько разрешено настройкой.
         let mut replies: Vec<Option<(ToolReply, u64)>> = (0..calls.len()).map(|_| None).collect();
-        // Что вызов сделал с памятью: запись и отказ по правилу источника.
-        let mut remembered: Vec<(Option<MemoryChange>, Option<String>)> = (0..calls.len()).map(|_| (None, None)).collect();
+        // Что вызов своего инструмента сделал помимо ответа: запись в память, напоминание, отказ защиты.
+        let mut own: Vec<Own> = (0..calls.len()).map(|_| Own::default()).collect();
         let mut i = 0;
         while i < calls.len() {
             let Checked::Ready { def, .. } = &checked[i] else {
@@ -425,8 +483,51 @@ impl Agent {
                 if memory::is_tool(&calls[n].name) {
                     let t = Instant::now();
                     let done = memory::call(&memory::Asked { db: &self.db, conversation, user_text: &user_text(ctx) }, &calls[n].name, args);
-                    remembered[n] = (done.change, done.guard);
+                    own[n] = Own { memory: done.change, schedule: None, denied: done.guard.map(|why| ("memory_source", why)) };
                     replies[n] = Some((done.reply, t.elapsed().as_millis() as u64));
+                    continue;
+                }
+                if schedule::is_tool(&calls[n].name) {
+                    let t = Instant::now();
+                    let done = schedule::call(&schedule::Asked { db: &self.db, conversation, owner_text: &self.owner_words(ctx), now: &(self.now)() }, &calls[n].name, args);
+                    own[n] = Own { memory: None, schedule: done.change, denied: done.guard.map(|why| ("schedule_source", why)) };
+                    replies[n] = Some((done.reply, t.elapsed().as_millis() as u64));
+                    continue;
+                }
+                if web::is_tool(&calls[n].name) {
+                    // Запрос в сеть: сначала фильтр исходящего и предел на ход, потом сам поиск.
+                    let t = Instant::now();
+                    let query = args.get("query").and_then(Value::as_str).unwrap_or_default();
+                    let Some(search) = self.web.clone() else {
+                        replies[n] = Some((ToolReply { trusted: true, ..ToolReply::error("error", "[AIOWA] Поиск в сети не подключён.") }, 0));
+                        continue;
+                    };
+                    if report.web_searches >= self.cfg.web_searches {
+                        own[n].denied = Some(("web_limit", "предел запросов в сеть за ход".into()));
+                        replies[n] = Some((web::over_limit(self.cfg.web_searches), 0));
+                        continue;
+                    }
+                    match web::check(query, &self.owner_words(ctx), &self.db.results_texts(conversation)?) {
+                        Err(blocked) => {
+                            replies[n] = Some((web::refusal(&blocked), t.elapsed().as_millis() as u64));
+                            own[n].denied = Some(("web_filter", blocked.why.into()));
+                        }
+                        Ok(query) => {
+                            report.web_searches += 1;
+                            // В журнале — ровно то, что ушло наружу.
+                            self.journal(conversation, "web_query", json!({ "step": step, "query": query }));
+                            info!(conversation, chars = query.chars().count(), "агент: запрос в сеть");
+                            let cancel = cancel.clone();
+                            set.spawn(async move {
+                                let found = tokio::select! {
+                                    found = search.search(&query, &cancel) => found,
+                                    _ = cancel.cancelled() => Err("ход отменён".to_string()),
+                                    _ = tokio::time::sleep_until(deadline) => Err("вышло время хода".to_string()),
+                                };
+                                (n, web::reply(&query, found), t.elapsed().as_millis() as u64)
+                            });
+                        }
+                    }
                     continue;
                 }
                 if spawn::is_tool(&calls[n].name) {
@@ -552,12 +653,27 @@ impl Agent {
                 self.note_draft(conversation, step, &call.name, result_id, &check);
                 report.drafts.push(check);
             }
-            // Память: запись — в журнал (по ней окно показывает строку с «Отменить»), отказ по
-            // правилу источника — как сработавшая защита.
-            let (change, denied) = std::mem::take(&mut remembered[n]);
-            if let Some(why) = denied {
-                self.journal(conversation, "guard", json!({ "step": step, "why": "memory_source", "tool": call.name, "text": why }));
-                self.emit(Event::Guard(format!("Запись в память не сделана: {why}")));
+            // Свои инструменты: запись в память и напоминание — в журнал (по ним окно показывает строку
+            // с «Отменить»), отказ по правилу защиты — как сработавшая защита.
+            let Own { memory: change, schedule: scheduled, denied } = std::mem::take(&mut own[n]);
+            if let Some((code, why)) = denied {
+                self.journal(conversation, "guard", json!({ "step": step, "why": code, "tool": call.name, "text": why }));
+                self.emit(Event::Guard(match code {
+                    "memory_source" => format!("Запись в память не сделана: {why}"),
+                    "schedule_source" => format!("Напоминание не поставлено: {why}"),
+                    _ => format!("Запрос в сеть не отправлен: {why}"),
+                }));
+            }
+            if let Some(change) = scheduled {
+                let mut data = serde_json::to_value(&change).unwrap_or_default();
+                if let Some(map) = data.as_object_mut() {
+                    map.insert("step".into(), json!(step));
+                    map.insert("tool".into(), json!(call.name));
+                    map.insert("result_id".into(), json!(result_id));
+                }
+                self.journal(conversation, "schedule", data);
+                info!(conversation, schedule = change.schedule_id, op = %change.op, "агент: напоминание");
+                self.emit(Event::Schedule(change));
             }
             if let Some(change) = change {
                 let mut data = serde_json::to_value(&change).unwrap_or_default();

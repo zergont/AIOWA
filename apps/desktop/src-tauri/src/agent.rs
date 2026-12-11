@@ -7,7 +7,7 @@
 
 use crate::mcp::{Core, Group};
 use crate::mcp_tools::{self, ToolSpec};
-use aiowa_agent::{Agent, AgentConfig, AttachmentFact, Db, Event, GatewayModel, Level, Observer, ToolDef, ToolReply, Tools, TurnEnd, TurnReport};
+use aiowa_agent::{Agent, AgentConfig, AttachmentFact, Db, Event, GatewayModel, Level, Observer, ToolDef, ToolReply, Tools, TurnEnd, TurnReport, WebHit, WebSearch};
 use aiowa_ai::turn::Part;
 use aiowa_ai::{Cancel, Effort, Gateway, PrivacyMode, Profile};
 use aiowa_core::{AccountId, PersonKind};
@@ -28,6 +28,11 @@ const CLIENT: &str = "Агент AIOWA";
 /// окна в выпущенной сборке спрашивает их же; отладочная сборка — нет: прогоны идут на копиях базы.
 pub(crate) const ENABLED_KEY: &str = "agent.enabled";
 pub(crate) const DRAFTS_KEY: &str = "agent.drafts";
+/// Поиск в сети: выключатель и адрес поиска (пусто — поиск своего сервера модели).
+pub(crate) const WEB_KEY: &str = "agent.web_search";
+pub(crate) const WEB_URL_KEY: &str = "agent.web_search_url";
+/// Адрес поиска для запуска без окна, если он не тот, что у сервера модели.
+const SEARCH_URL_ENV: &str = "AIOWA_AGENT_SEARCH_URL";
 /// Проверочный режим: метка в теме письма; агенту отдаются только письма с ней.
 const ONLY_SUBJECT_ENV: &str = "AIOWA_AGENT_ONLY_SUBJECT";
 /// Инструменты MCP-сервера, которые встроенному агенту не нужны: файл на диске ему нечем открыть.
@@ -48,8 +53,45 @@ const USAGE: &str = "Запуск: aiowa --agent-run [параметры] \"пр
   --no-memory          без памяти: ни инструментов memory_*, ни оглавления заметок в запросе
   --executors N        сколько исполнителей работает одновременно (по умолчанию 1); 0 — без исполнителей
   --executor-model ИМЯ модель исполнителей на том же подключении (по умолчанию — модель агента)
+  --no-schedules       без напоминаний: ни инструментов schedule, ни правил о них в запросе
+  --web                разрешить поиск в сети (web_search) через поиск своего сервера модели
   --json               вывести итог хода в виде JSON
   --out ПУТЬ           записать вывод в файл (UTF-8), а не в stdout";
+
+// --- поиск в сети ----------------------------------------------------------------------------
+
+/// Поиск в сети через сервер моделей (`aiowa_ai::search`). Запрос сюда приходит после фильтра
+/// исходящего в ядре агента.
+pub(crate) struct GatewaySearch {
+    pub(crate) gateway: Arc<Gateway>,
+    pub(crate) url: url::Url,
+    /// Ключ подключения — только если поиск стоит на том же сервере, что и модель.
+    pub(crate) key: Option<SecretString>,
+}
+
+#[async_trait]
+impl WebSearch for GatewaySearch {
+    async fn search(&self, query: &str, cancel: &Cancel) -> Result<Vec<WebHit>, String> {
+        let found = self.gateway.search(&self.url, self.key.as_ref(), query, cancel).await.map_err(|e| e.to_string())?;
+        Ok(found.into_iter().map(|i| WebHit { n: i.n, title: i.title, url: i.url, text: i.text }).collect())
+    }
+}
+
+/// Адрес поиска, заданный владельцем.
+pub(crate) fn search_url(raw: &str) -> Result<url::Url, String> {
+    url::Url::parse(raw.trim()).ok().filter(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some()).ok_or_else(|| "Адрес поиска должен быть вида http://сервер:порт/v1/search".to_string())
+}
+
+/// Куда агент ходит за поиском в сети: заданный адрес, а без него — поиск своего сервера модели.
+/// Второе значение — слать ли туда ключ подключения: только на тот же сервер.
+pub(crate) fn search_target(profile: &Profile, custom: Option<&str>) -> Result<(url::Url, bool), String> {
+    let url = match custom.map(str::trim).filter(|u| !u.is_empty()) {
+        Some(raw) => search_url(raw)?,
+        None => aiowa_ai::search::default_url(profile).ok_or_else(|| "У облачной модели своего поиска в сети нет: задай адрес поиска (Настройки → ИИ)".to_string())?,
+    };
+    let with_key = profile.api_base().is_ok_and(|base| aiowa_ai::search::same_server(&url, &base));
+    Ok((url, with_key))
+}
 
 // --- инструменты почты -----------------------------------------------------------------------
 
@@ -294,6 +336,10 @@ struct Opts {
     executors: Option<usize>,
     /// Модель исполнителей на том же подключении.
     executor_model: Option<String>,
+    /// Без напоминаний: ни инструментов `schedule`, ни правил о них.
+    no_schedules: bool,
+    /// Поиск в сети разрешён.
+    web: bool,
 }
 
 /// Текст из файла UTF-8, без метки порядка байтов и пробелов по краям.
@@ -329,6 +375,8 @@ impl Opts {
                 "--drafts" => out.drafts = true,
                 "--json" => out.json = true,
                 "--no-memory" => out.no_memory = true,
+                "--no-schedules" => out.no_schedules = true,
+                "--web" => out.web = true,
                 "--profile" => out.profile = Some(value("--profile")?),
                 "--model" => out.model = Some(value("--model")?),
                 "--effort" => out.effort = Some(effort(&value("--effort")?)?),
@@ -424,6 +472,7 @@ fn print_event(event: Event, pad: &str) {
             }
         }
         Event::Memory(m) => eprintln!("{pad}  память: {} «{}», версия {}", m.op, m.name, m.version),
+        Event::Schedule(s) => eprintln!("{pad}  напоминание № {}: {} ({})", s.schedule_id, s.op, s.when),
         Event::Guard(text) => eprintln!("{pad}  защита: {text}"),
         Event::Compressed(c) => eprintln!("{pad}  сжатие контекста: {} -> {} токенов, свёрнуто результатов {}, убрано картинок {}", c.before_tokens, c.after_tokens, c.results_collapsed, c.images_dropped),
         Event::Notice(text) => eprintln!("{pad}  {text}"),
@@ -452,6 +501,7 @@ fn report_json(r: &TurnReport, transcript: &Value) -> Value {
         "output_tokens": r.output_tokens,
         "duration_ms": r.duration_ms,
         "executor_runs": r.executor_runs,
+        "web_searches": r.web_searches,
         "drafts": r.drafts.iter().map(|d| json!({ "draft_id": d.draft_id, "marks": d.marks, "sources": d.sources })).collect::<Vec<_>>(),
     })
 }
@@ -493,9 +543,19 @@ async fn run(core: Arc<Core>, opts: Opts) -> Result<(TurnReport, Value), String>
         },
         memory: !opts.no_memory,
         executors: opts.executors.map_or(defaults.executors, |n| n.min(4)),
+        schedules: !opts.no_schedules,
         ..defaults
     };
     let gateway = Arc::new(gateway);
+    // Поиск в сети — только по флагу: адрес из окружения или поиск своего сервера модели.
+    let search = if opts.web {
+        let custom = std::env::var(SEARCH_URL_ENV).ok().or_else(|| store.get_state(account, WEB_URL_KEY).ok().flatten());
+        let (url, with_key) = search_target(&profile, custom.as_deref())?;
+        eprintln!("Поиск в сети разрешён.");
+        Some(GatewaySearch { gateway: gateway.clone(), url, key: if with_key { key.clone() } else { None } })
+    } else {
+        None
+    };
     // Исполнители: другая модель того же подключения, если она названа.
     let executor = opts.executor_model.clone().or_else(env_executor_model).filter(|m| *m != profile.model && cfg.executors > 0).map(|model| GatewayModel { gateway: gateway.clone(), profile: Profile { model, ..profile.clone() }, key: key.clone(), mode });
     let model = Arc::new(GatewayModel { gateway, profile, key, mode });
@@ -504,6 +564,9 @@ async fn run(core: Arc<Core>, opts: Opts) -> Result<(TurnReport, Value), String>
     if let Some(executor) = executor {
         eprintln!("Исполнители: модель {}.", executor.profile.model);
         agent = agent.with_executor_model(Arc::new(executor));
+    }
+    if let Some(search) = search {
+        agent = agent.with_web_search(Arc::new(search));
     }
     let conversation = match opts.conversation {
         Some(id) => id,
@@ -584,6 +647,8 @@ mod tests {
         assert!(!opts.no_memory, "память включена, пока её не выключили");
         let with = Opts::parse(args(&["--agent-run", "--executors", "0", "--executor-model", "flashnext", "привет"])).expect("разбор");
         assert_eq!((with.executors, with.executor_model.as_deref(), opts.executors), (Some(0), Some("flashnext"), None));
+        let outward = Opts::parse(args(&["--agent-run", "--web", "--no-schedules", "привет"])).expect("разбор");
+        assert_eq!((outward.web, outward.no_schedules, opts.web, opts.no_schedules), (true, true, false, false), "поиск в сети — только по флагу");
         assert!(Opts::parse(args(&["--agent-run"])).unwrap_err().contains("Нужна просьба"));
         assert!(Opts::parse(args(&["--agent-run", "--steps", "много", "привет"])).unwrap_err().contains("целое число"));
         assert!(Opts::parse(args(&["--agent-run", "--send", "привет"])).unwrap_err().contains("Неизвестный параметр --send"));

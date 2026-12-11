@@ -9,6 +9,7 @@ use crate::db::{ConversationState, Db, DbResult, JournalRow};
 use crate::guard::Mark;
 use crate::labels;
 use crate::memory::MemoryChange;
+use crate::schedule::ScheduleChange;
 use aiowa_ai::turn::{Part, TurnMessage};
 use serde::Serialize;
 use serde_json::Value;
@@ -73,6 +74,8 @@ pub struct Step {
     pub draft: Option<DraftNote>,
     /// Запись в память, сделанная шагом: какая заметка и какая версия получилась.
     pub memory: Option<MemoryChange>,
+    /// Напоминание, поставленное или отменённое шагом.
+    pub schedule: Option<ScheduleChange>,
     /// Работа исполнителя, если шаг его запустил.
     pub child: Option<ChildRun>,
     /// Письмо, беседа или вложение, которое читает шаг.
@@ -153,7 +156,7 @@ pub fn build(db: &Db, conversation: i64) -> DbResult<Vec<Item>> {
         }
     }
     let by_result = |kind: &str| -> HashMap<i64, &JournalRow> { turns.iter().flatten().filter(|r| r.kind == kind).filter_map(|r| Some((r.data.get("result_id")?.as_i64()?, r))).collect() };
-    let (calls, drafts, memory) = (by_result("tool_call"), by_result("draft"), by_result("memory"));
+    let (calls, drafts, memory, schedules) = (by_result("tool_call"), by_result("draft"), by_result("memory"), by_result("schedule"));
     // Исполнители по ходам: номер вызова → разговоры исполнителей, в порядке запуска.
     let mut spawned: Vec<HashMap<&str, VecDeque<i64>>> = turns.iter().map(|_| HashMap::new()).collect();
     for (n, rows) in turns.iter().enumerate() {
@@ -190,7 +193,7 @@ pub fn build(db: &Db, conversation: i64) -> DbResult<Vec<Item>> {
                     .iter()
                     .map(|c| {
                         let args = c.args().unwrap_or_default();
-                        Step { call_id: c.id.clone(), tool: c.name.clone(), label: labels::label(&c.name, &args), state: "pending", note: None, chars: None, images: None, ms: None, draft: None, memory: None, child: None, target: labels::target(&c.name, &args) }
+                        Step { call_id: c.id.clone(), tool: c.name.clone(), label: labels::label(&c.name, &args), state: "pending", note: None, chars: None, images: None, ms: None, draft: None, memory: None, schedule: None, child: None, target: labels::target(&c.name, &args) }
                     })
                     .collect();
                 for step in steps.iter_mut().filter(|s| crate::spawn::is_tool(&s.tool)) {
@@ -217,6 +220,7 @@ pub fn build(db: &Db, conversation: i64) -> DbResult<Vec<Item>> {
                         step.images = Some(brief.images);
                         step.ms = calls.get(&id).and_then(|row| row.data.get("ms").and_then(Value::as_u64));
                         step.memory = memory.get(&id).and_then(|row| serde_json::from_value(row.data.clone()).ok());
+                        step.schedule = schedules.get(&id).and_then(|row| serde_json::from_value(row.data.clone()).ok());
                         step.draft = drafts.get(&id).map(|row| DraftNote {
                             draft_id: row.data.get("draft_id").and_then(Value::as_str).unwrap_or_default().to_string(),
                             tool: brief.tool.clone(),

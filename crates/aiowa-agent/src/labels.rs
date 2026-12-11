@@ -65,6 +65,20 @@ pub fn label(tool: &str, args: &Map<String, Value>) -> String {
             Some(task) => format!("Поручаю исполнителю: {}", short(task, 100)),
             None => "Поручаю исполнителю".into(),
         },
+        "schedule" => match text(args, "task") {
+            Some(task) => format!("Ставлю напоминание: {}", short(task, 80)),
+            None => "Ставлю напоминание".into(),
+        },
+        "list_schedules" => "Смотрю напоминания".into(),
+        "cancel_schedule" => match args.get("id").and_then(Value::as_i64) {
+            Some(id) => format!("Отменяю напоминание № {id}"),
+            None => "Отменяю напоминание".into(),
+        },
+        // Запрос в сеть показывается целиком: владелец видит, что именно ушло наружу.
+        "web_search" => match text(args, "query") {
+            Some(q) => format!("Ищу в сети: {}", short(q, 200)),
+            None => "Ищу в сети".into(),
+        },
         other => format!("Вызываю {other}"),
     }
 }

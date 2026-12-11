@@ -1,6 +1,6 @@
 //! База агента `agent.db` (`docs/agent-design.md` § 8): разговоры и сообщения, сохранённые
-//! результаты инструментов, пометки подготовленных писем, журнал и память (заметки с версиями —
-//! работа с ними в модуле `memory`).
+//! результаты инструментов, пометки подготовленных писем, журнал, память (заметки с версиями —
+//! работа с ними в модуле `memory`) и напоминания (модуль `schedule`).
 //!
 //! Файл лежит рядом с `mail.db`, но схема своя и почтовую не трогает. В базе — содержимое писем:
 //! требования к файлу те же, что к `mail.db`.
@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// Версия схемы `agent.db` (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
@@ -130,8 +130,54 @@ ALTER TABLE conversations ADD COLUMN parent INTEGER REFERENCES conversations(id)
 CREATE INDEX conversations_parent ON conversations(parent) WHERE parent IS NOT NULL;
 ";
 
+/// Схема 4 (шаг А6): напоминания и их запуски. Разговор, начатый напоминанием, помнит его номер.
+const SCHEMA_V4: &str = "
+CREATE TABLE schedules(
+    -- номер не достаётся другому напоминанию после удаления: по нему о напоминании говорят с владельцем
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_ms INTEGER NOT NULL,
+    updated_ms INTEGER NOT NULL,
+    -- agent — поставил агент по просьбе владельца; owner — владелец в окне
+    author TEXT NOT NULL,
+    -- разговор, в котором поставлено (у поставленных в окне его нет)
+    conversation_id INTEGER,
+    -- задача: что агент сделает, когда напоминание сработает
+    task TEXT NOT NULL,
+    -- письмо, к которому относится напоминание
+    message_id INTEGER,
+    -- once — разовое (at_ms); repeat — по дням недели: time_min — минуты от полуночи по часам
+    -- компьютера, days — биты дней с понедельника
+    kind TEXT NOT NULL,
+    at_ms INTEGER,
+    time_min INTEGER,
+    days INTEGER,
+    -- active — ждёт срока; done — разовое сработало; cancelled — отменено
+    state TEXT NOT NULL DEFAULT 'active',
+    -- ближайший срок; NULL — больше не сработает
+    next_ms INTEGER
+);
+CREATE INDEX schedules_next ON schedules(next_ms) WHERE state = 'active';
+
+CREATE TABLE schedule_runs(
+    id INTEGER PRIMARY KEY,
+    schedule_id INTEGER NOT NULL REFERENCES schedules(id) ON DELETE CASCADE,
+    -- срок, к которому относится запуск, и когда запуск начался на самом деле
+    due_ms INTEGER NOT NULL,
+    started_ms INTEGER NOT NULL,
+    finished_ms INTEGER,
+    -- сколько сроков пропущено до этого запуска (программа была закрыта)
+    missed INTEGER NOT NULL DEFAULT 0,
+    conversation_id INTEGER,
+    -- чем кончился ход: код, как у хода агента; not_ready — агент был не готов; пусто — запуск оборван
+    outcome TEXT
+);
+CREATE INDEX schedule_runs_schedule ON schedule_runs(schedule_id, id);
+
+ALTER TABLE conversations ADD COLUMN schedule INTEGER;
+";
+
 /// Переходы схемы после первой: номер версии и что выполнить.
-const MIGRATIONS: &[(i64, &str)] = &[(2, SCHEMA_V2), (3, SCHEMA_V3)];
+const MIGRATIONS: &[(i64, &str)] = &[(2, SCHEMA_V2), (3, SCHEMA_V3), (4, SCHEMA_V4)];
 
 /// Разговор и разговоры его исполнителей: условие для `conversation_id` с параметром `?1`.
 const FAMILY: &str = "(conversation_id = ?1 OR conversation_id IN (SELECT id FROM conversations WHERE parent = ?1))";
@@ -240,6 +286,8 @@ pub struct ConversationRow {
     pub step: i64,
     pub created_ms: i64,
     pub updated_ms: i64,
+    /// Напоминание, которое начало этот разговор (ход без владельца).
+    pub schedule: Option<i64>,
 }
 
 pub struct Db {
@@ -412,6 +460,15 @@ impl Db {
         })
     }
 
+    /// Разговор, начатый напоминанием: ход в нём идёт без владельца.
+    pub fn conversation_scheduled(&self, title: &str, schedule: i64) -> DbResult<i64> {
+        self.with(|c| {
+            let now = now_ms();
+            c.execute("INSERT INTO conversations(created_ms, updated_ms, title, schedule) VALUES (?1, ?1, ?2, ?3)", params![now, title, schedule])?;
+            Ok(c.last_insert_rowid())
+        })
+    }
+
     /// Разговоры исполнителей, запущенных из разговора, по порядку.
     pub fn conversation_children(&self, parent: i64) -> DbResult<Vec<i64>> {
         self.with(|c| {
@@ -437,8 +494,8 @@ impl Db {
     pub fn conversations(&self) -> DbResult<Vec<ConversationRow>> {
         self.recover()?;
         self.with(|c| {
-            let mut st = c.prepare("SELECT id, title, state, step, created_ms, updated_ms FROM conversations WHERE parent IS NULL ORDER BY updated_ms DESC, id DESC")?;
-            let rows = st.query_map([], |r| Ok(ConversationRow { id: r.get(0)?, title: r.get(1)?, state: ConversationState::parse(&r.get::<_, String>(2)?), step: r.get(3)?, created_ms: r.get(4)?, updated_ms: r.get(5)? }))?;
+            let mut st = c.prepare("SELECT id, title, state, step, created_ms, updated_ms, schedule FROM conversations WHERE parent IS NULL ORDER BY updated_ms DESC, id DESC")?;
+            let rows = st.query_map([], |r| Ok(ConversationRow { id: r.get(0)?, title: r.get(1)?, state: ConversationState::parse(&r.get::<_, String>(2)?), step: r.get(3)?, created_ms: r.get(4)?, updated_ms: r.get(5)?, schedule: r.get(6)? }))?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
     }
@@ -611,6 +668,17 @@ impl Db {
         })
     }
 
+    /// Тексты всего, что прочитано из почты в разговоре и у его исполнителей: результаты
+    /// инструментов почты, итоги исполнителей, заметки памяти. Выдачи поиска в сети здесь нет.
+    /// По этим текстам фильтр исходящего ищет дословные отрывки в запросе в сеть (§ 6, п. 8).
+    pub fn results_texts(&self, conversation: i64) -> DbResult<Vec<String>> {
+        self.with(|c| {
+            let mut st = c.prepare(&format!("SELECT text FROM results WHERE {FAMILY} AND is_error = 0 AND tool NOT IN ('web_search', 'read_result') ORDER BY id"))?;
+            let rows = st.query_map([conversation], |r| r.get::<_, String>(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+    }
+
     /// Сведения о сохранённых результатах разговора. Текст отдаётся только у инструментов из
     /// `with_text`: остальным окну хватает размера.
     pub fn results_brief(&self, conversation: i64, with_text: &[&str]) -> DbResult<Vec<ResultBrief>> {
@@ -720,8 +788,8 @@ mod tests {
             let db = Db::open(&path).expect("база");
             let c = db.conversation_new("старый разговор").expect("разговор");
             db.journal_add(Some(c), "user_request", &json!({ "text": "проба" })).expect("журнал");
-            // Вернуть базе вид версии 1: ни памяти, ни разговоров исполнителей в ней не было.
-            db.raw(|conn| conn.execute_batch("DROP TABLE note_versions; DROP TABLE notes; DROP INDEX conversations_parent; ALTER TABLE conversations DROP COLUMN parent; PRAGMA user_version = 1;")).expect("откат схемы");
+            // Вернуть базе вид версии 1: ни памяти, ни разговоров исполнителей, ни напоминаний в ней не было.
+            db.raw(|conn| conn.execute_batch("DROP TABLE schedule_runs; DROP INDEX schedules_next; DROP TABLE schedules; ALTER TABLE conversations DROP COLUMN schedule; DROP TABLE note_versions; DROP TABLE notes; DROP INDEX conversations_parent; ALTER TABLE conversations DROP COLUMN parent; PRAGMA user_version = 1;")).expect("откат схемы");
             c
         };
         let db = Db::open(&path).expect("обновление");
@@ -733,6 +801,11 @@ mod tests {
         let child = db.conversation_child(c, "исполнитель").expect("дочерний разговор");
         assert_eq!(db.conversation_children(c).expect("исполнители"), vec![child]);
         assert_eq!(db.conversations().expect("список").iter().map(|row| row.id).collect::<Vec<_>>(), vec![c]);
+        // И напоминания: разговор, начатый напоминанием, помнит его номер.
+        assert!(crate::schedule::list(&db).expect("напоминания").is_empty());
+        let by_schedule = db.conversation_scheduled("по напоминанию", 7).expect("разговор напоминания");
+        assert_eq!(db.conversation(by_schedule).expect("разговор").and_then(|row| row.schedule), Some(7));
+        assert_eq!(db.conversation(c).expect("разговор").and_then(|row| row.schedule), None);
         // Повторное открытие ничего не ломает; база новее программы не открывается.
         drop(db);
         let db = Db::open(&path).expect("повторное открытие");

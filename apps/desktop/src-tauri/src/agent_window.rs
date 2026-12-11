@@ -18,8 +18,14 @@
 //! Память (§ 9, шаг А4) — заметки в базе агента. Раздел «Память» окна читает и правит их командами
 //! `agent_memory_*`: правка владельца — такая же новая версия, как запись агента, и с той же
 //! проверкой «заметку тем временем не изменили».
+//!
+//! Напоминания (§ 11, шаг А6) — в модуле `schedules`: часы, запуск хода в срок, уведомление и
+//! команды раздела «Напоминания». Поиск в сети (`agent.web_search`, `agent.web_search_url`) агент
+//! получает, только когда владелец его включил.
 
-use crate::agent::{effort, MailTools, DRAFTS_KEY, ENABLED_KEY, INSTRUCTIONS_KEY};
+pub(crate) mod schedules;
+
+use crate::agent::{effort, search_target, GatewaySearch, MailTools, DRAFTS_KEY, ENABLED_KEY, INSTRUCTIONS_KEY, WEB_KEY, WEB_URL_KEY};
 use crate::ai::{key_get, AiConfig, AiState};
 use crate::mcp::Core;
 use crate::sync::SyncState;
@@ -74,6 +80,8 @@ pub(crate) struct AgentService {
     gateway: Mutex<Option<Arc<Gateway>>>,
     /// Ходы этого процесса: разговор → отмена.
     turns: Mutex<HashMap<i64, Cancel>>,
+    /// Владельцу уже сказано, что напоминание ждёт готовности агента: второй раз не говорим.
+    schedule_warned: std::sync::atomic::AtomicBool,
 }
 
 fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -141,6 +149,10 @@ pub(crate) struct AgentSettingsDto {
     executors: usize,
     /// Подключение для исполнителей; `None` — та же модель, что у агента.
     executor_profile: Option<String>,
+    /// Агенту разрешено искать в сети.
+    web_search: bool,
+    /// Адрес поиска; `None` — поиск своего сервера модели.
+    web_search_url: Option<String>,
 }
 
 /// Изменение настроек; `null` у подключения и глубины — снять.
@@ -155,6 +167,9 @@ pub(crate) struct AgentSettingsPatch {
     executors: Option<usize>,
     #[serde(default, deserialize_with = "some")]
     executor_profile: Option<Option<String>>,
+    web_search: Option<bool>,
+    #[serde(default, deserialize_with = "some")]
+    web_search_url: Option<Option<String>>,
 }
 
 /// `null` в JSON — `Some(None)`, отсутствие поля — `None`.
@@ -172,6 +187,9 @@ fn settings_from(get: impl Fn(&str) -> Option<String>) -> AgentSettingsDto {
         // Не задано или мусор — один исполнитель: на одной видеокарте длинные запросы идут по очереди.
         executors: text(EXECUTORS_KEY).and_then(|v| v.parse::<usize>().ok()).map_or(1, |n| n.min(EXECUTORS_MAX)),
         executor_profile: text(EXECUTOR_PROFILE_KEY),
+        // Наружу агент не пишет, пока владелец не разрешил.
+        web_search: get(WEB_KEY).is_some_and(|v| v == "1"),
+        web_search_url: text(WEB_URL_KEY),
     }
 }
 
@@ -192,6 +210,8 @@ struct Ready {
     executor: Option<(Profile, Option<SecretString>)>,
     /// Проверочный режим отладочной сборки: метка в теме, без которой письмо агенту не показывается.
     only: Option<String>,
+    /// Поиск в сети: адрес и слать ли туда ключ подключения; `None` — агент в сети не ищет.
+    web: Option<(url::Url, bool)>,
 }
 
 /// Подключение исполнителей: назначенное, если оно ещё есть (удалили — работает модель агента).
@@ -249,7 +269,10 @@ fn ready(store: &Store, account: AccountId) -> Result<Ready, String> {
             (profile, key, executor)
         }
     };
-    Ok(Ready { key, profile, mode: ai.mode, drafts: agent.drafts, effort, executors: agent.executors, executor, only })
+    // Поиск включён, а адреса нет (облачная модель без своего поиска): ход идёт без поиска, о
+    // причине говорит строка состояния (`agent_status`).
+    let web = if agent.web_search { search_target(&profile, agent.web_search_url.as_deref()).ok() } else { None };
+    Ok(Ready { key, profile, mode: ai.mode, drafts: agent.drafts, effort, executors: agent.executors, executor, only, web })
 }
 
 /// Что окну «Агент» нужно знать до первой просьбы: готов ли агент и какая модель будет работать.
@@ -267,6 +290,10 @@ pub(crate) struct AgentStatusDto {
     executors: usize,
     /// Модель исполнителей, если она своя.
     executor_model: Option<String>,
+    /// Агент ищет в сети: выключатель включён и адрес поиска известен.
+    web_search: bool,
+    /// Поиск включён, но работать не будет: почему.
+    web_search_problem: Option<String>,
 }
 
 #[tauri::command(async)]
@@ -293,6 +320,11 @@ pub(crate) fn agent_settings_set(patch: AgentSettingsPatch, app: AppHandle, stat
     if patch.executors.is_some_and(|n| n > EXECUTORS_MAX) {
         return Err(format!("Исполнителей одновременно — не больше {EXECUTORS_MAX}"));
     }
+    if let Some(Some(url)) = &patch.web_search_url
+        && !url.trim().is_empty()
+    {
+        crate::agent::search_url(url)?;
+    }
     flag(ENABLED_KEY, patch.enabled)?;
     flag(DRAFTS_KEY, patch.drafts)?;
     if let Some(profile) = &patch.profile {
@@ -307,8 +339,12 @@ pub(crate) fn agent_settings_set(patch: AgentSettingsPatch, app: AppHandle, stat
     if let Some(profile) = &patch.executor_profile {
         store.set_state(account, EXECUTOR_PROFILE_KEY, profile.as_deref()).map_err(err)?;
     }
+    flag(WEB_KEY, patch.web_search)?;
+    if let Some(url) = &patch.web_search_url {
+        store.set_state(account, WEB_URL_KEY, url.as_deref().map(str::trim).filter(|u| !u.is_empty())).map_err(err)?;
+    }
     let now = settings(store, account);
-    info!(enabled = now.enabled, drafts = now.drafts, model_set = now.profile.is_some(), effort = ?now.effort, executors = now.executors, executor_model_set = now.executor_profile.is_some(), "настройки агента изменены");
+    info!(enabled = now.enabled, drafts = now.drafts, model_set = now.profile.is_some(), effort = ?now.effort, executors = now.executors, executor_model_set = now.executor_profile.is_some(), web_search = now.web_search, web_search_url_set = now.web_search_url.is_some(), "настройки агента изменены");
     let _ = app.emit(SETTINGS_EVENT, ());
     Ok(now)
 }
@@ -324,7 +360,11 @@ pub(crate) fn agent_status(state: State<'_, AppState>) -> CmdResult<AgentStatusD
         Ok(r) => r.executor.as_ref().map(|(p, _)| p.model.clone()),
         Err(_) => executor_of(&ai, &agent).ok().flatten().map(|p| p.model),
     };
+    // Поиск в сети: включён ли и есть ли куда ходить.
+    let web = if agent.web_search { profile.map(|p| search_target(p, agent.web_search_url.as_deref()).map(|_| ())) } else { None };
     Ok(AgentStatusDto {
+        web_search: matches!(web, Some(Ok(()))),
+        web_search_problem: web.and_then(Result::err),
         ready: checked.is_ok(),
         problem: checked.as_ref().err().cloned(),
         profile_name: profile.map(|p| p.name.clone()),
@@ -349,10 +389,12 @@ pub(crate) struct ConversationDto {
     step: i64,
     created_ms: i64,
     updated_ms: i64,
+    /// Напоминание, которое начало этот разговор.
+    schedule: Option<i64>,
 }
 
 fn conversation_dto(row: ConversationRow) -> ConversationDto {
-    ConversationDto { id: row.id, title: row.title, state: row.state.code(), step: row.step, created_ms: row.created_ms, updated_ms: row.updated_ms }
+    ConversationDto { id: row.id, title: row.title, state: row.state.code(), step: row.step, created_ms: row.created_ms, updated_ms: row.updated_ms, schedule: row.schedule }
 }
 
 /// Подпись к письму, беседе или вложению, на которое смотрит шаг: по ней шаг узнаётся в списке.
@@ -395,6 +437,9 @@ pub(crate) struct ConversationView {
     /// Заметки, в которые писали шаги разговора: какая у них версия сейчас. Запись агента можно
     /// отменить, пока её версия — последняя.
     notes: HashMap<i64, NoteState>,
+    /// Напоминания, которые ставили или отменяли шаги разговора: что с ними сейчас — `active`,
+    /// `done`, `cancelled`; удалённого здесь нет.
+    schedules: HashMap<i64, String>,
     /// Ход этого разговора идёт в этой программе: его можно остановить.
     stoppable: bool,
 }
@@ -425,7 +470,7 @@ pub(crate) fn agent_conversation(id: i64, state: State<'_, AppState>, service: S
     db.recover().map_err(err)?;
     let row = db.conversation(id).map_err(err)?.ok_or_else(|| "Разговора больше нет".to_string())?;
     let items = transcript::build(&db, id).map_err(err)?;
-    let (mut hints, mut drafts, mut notes) = (HashMap::new(), HashMap::new(), HashMap::new());
+    let (mut hints, mut drafts, mut notes, mut schedules) = (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
     // Шаги разговора и шаги исполнителей, запущенных ими.
     let own = items.iter().flat_map(|i| if let Item::Assistant { steps, .. } = i { steps.as_slice() } else { &[] });
     for step in own.flat_map(|s| std::iter::once(s).chain(s.child.iter().flat_map(|c| c.steps.iter()))) {
@@ -439,6 +484,12 @@ pub(crate) fn agent_conversation(id: i64, state: State<'_, AppState>, service: S
         }
         if let Some(d) = &step.draft {
             drafts.entry(d.draft_id.clone()).or_insert_with(|| draft_state(&state.store, &d.draft_id));
+        }
+        if let Some(s) = &step.schedule
+            && !schedules.contains_key(&s.schedule_id)
+            && let Some(now) = aiowa_agent::schedule::get(&db, s.schedule_id).map_err(err)?
+        {
+            schedules.insert(s.schedule_id, now.state);
         }
         if let Some(m) = &step.memory {
             if !notes.contains_key(&m.note_id)
@@ -457,7 +508,7 @@ pub(crate) fn agent_conversation(id: i64, state: State<'_, AppState>, service: S
             }
         }
     }
-    Ok(ConversationView { conversation: conversation_dto(row), items, hints, drafts, notes, stoppable: service.running(id) })
+    Ok(ConversationView { conversation: conversation_dto(row), items, hints, drafts, notes, schedules, stoppable: service.running(id) })
 }
 
 #[tauri::command(async)]
@@ -512,7 +563,7 @@ fn happened(event: Event) -> Option<Happened> {
         Event::Text(text) => Happened::Text { text },
         Event::Reasoning(text) => Happened::Reasoning { text },
         Event::Usage { step, input_tokens, output_tokens, ms, .. } => Happened::Usage { step, input_tokens, output_tokens, ms },
-        Event::Step { .. } | Event::StepDone { .. } | Event::Draft(_) | Event::Memory(_) => Happened::Changed,
+        Event::Step { .. } | Event::StepDone { .. } | Event::Draft(_) | Event::Memory(_) | Event::Schedule(_) => Happened::Changed,
         Event::Guard(text) => Happened::Guard { text },
         Event::Compressed(c) => Happened::Notice { text: format!("Разговор длинный: старые результаты свёрнуты ({} → {} тыс. токенов)", c.before_tokens / 1000, c.after_tokens / 1000) },
         Event::Notice(text) => Happened::Notice { text },
@@ -546,6 +597,9 @@ impl Observer for ToWindow {
         if matches!(event, Event::Memory(_)) {
             memory_changed(&self.app);
         }
+        if matches!(event, Event::Schedule(_)) {
+            schedules::changed(&self.app);
+        }
         if let Some(happened) = happened(event) {
             emit(&self.app, self.conversation, happened);
         }
@@ -556,6 +610,33 @@ fn one_line(text: &str, max: usize) -> String {
     let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
     let flat = line.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.chars().count() <= max { flat } else { format!("{}…", flat.chars().take(max - 1).collect::<String>()) }
+}
+
+/// Собрать агента для хода в разговоре `conversation`. `scheduled` — ход по напоминанию: новых
+/// напоминаний он не ставит, и в журнале обращений к моделям он записан отдельной функцией.
+fn build_agent(app: &AppHandle, state: &AppState, sync: &Arc<SyncState>, service: &AgentService, ready: Ready, conversation: i64, scheduled: bool) -> CmdResult<Agent> {
+    let Ready { profile, key, mode, drafts, effort, executors, executor, only, web } = ready;
+    let db = service.db(state)?;
+    let mut cfg = AgentConfig { effort, executors, instructions: db.meta_get(INSTRUCTIONS_KEY).ok().flatten().unwrap_or_default(), schedules: !scheduled, ..AgentConfig::default() };
+    if scheduled {
+        cfg.feature = "агент: напоминание";
+    }
+    let (model_name, place) = (profile.model.clone(), profile.place());
+    let gateway = service.gateway(state)?;
+    let search = web.map(|(url, with_key)| GatewaySearch { gateway: gateway.clone(), url, key: if with_key { key.clone() } else { None } });
+    let model = Arc::new(GatewayModel { gateway: gateway.clone(), profile, key, mode });
+    let tools = Arc::new(MailTools::new(service.core(state, sync), drafts, only.clone(), db.clone()));
+    let executor_name = executor.as_ref().map(|(p, _)| p.model.clone());
+    let mut agent = Agent::new(model, tools, Arc::new(ToWindow { app: app.clone(), conversation }), db, cfg);
+    if let Some((profile, key)) = executor {
+        agent = agent.with_executor_model(Arc::new(GatewayModel { gateway, profile, key, mode }));
+    }
+    let web_search = search.is_some();
+    if let Some(search) = search {
+        agent = agent.with_web_search(Arc::new(search));
+    }
+    info!(conversation, model = %model_name, ?place, drafts, executors, executor_model = ?executor_name, web_search, scheduled, guarded = only.is_some(), "агент: ход начат из окна");
+    Ok(agent)
 }
 
 /// Начать ход: `conversation` — продолжить разговор, без него — новый. Возвращает номер разговора
@@ -569,7 +650,8 @@ pub(crate) async fn agent_ask(conversation: Option<i64>, text: String, app: AppH
     if text.chars().count() > REQUEST_CHARS {
         return Err(format!("Просьба длиннее {REQUEST_CHARS} символов: сократи её"));
     }
-    let Ready { profile, key, mode, drafts, effort, executors, executor, only } = ready(&state.store, state.account)?;
+    let ready = ready(&state.store, state.account)?;
+    let only = ready.only.clone();
     let db = service.db(&state)?;
     let conversation = match conversation {
         Some(id) => {
@@ -581,19 +663,9 @@ pub(crate) async fn agent_ask(conversation: Option<i64>, text: String, app: AppH
         }
         None => db.conversation_new(&one_line(&text, TITLE_CHARS)).map_err(err)?,
     };
-    let cfg = AgentConfig { effort, executors, instructions: db.meta_get(INSTRUCTIONS_KEY).ok().flatten().unwrap_or_default(), ..AgentConfig::default() };
-    let (model_name, place) = (profile.model.clone(), profile.place());
-    let gateway = service.gateway(&state)?;
-    let model = Arc::new(GatewayModel { gateway: gateway.clone(), profile, key, mode });
-    let tools = Arc::new(MailTools::new(service.core(&state, &sync), drafts, only.clone(), db.clone()));
-    let executor_name = executor.as_ref().map(|(p, _)| p.model.clone());
-    let mut agent = Agent::new(model, tools, Arc::new(ToWindow { app: app.clone(), conversation }), db, cfg);
-    if let Some((profile, key)) = executor {
-        agent = agent.with_executor_model(Arc::new(GatewayModel { gateway, profile, key, mode }));
-    }
+    let agent = build_agent(&app, &state, &sync, &service, ready, conversation, false)?;
     let cancel = Cancel::new();
     locked(&service.turns).insert(conversation, cancel.clone());
-    info!(conversation, model = %model_name, ?place, drafts, executors, executor_model = ?executor_name, guarded = only.is_some(), "агент: ход начат из окна");
     let service = service.inner().clone();
     tauri::async_runtime::spawn(async move {
         emit(&app, conversation, Happened::TurnStart);
@@ -911,7 +983,7 @@ mod tests {
     }
 
     fn agent(enabled: bool, profile: Option<&str>) -> AgentSettingsDto {
-        AgentSettingsDto { enabled, drafts: false, profile: profile.map(str::to_string), effort: None, executors: 1, executor_profile: None }
+        AgentSettingsDto { enabled, drafts: false, profile: profile.map(str::to_string), effort: None, executors: 1, executor_profile: None, web_search: false, web_search_url: None }
     }
 
     #[test]
@@ -933,12 +1005,13 @@ mod tests {
     #[test]
     fn settings_are_read_from_state() {
         let stored = |pairs: &'static [(&'static str, &'static str)]| move |key: &str| pairs.iter().find(|(k, _)| *k == key).map(|(_, v)| v.to_string());
-        assert_eq!(settings_from(stored(&[])), AgentSettingsDto { enabled: false, drafts: false, profile: None, effort: None, executors: 1, executor_profile: None });
-        let on = settings_from(stored(&[("agent.enabled", "1"), ("agent.drafts", "1"), ("agent.profile", " p1 "), ("agent.effort", "xhigh"), ("agent.executors", "3"), ("agent.executor_profile", "p2")]));
-        assert_eq!(on, AgentSettingsDto { enabled: true, drafts: true, profile: Some("p1".into()), effort: Some("xhigh".into()), executors: 3, executor_profile: Some("p2".into()) });
+        // Пока ничего не задано, агент выключен, писем не готовит и в сети не ищет.
+        assert_eq!(settings_from(stored(&[])), AgentSettingsDto { enabled: false, drafts: false, profile: None, effort: None, executors: 1, executor_profile: None, web_search: false, web_search_url: None });
+        let on = settings_from(stored(&[("agent.enabled", "1"), ("agent.drafts", "1"), ("agent.profile", " p1 "), ("agent.effort", "xhigh"), ("agent.executors", "3"), ("agent.executor_profile", "p2"), ("agent.web_search", "1"), ("agent.web_search_url", " http://192.168.0.10:4000/v1/search ")]));
+        assert_eq!(on, AgentSettingsDto { enabled: true, drafts: true, profile: Some("p1".into()), effort: Some("xhigh".into()), executors: 3, executor_profile: Some("p2".into()), web_search: true, web_search_url: Some("http://192.168.0.10:4000/v1/search".into()) });
         // Мусор в глубине рассуждений — как не задано; «0» — выключено.
         let odd = settings_from(stored(&[("agent.enabled", "0"), ("agent.effort", "огромная"), ("agent.profile", ""), ("agent.executors", "много")]));
-        assert_eq!(odd, AgentSettingsDto { enabled: false, drafts: false, profile: None, effort: None, executors: 1, executor_profile: None });
+        assert_eq!(odd, AgentSettingsDto { enabled: false, drafts: false, profile: None, effort: None, executors: 1, executor_profile: None, web_search: false, web_search_url: None });
         // Исполнителей — от нуля (агент обходится без них) до четырёх.
         assert_eq!(settings_from(stored(&[("agent.executors", "0")])).executors, 0);
         assert_eq!(settings_from(stored(&[("agent.executors", "12")])).executors, 4);
@@ -967,6 +1040,23 @@ mod tests {
         assert_eq!((p.executors, p.executor_profile), (Some(2), Some(None)));
         let p: AgentSettingsPatch = serde_json::from_value(json!({ "effort": "high", "profile": "p1" })).expect("изменение");
         assert_eq!((p.profile, p.effort), (Some(Some("p1".into())), Some(Some("high".into()))));
+        assert_eq!((p.web_search, p.web_search_url), (None, None));
+        let p: AgentSettingsPatch = serde_json::from_value(json!({ "web_search": true, "web_search_url": null })).expect("изменение");
+        assert_eq!((p.web_search, p.web_search_url), (Some(true), Some(None)));
+    }
+
+    #[test]
+    fn web_search_goes_to_the_own_server_unless_told_otherwise() {
+        let own = profile("own", "http://192.168.0.10:4000/src/tag/v1");
+        // Без адреса — поиск того же сервера, и ключ подключения ему положен.
+        assert_eq!(search_target(&own, None).map(|(u, key)| (u.to_string(), key)), Ok(("http://192.168.0.10:4000/v1/search".to_string(), true)));
+        assert_eq!(search_target(&own, Some("  ")).map(|(u, _)| u.to_string()), Ok("http://192.168.0.10:4000/v1/search".to_string()));
+        // Заданный адрес на другом сервере: ключ подключения туда не уходит.
+        assert_eq!(search_target(&own, Some("http://192.168.0.20:8888/v1/search")).map(|(u, key)| (u.to_string(), key)), Ok(("http://192.168.0.20:8888/v1/search".to_string(), false)));
+        // У облачной модели своего поиска нет, а непонятный адрес — отказ.
+        assert!(search_target(&profile("cloud", "https://api.openai.com/v1"), None).unwrap_err().starts_with("У облачной модели своего поиска в сети нет"));
+        assert!(search_target(&own, Some("поиск")).unwrap_err().starts_with("Адрес поиска должен быть вида"));
+        assert!(search_target(&own, Some("file:///c:/search")).is_err());
     }
 
     #[test]
@@ -986,6 +1076,9 @@ mod tests {
         // Запись в память — тоже «лента изменилась»: строку «Запомнил» окно читает из базы.
         let change = aiowa_agent::MemoryChange { note_id: 1, name: "Правила".into(), version: 2, previous: Some(1), op: "append".into(), kind: NoteKind::Owner, source: json!({ "kind": "owner" }) };
         assert_eq!(happened(Event::Memory(change)), Some(Happened::Changed));
+        // Напоминание — так же: строку «Поставил напоминание» окно читает из базы.
+        let set = aiowa_agent::ScheduleChange { schedule_id: 1, op: "create".into(), task: "Сводка".into(), when: "по будням в 08:30".into(), next_ms: Some(1) };
+        assert_eq!(happened(Event::Schedule(set)), Some(Happened::Changed));
     }
 
     #[test]

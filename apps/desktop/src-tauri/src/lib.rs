@@ -841,6 +841,8 @@ pub fn run() {
                     mcp::watch_agent_drafts(app.handle().clone());
                     // Сканы во вложениях недавних писем распознаются заранее: их находит поиск.
                     ocr_queue::start(app.handle().clone());
+                    // Напоминания агента: часы смотрят на сроки, пока программа открыта.
+                    agent_window::schedules::start(app.handle().clone());
                 }
                 Ok(())
             }
@@ -950,6 +952,12 @@ pub fn run() {
             agent_window::agent_draft_marks,
             agent_window::agent_draft_decision,
             agent_window::agent_open_target,
+            agent_window::schedules::agent_schedules,
+            agent_window::schedules::agent_schedule_save,
+            agent_window::schedules::agent_schedule_cancel,
+            agent_window::schedules::agent_schedule_restore,
+            agent_window::schedules::agent_schedule_delete,
+            agent_window::schedules::agent_schedule_run,
             ondemand::open_external,
             write::items_mark_read,
             write::items_set_flag,
