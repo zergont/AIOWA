@@ -14,8 +14,8 @@ use aiowa_core::{
     NewCalendarItem, OutgoingAttachment, OutgoingMessage, Signature, SyncState,
 };
 use aiowa_transport::{
-    async_trait, AttachmentContent, Credentials, DeleteMode, FolderCounts, ItemFetchShape, ItemResult, MailTransport, NotificationEvent, NotificationKind, Result, ServerInfo, StreamEnd, SubscriptionRequest,
-    SubscriptionResult, TransportError, UploadProgress, WriteResult,
+    async_trait, budget_backoff, AttachmentContent, Credentials, DeleteMode, FolderCounts, ItemFetchShape, ItemResult, MailTransport, NotificationEvent, NotificationKind, Result, ServerInfo, StreamEnd, SubscriptionRequest,
+    SubscriptionResult, LoadMeter, TransportError, UploadProgress, WriteResult,
  ResolvedPerson,};
 use base64::prelude::*;
 use jiff::Timestamp;
@@ -57,6 +57,10 @@ pub struct OwaConfig {
     /// системный прокси, чтобы тестовый трафик не уходил дальше петлевого адреса. `None` (по
     /// умолчанию) — обычная работа по HTTPS.
     pub base_url: Option<String>,
+    /// Счёт нагрузки учётной записи на сервере (`LoadMeter`). `None` — у транспорта свой.
+    /// Процесс, который после потери сессии входит заново, передаёт сюда один и тот же счёт:
+    /// бюджет на сервере от нового входа не обнуляется.
+    pub load_meter: Option<Arc<LoadMeter>>,
 }
 
 impl Default for OwaConfig {
@@ -71,12 +75,15 @@ impl Default for OwaConfig {
             user_agent: format!("AIOWA/{}", env!("CARGO_PKG_VERSION")),
             upload_timeout: Duration::from_secs(600),
             base_url: None,
+            load_meter: None,
         }
     }
 }
 
 struct Inner {
     client: Client,
+    /// Счёт нагрузки на сервер: все запросы `service.svc` и скачивание вложений.
+    meter: Arc<LoadMeter>,
     jar: Arc<Jar>,
     base: Url,
     creds: Credentials,
@@ -288,6 +295,11 @@ fn non_json_excerpt(text: &str) -> String {
     }
 }
 
+/// Текст ошибки уровня сервиса из тела ответа `{"Body": {"ErrorCode": …, "FaultMessage": …}}`.
+fn fault_message(text: &str) -> Option<String> {
+    serde_json::from_str::<Value>(text).ok()?.pointer("/Body/FaultMessage")?.as_str().map(str::to_string)
+}
+
 fn truncate(s: &str, n: usize) -> String {
     let mut out: String = s.chars().take(n).collect();
     if s.chars().count() > n {
@@ -397,6 +409,7 @@ impl OwaTransport {
         .map_err(|e| TransportError::Protocol { op: "config".into(), status: 0, raw: e.to_string() })?;
         let inner = Arc::new(Inner {
             client,
+            meter: config.load_meter.clone().unwrap_or_default(),
             jar,
             base,
             permits: Semaphore::new(config.concurrency.max(1)),
@@ -626,6 +639,7 @@ impl OwaTransport {
 
     async fn call_once_with(&self, op: &str, payload: bytes::Bytes, timeout: Option<Duration>, idempotent: bool, on_sent: Option<SentFn>) -> Result<Value> {
         let inner = &self.inner;
+        self.check_budget(op)?;
         let id = inner.action_id.fetch_sub(1, Ordering::SeqCst);
         let mut url = inner.base.join("owa/service.svc").expect("url");
         url.query_pairs_mut().append_pair("action", op).append_pair("ID", &id.to_string()).append_pair("AC", "1");
@@ -662,17 +676,40 @@ impl OwaTransport {
             return Err(classify_redirect(&loc));
         }
         let text = r.text().await.map_err(net)?;
+        inner.meter.spend(started.elapsed());
         debug!(op, %status, ms = started.elapsed().as_millis(), bytes = text.len(), "service.svc");
         if !status.is_success() {
             // Ошибка уровня сервиса приходит как {"Body":{"ErrorCode":500,"FaultMessage":...}}
-            if let Ok(v) = serde_json::from_str::<Value>(&text)
-                && let Some(fault) = v.pointer("/Body/FaultMessage").and_then(Value::as_str)
+            let fault = fault_message(&text);
+            let said = fault.as_deref().unwrap_or(&text);
+            if status.as_u16() == 500
+                && let Some(asked) = budget_backoff(said)
             {
-                return Err(TransportError::Protocol { op: op.into(), status: status.as_u16(), raw: truncate(fault, 300) });
+                return Err(self.over_budget(op, asked));
             }
-            return Err(TransportError::Protocol { op: op.into(), status: status.as_u16(), raw: truncate(&text, 300) });
+            return Err(TransportError::Protocol { op: op.into(), status: status.as_u16(), raw: truncate(said, 300) });
         }
         serde_json::from_str::<Value>(&text).map_err(|e| TransportError::Protocol { op: op.into(), status: status.as_u16(), raw: format!("не JSON ({e}), {} байт: {}", text.len(), non_json_excerpt(&text)) })
+    }
+
+    /// Сервер отказал учётной записи по бюджету нагрузки, и срок, который он назвал, не вышел:
+    /// запрос не отправляется — сервер откажет снова, всем сессиям пользователя.
+    fn check_budget(&self, op: &str) -> Result<()> {
+        match self.inner.meter.closed() {
+            Some(left) => {
+                debug!(op, left_s = left.as_secs(), "запрос не отправлен: сервер ограничил нагрузку учётной записи");
+                Err(TransportError::OverBudget { retry_after: left })
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Сервер ответил отказом по бюджету нагрузки (HTTP 500, «превышает бюджет регулирования»,
+    /// docs/protocol-owa-json.md § 5v): запомнить срок и отдать отказ своим видом ошибки.
+    fn over_budget(&self, op: &str, asked: Duration) -> TransportError {
+        let rest = self.inner.meter.refused(asked);
+        warn!(op, asked_s = asked.as_secs(), rest_s = rest.as_secs(), "сервер ограничил нагрузку учётной записи: до конца срока запросы не отправляются");
+        TransportError::OverBudget { retry_after: rest }
     }
 
     /// Скачивание файлового вложения с одной попыткой повторного входа.
@@ -721,6 +758,17 @@ impl OwaTransport {
     /// `GET /owa/service.svc/s/GetFileAttachment?id=<AttachmentId>&X-OWA-CANARY=<канарейка>`:
     /// бинарный ответ с `Content-Type` файла и `Content-Disposition: attachment; filename=...`.
     async fn get_file_attachment_get(&self, id: &str, max_bytes: u64) -> Result<AttachmentContent> {
+        self.check_budget("GetFileAttachment")?;
+        let started = Instant::now();
+        let r = self.get_file_attachment_unmetered(id, max_bytes).await;
+        // Запрос, не дошедший до сервера, его времени не занял.
+        if !matches!(r, Err(TransportError::Network(_) | TransportError::Connect(_))) {
+            self.inner.meter.spend(started.elapsed());
+        }
+        r
+    }
+
+    async fn get_file_attachment_unmetered(&self, id: &str, max_bytes: u64) -> Result<AttachmentContent> {
         let inner = &self.inner;
         let canary = inner.canary.read().expect("canary lock").clone().ok_or(TransportError::SessionExpired)?;
         let mut url = inner.base.join("owa/service.svc/s/GetFileAttachment").expect("url");
@@ -741,6 +789,13 @@ impl OwaTransport {
         let content_type = r.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(|s| s.to_string());
         if !status.is_success() {
             let text = r.text().await.unwrap_or_default();
+            // Отказ по бюджету нагрузки: в каком виде он приходит на GET, не снято — ищем и в
+            // `FaultMessage`, и в теле как есть.
+            if status.as_u16() == 500
+                && let Some(asked) = budget_backoff(fault_message(&text).as_deref().unwrap_or(&text))
+            {
+                return Err(self.over_budget("GetFileAttachment", asked));
+            }
             return Err(TransportError::Protocol { op: "GetFileAttachment".into(), status: status.as_u16(), raw: truncate(&text, 300) });
         }
         // `text/html` без `Content-Disposition` файла — страница ошибки; HTML-вложение приходит
@@ -1304,6 +1359,79 @@ impl OwaTransport {
         Ok(out)
     }
 
+    /// Проба «список вложений без текста письма» (docs/attachment-lists.md), только чтение:
+    /// `GetItem` формой `protocol::get_item_attachments_body`. Возвращает итог по каждому письму
+    /// в порядке ответа и размер ответа в байтах (JSON после разбора, без пробелов).
+    pub async fn probe_attachment_lists(&self, ids: &[ItemId], shape_name: Option<&str>, with_flag: bool) -> Result<(Vec<AttachmentListProbe>, usize)> {
+        let v = self.call("GetItem", protocol::V_2017, protocol::get_item_attachments_body(ids, shape_name, with_flag)).await?;
+        let bytes = serde_json::to_vec(&v).map(|b| b.len()).unwrap_or(0);
+        let msgs = protocol::response_messages(&v);
+        let mut out = Vec::with_capacity(msgs.len());
+        for msg in msgs {
+            if let Some((code, message)) = protocol::message_error(msg) {
+                out.push(AttachmentListProbe { error: Some(format!("{code}: {message}")), ..AttachmentListProbe::default() });
+                continue;
+            }
+            let item = msg.pointer("/Items/0");
+            let raw = item.and_then(|i| i.get("Attachments"));
+            let list = item.and_then(protocol::parse_message_full).map(|m| m.attachments).unwrap_or_default();
+            out.push(AttachmentListProbe {
+                has_key: raw.is_some(),
+                raw_count: raw.and_then(Value::as_array).map(Vec::len).unwrap_or(0),
+                files: list.iter().filter(|a| !a.is_inline).count(),
+                inline: list.iter().filter(|a| a.is_inline).count(),
+                letters: list.iter().filter(|a| a.content_type.as_deref() == Some(protocol::MESSAGE_RFC822)).count(),
+                no_name: list.iter().filter(|a| a.name.as_deref().is_none_or(str::is_empty)).count(),
+                no_type: list.iter().filter(|a| a.content_type.as_deref().is_none_or(str::is_empty)).count(),
+                no_size: list.iter().filter(|a| a.size.is_none()).count(),
+                has_attachments: item.and_then(|i| i.get("HasAttachments")).and_then(Value::as_bool),
+                item_keys: item.and_then(Value::as_object).map(|o| o.len()).unwrap_or(0),
+                shape: raw.and_then(Value::as_array).and_then(|a| a.first()).map(|a| protocol::json_shape(a, 2)).unwrap_or_default(),
+                error: None,
+            });
+        }
+        Ok((out, bytes))
+    }
+
+    /// Проба: даёт ли выдача папки список вложений (docs/attachment-lists.md). Свежие письма
+    /// «Входящих» операциями `FindItem` и `SyncFolderItems` (с нуля, без сохранённого состояния)
+    /// со свойством `item:Attachments` в форме. По каждой операции — время и либо отказ, либо
+    /// счётчики без содержимого.
+    pub async fn probe_attachments_in_listing(&self, max: u32) -> Vec<(&'static str, u128, std::result::Result<ListingAttachmentsProbe, String>)> {
+        let inbox = FolderRef::Distinguished(aiowa_core::DistinguishedFolder::Inbox);
+        let mut out = Vec::new();
+        for (op, version, sync) in [("FindItem", protocol::V_2017, false), ("SyncFolderItems", protocol::V_2013, true)] {
+            let started = Instant::now();
+            let result = self.call(op, version, protocol::listing_with_attachments_body(&inbox, max, sync)).await;
+            let ms = started.elapsed().as_millis();
+            let summary = match result {
+                Err(e) => Err(e.to_string()),
+                Ok(v) => match Self::first_message(op, &v) {
+                    Err(e) => Err(e.to_string()),
+                    Ok(msg) => match protocol::message_error(msg) {
+                        Some((code, message)) => Err(format!("{code}: {message}")),
+                        None => {
+                            let items: Vec<&Value> = if sync {
+                                protocol::changes_array(msg).into_iter().filter_map(|ch| ch.get("Item")).collect()
+                            } else {
+                                msg.get("RootFolder").unwrap_or(msg).get("Items").and_then(Value::as_array).map(|a| a.iter().collect()).unwrap_or_default()
+                            };
+                            Ok(ListingAttachmentsProbe {
+                                items: items.len(),
+                                with_flag: items.iter().filter(|i| i.get("HasAttachments").and_then(Value::as_bool) == Some(true)).count(),
+                                with_key: items.iter().filter(|i| i.get("Attachments").is_some()).count(),
+                                attachments: items.iter().filter_map(|i| i.get("Attachments").and_then(Value::as_array)).map(Vec::len).sum(),
+                                item_keys: items.iter().filter_map(|i| i.as_object()).map(|o| o.len()).max().unwrap_or(0),
+                            })
+                        }
+                    },
+                },
+            };
+            out.push((op, ms, summary));
+        }
+        out
+    }
+
     /// Операция с папкой через `call`: версия схемы подбирается один раз на сессию
     /// (`V2017_08_18`, при HTTP 500 на форму — `Exchange2013`). Возвращает первое сообщение ответа.
     async fn folder_call(&self, op: &str, body: Value) -> Result<Value> {
@@ -1365,6 +1493,48 @@ impl OwaTransport {
         }
         Ok(first)
     }
+}
+
+/// Итог пробы списка вложений по одному письму (`OwaTransport::probe_attachment_lists`), без
+/// содержимого.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AttachmentListProbe {
+    /// Ключ `Attachments` присутствует в элементе ответа.
+    pub has_key: bool,
+    /// Элементов в `Attachments` до разбора.
+    pub raw_count: usize,
+    /// Разобрано вложений-файлов (не встроенных) и встроенных.
+    pub files: usize,
+    pub inline: usize,
+    /// Из них вложенных писем (`ItemAttachment`).
+    pub letters: usize,
+    /// У скольких вложений нет имени, типа, размера.
+    pub no_name: usize,
+    pub no_type: usize,
+    pub no_size: usize,
+    /// Значение `HasAttachments`, если сервер его дал.
+    pub has_attachments: Option<bool>,
+    /// Ключей у элемента ответа.
+    pub item_keys: usize,
+    /// Форма первого вложения без содержимого (`json_shape`), пусто без вложений.
+    pub shape: String,
+    /// Отказ сервера по этому письму (`код: текст`).
+    pub error: Option<String>,
+}
+
+/// Итог пробы «список вложений в выдаче папки» (`OwaTransport::probe_attachments_in_listing`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListingAttachmentsProbe {
+    /// Писем в выдаче.
+    pub items: usize,
+    /// Из них с отметкой `HasAttachments: true`.
+    pub with_flag: usize,
+    /// Из них с ключом `Attachments`.
+    pub with_key: usize,
+    /// Вложений во всех списках.
+    pub attachments: usize,
+    /// Ключей у элемента выдачи, не больше.
+    pub item_keys: usize,
 }
 
 /// Итог проверки `Reply-To` по одному письму (`OwaTransport::probe_reply_to`), без содержимого.
@@ -1433,6 +1603,7 @@ fn error_kind(e: &TransportError) -> &'static str {
         TransportError::SessionLimit => "SessionLimit",
         TransportError::AuthFailed(_) => "AuthFailed",
         TransportError::Throttled { .. } => "Throttled",
+        TransportError::OverBudget { .. } => "OverBudget",
         TransportError::Network(_) => "Network",
         TransportError::Protocol { .. } => "Protocol",
         TransportError::Server { .. } => "Server",
@@ -1650,6 +1821,10 @@ impl OwaTransport {
 
 #[async_trait]
 impl MailTransport for OwaTransport {
+    fn load_pause(&self) -> Duration {
+        self.inner.meter.pause()
+    }
+
     async fn sync_folder_hierarchy(&self, state: Option<&SyncState>) -> Result<FolderChanges> {
         let mut with_distinguished = true;
         loop {
@@ -1724,12 +1899,19 @@ impl MailTransport for OwaTransport {
             ItemFetchShape::Meta => "MailListItem",
             ItemFetchShape::WithUniqueBody => "ItemPart",
             ItemFetchShape::WithFullBody => "ItemNormalizedBody",
+            // Без именованной формы: одно свойство `item:Attachments` (§ 5v).
+            ItemFetchShape::AttachmentsOnly => "",
         };
+        let lists_only = shape == ItemFetchShape::AttachmentsOnly;
         // Reply-To нужен только формам с получателями; у списка (`MailListItem`) его не просим.
-        let want_reply_to = shape != ItemFetchShape::Meta;
+        let want_reply_to = shape != ItemFetchShape::Meta && !lists_only;
         let mut out: Vec<ItemResult> = Vec::with_capacity(ids.len());
         for chunk in ids.chunks(self.inner.config.get_item_batch.max(1)) {
-            let v = self.get_item_chunk(chunk, shape_name, want_reply_to).await?;
+            let v = if lists_only {
+                self.call("GetItem", protocol::V_2017, protocol::get_item_attachments_body(chunk, None, false)).await?
+            } else {
+                self.get_item_chunk(chunk, shape_name, want_reply_to).await?
+            };
             let msgs = protocol::response_messages(&v);
             if msgs.is_empty() {
                 return Err(TransportError::Protocol { op: "GetItem".into(), status: 200, raw: protocol::json_shape(&v, 2) });

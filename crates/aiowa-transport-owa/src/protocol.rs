@@ -231,6 +231,51 @@ pub fn get_item_ids_body(ids: &[ItemId]) -> Value {
     })
 }
 
+/// `GetItem` только со списком вложений (`ItemFetchShape::AttachmentsOnly` и проба,
+/// docs/attachment-lists.md): ни текста письма, ни получателей. Без именованной формы — `BaseShape: IdOnly` и свойство `item:Attachments`
+/// (с `with_flag` ещё `item:HasAttachments`); с `shape_name` — именованная форма OWA и то же
+/// свойство сверх неё. Ключи изменений не кладутся: читается текущая версия письма.
+pub fn get_item_attachments_body(ids: &[ItemId], shape_name: Option<&str>, with_flag: bool) -> Value {
+    let mut props = vec![property_uri("item:Attachments")];
+    if with_flag {
+        props.push(property_uri("item:HasAttachments"));
+    }
+    json!({
+        "__type": "GetItemRequest:#Exchange",
+        "ItemShape": { "__type": "ItemResponseShape:#Exchange", "BaseShape": "IdOnly", "AdditionalProperties": props },
+        "ItemIds": ids.iter().map(|id| json!({ "__type": "ItemId:#Exchange", "Id": id.id })).collect::<Vec<_>>(),
+        "ShapeName": shape_name,
+    })
+}
+
+/// Проба: выдача папки (`FindItem` или, с `sync`, `SyncFolderItems` с нуля) со свойством
+/// `item:Attachments` в форме — даёт ли сервер список вложений без `GetItem`
+/// (docs/attachment-lists.md). Только чтение.
+pub fn listing_with_attachments_body(folder: &FolderRef, max: u32, sync: bool) -> Value {
+    let shape = json!({
+        "__type": "ItemResponseShape:#Exchange",
+        "BaseShape": "IdOnly",
+        "AdditionalProperties": [property_uri("item:HasAttachments"), property_uri("item:Attachments")],
+    });
+    if sync {
+        return json!({
+            "__type": "SyncFolderItemsRequest:#Exchange",
+            "ItemShape": shape,
+            "SyncFolderId": target_folder_json(folder),
+            "MaxChangesReturned": max,
+            "SyncScope": "NormalItems",
+        });
+    }
+    json!({
+        "__type": "FindItemRequest:#Exchange",
+        "ItemShape": shape,
+        "ParentFolderIds": [ folder_ref_json(folder) ],
+        "Traversal": "Shallow",
+        "Paging": { "__type": "IndexedPageView:#Exchange", "BasePoint": "Beginning", "Offset": 0, "MaxEntriesReturned": max },
+        "SortOrder": [ { "__type": "SortResults:#Exchange", "Order": "Descending", "Path": property_uri(RECENT_SORT_FIELD) } ],
+    })
+}
+
 /// `GetItem` контактов по идентификаторам (§ 5q): форма `AllProperties` с телом текстом — так
 /// приходят адреса, телефоны, компания, заметки и участники группы, которых `SyncFolderItems` с
 /// той же формой не отдаёт. Ключ изменений не нужен: читается текущая версия.
@@ -2631,6 +2676,30 @@ mod tests {
         assert_eq!(parse_message_meta(&v).unwrap().last_verb, Some(LastVerb::RepliedAll), "десятичный тег и число в Value");
         let v: Value = serde_json::from_str(r#"{"ItemId":{"Id":"A","ChangeKey":"k"},"IconIndex":"MailRead"}"#).unwrap();
         assert_eq!(parse_message_meta(&v).unwrap().last_verb, None);
+    }
+
+    #[test]
+    fn get_item_attachments_body_asks_only_for_the_attachment_list() {
+        let s = serde_json::to_string(&get_item_attachments_body(&ids(), None, false)).unwrap();
+        assert_eq!(
+            s,
+            r#"{"__type":"GetItemRequest:#Exchange","ItemShape":{"__type":"ItemResponseShape:#Exchange","BaseShape":"IdOnly","AdditionalProperties":[{"__type":"PropertyUri:#Exchange","FieldURI":"item:Attachments"}]},"ItemIds":[{"__type":"ItemId:#Exchange","Id":"A"},{"__type":"ItemId:#Exchange","Id":"B"}],"ShapeName":null}"#
+        );
+        let named = get_item_attachments_body(&ids(), Some("MailListItem"), true);
+        assert_eq!(named["ShapeName"], "MailListItem");
+        assert_eq!(named["ItemShape"]["AdditionalProperties"].as_array().map(Vec::len), Some(2));
+        // Ответ — элемент с одним лишь списком вложений (форма снята пробой 11.12.2026): его читает
+        // общий разбор письма, текста и получателей у такого письма нет.
+        let item: Value = serde_json::from_str(
+            r#"{"__type":"Message:#Exchange","ItemId":{"__type":"ItemId:#Exchange","Id":"A","ChangeKey":"k"},"HasAttachments":true,"Attachments":[
+              {"__type":"FileAttachment:#Exchange","AttachmentId":{"Id":"att1"},"ContentType":"application/pdf","LastModifiedTime":"2026-12-01T10:00:00","Name":"a.pdf","Size":10},
+              {"__type":"FileAttachment:#Exchange","AttachmentId":{"Id":"att2"},"ContentId":"c@x","ContentType":"image/png","IsInline":true,"Name":"image001.png","Size":5}]}"#,
+        )
+        .unwrap();
+        let m = parse_message_full(&item).unwrap();
+        assert_eq!(m.attachments.len(), 2);
+        assert_eq!((m.attachments[0].name.as_deref(), m.attachments[0].content_type.as_deref(), m.attachments[0].size, m.attachments[0].is_inline), (Some("a.pdf"), Some("application/pdf"), Some(10), false));
+        assert!(m.attachments[1].is_inline && m.attachments[1].content_id.as_deref() == Some("c@x") && m.body.is_none() && m.to.is_empty());
     }
 
     #[test]

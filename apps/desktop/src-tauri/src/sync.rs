@@ -11,7 +11,7 @@
 use aiowa_core::{AccountId, FolderId, FolderRef, ItemId};
 use aiowa_store::{ContactApplyStats, Store};
 use aiowa_sync::{Engine, FolderSelection, SyncEvent, SyncOptions, SyncReport, SyncStage};
-use aiowa_transport::{Credentials, MailTransport, TransportError, WriteResult};
+use aiowa_transport::{Credentials, LoadMeter, MailTransport, TransportError, WriteResult};
 use aiowa_transport_owa::{OwaConfig, OwaTransport};
 use crate::now_ms;
 use secrecy::SecretString;
@@ -211,6 +211,9 @@ pub struct SyncState {
     /// Сверить дерево папок с сервером при следующем прогоне, не дожидаясь суточного срока
     /// (`request_reconcile`: сервер ответил «папки нет»).
     reconcile_requested: AtomicBool,
+    /// Счёт нагрузки учётной записи на сервере — один на процесс: вход заново после потерянной
+    /// сессии создаёт новый транспорт, а бюджет на сервере и срок его отказа остаются прежними.
+    load: Arc<LoadMeter>,
 }
 
 /// Когда дерево папок последний раз сверялось с сервером (`sync_state`, мс эпохи).
@@ -245,7 +248,8 @@ impl std::fmt::Display for ConnectError {
             ConnectError::NoPassword => f.write_str("Нет сохранённого пароля: задайте его в настройках («Сменить пароль…»)"),
             ConnectError::Closing => f.write_str("Приложение закрывается"),
             // Текст про отклонённый вход уже начинается со слова «Вход»; остальным нужен контекст.
-            ConnectError::Connect(e @ TransportError::AuthFailed(_)) => f.write_str(&crate::ondemand::describe_transport(e)),
+            // Отказ по бюджету нагрузки — не про вход: фраза со сроком говорит сама за себя.
+            ConnectError::Connect(e @ (TransportError::AuthFailed(_) | TransportError::OverBudget { .. })) => f.write_str(&crate::ondemand::describe_transport(e)),
             ConnectError::Connect(e) => write!(f, "Вход не удался: {}", crate::ondemand::describe_transport(e)),
             ConnectError::WrongMailbox => f.write_str(crate::mailbox::WRONG_MAILBOX),
         }
@@ -256,7 +260,7 @@ impl SyncState {
     pub fn new(store: Arc<Store>, account: AccountId, host: String, user: String) -> Self {
         let last_ok_ms = store.get_state(account, LAST_OK_KEY).ok().flatten().and_then(|v| v.parse::<i64>().ok());
         let status = SyncStatusDto { last_ok_ms, ..SyncStatusDto::default() };
-        Self { inner: Mutex::new(Inner { status, ..Inner::default() }), connect_lock: tokio::sync::Mutex::new(()), closing: AtomicBool::new(false), store, account, host, user, identity: Default::default(), live: Arc::default(), reconcile_requested: AtomicBool::new(false) }
+        Self { inner: Mutex::new(Inner { status, ..Inner::default() }), connect_lock: tokio::sync::Mutex::new(()), closing: AtomicBool::new(false), store, account, host, user, identity: Default::default(), live: Arc::default(), reconcile_requested: AtomicBool::new(false), load: Arc::default() }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -420,7 +424,7 @@ impl SyncState {
             ConnectError::NoPassword
         })?;
         let creds = Credentials { host: self.host.clone(), user: self.user.clone(), password };
-        let t = OwaTransport::connect(creds, OwaConfig::default()).await.map_err(ConnectError::Connect)?;
+        let t = OwaTransport::connect(creds, OwaConfig { load_meter: Some(self.load.clone()), ..OwaConfig::default() }).await.map_err(ConnectError::Connect)?;
         // Чей ящик: GUID в базе не записан — записать; записан другой — в эту базу не синхронизировать.
         if crate::mailbox::verify_login(&self.store, self.account, &t).await.is_err() {
             self.identity.block();
@@ -848,6 +852,8 @@ impl SyncState {
     fn failed(e: aiowa_sync::SyncError) -> Outcome {
         match e {
             aiowa_sync::SyncError::Cancelled => Outcome::Cancelled,
+            // Отказ по бюджету нагрузки — не ошибка протокола: окну нужна понятная фраза со сроком.
+            aiowa_sync::SyncError::Transport(e) if e.over_budget().is_some() => Outcome::Failed { message: crate::ondemand::describe_transport(&e), cause: Some(e) },
             aiowa_sync::SyncError::Transport(e) => Outcome::Failed { message: e.to_string(), cause: Some(e) },
             e => Outcome::Failed { message: e.to_string(), cause: None },
         }
@@ -962,4 +968,34 @@ pub fn sync_status(state: tauri::State<'_, Arc<SyncState>>) -> SyncStatusDto {
 #[tauri::command]
 pub fn sync_cancel(app: AppHandle, state: tauri::State<'_, Arc<SyncState>>) -> SyncStatusDto {
     state.cancel(&app)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Отказ сервера по бюджету нагрузки доходит до строки состояния окна понятной фразой со
+    /// сроком, а не текстом протокола; сессию он не сбрасывает. Остальные ошибки — как были.
+    #[test]
+    fn over_budget_reaches_the_status_bar_as_plain_words() {
+        let message = |e: TransportError| match SyncState::failed(aiowa_sync::SyncError::Transport(e)) {
+            Outcome::Failed { message, cause: Some(_) } => message,
+            _ => panic!("ожидался отказ с причиной"),
+        };
+        let typed = message(TransportError::OverBudget { retry_after: Duration::from_secs(300) });
+        assert!(typed.starts_with("Сервер ограничил нагрузку на учётную запись: запросы приостановлены до "), "{typed}");
+        let raw = "Эта операция превышает бюджет регулирования для части политики \"LocalTime\"; значение политики: 0, тип бюджета: \"Owa\". Рекомендуемое время возврата: 299564 мс.";
+        let untyped = message(TransportError::Protocol { op: "SyncFolderItems".into(), status: 500, raw: raw.into() });
+        assert!(untyped.starts_with("Сервер ограничил нагрузку на учётную запись: запросы приостановлены до "), "{untyped}");
+        assert!(!untyped.contains("LocalTime") && !untyped.contains("SyncFolderItems"), "{untyped}");
+        assert_eq!(message(TransportError::Throttled { retry_after: None }), "Сервер занят, повторите позже");
+        // Прочие ошибки протокола состояние показывает как раньше.
+        let other = message(TransportError::Protocol { op: "SyncFolderItems".into(), status: 500, raw: "сбой".into() });
+        assert!(other.contains("SyncFolderItems") && other.contains("500"), "{other}");
+        assert!(matches!(SyncState::failed(aiowa_sync::SyncError::Cancelled), Outcome::Cancelled));
+
+        // Вход, не удавшийся из-за того же отказа, — та же фраза, без слов «Вход не удался».
+        let connect = ConnectError::Connect(TransportError::OverBudget { retry_after: Duration::from_secs(300) }).to_string();
+        assert!(connect.starts_with("Сервер ограничил нагрузку на учётную запись"), "{connect}");
+    }
 }

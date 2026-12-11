@@ -120,6 +120,7 @@ cargo build -p aiowa-cli
 - [docs/ai-layer-design.md](docs/ai-layer-design.md) — ИИ-слой: шлюз моделей, «Совет», поиск на обычном языке, MCP-сервер.
 - [docs/mcp-attachments.md](docs/mcp-attachments.md) — чтение вложений агентом: распознавание сканов, выгрузка файлов, страницы картинками.
 - [docs/protocol-owa-json.md](docs/protocol-owa-json.md) — протокол OWA JSON по наблюдениям со спайка и клиента.
+- [docs/server-load-budget.md](docs/server-load-budget.md) — бюджет нагрузки на сервере: отказ, пауза до срока, темп длинных загрузок.
 - [docs/stage1-core-design.md](docs/stage1-core-design.md) и [docs/stage1-core-design-review.md](docs/stage1-core-design-review.md) — проект ядра и его разбор.
 - [docs/pseudonymization-design.md](docs/pseudonymization-design.md) — схема обезличивания для ИИ-слоя.
 - [docs/questionnaire-admins-security.md](docs/questionnaire-admins-security.md) — вопросы администраторам Exchange и ИБ.

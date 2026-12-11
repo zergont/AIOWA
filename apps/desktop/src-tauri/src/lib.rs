@@ -90,6 +90,7 @@ mod mcp;
 mod export;
 mod mcp_tools;
 mod pages;
+mod attlist_queue;
 mod ocr_queue;
 mod notify;
 mod ondemand;
@@ -841,6 +842,8 @@ pub fn run() {
                     mcp::watch_agent_drafts(app.handle().clone());
                     // Сканы во вложениях недавних писем распознаются заранее: их находит поиск.
                     ocr_queue::start(app.handle().clone());
+                    // Списки вложений писем без загруженного текста: поиск по вложениям по всему ящику.
+                    attlist_queue::start(app.handle().clone());
                     // Напоминания агента: часы смотрят на сроки, пока программа открыта.
                     agent_window::schedules::start(app.handle().clone());
                 }

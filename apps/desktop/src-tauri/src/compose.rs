@@ -111,7 +111,8 @@ impl ComposeFail {
 
     fn from_transport(e: &TransportError) -> Self {
         let network = e.is_network();
-        let retry = network || e.is_retryable() || e.needs_reauth() || is_stale_object(e) || matches!(e, TransportError::Protocol { .. });
+        // Отказ по бюджету нагрузки повтором лечится — после срока, который назван в тексте.
+        let retry = network || e.is_retryable() || e.needs_reauth() || is_stale_object(e) || e.over_budget().is_some() || matches!(e, TransportError::Protocol { .. });
         Self { message: describe_transport(e), retry, network, original_gone: false }
     }
 
@@ -3307,6 +3308,12 @@ mod tests {
         assert!(!outcome_unknown(&TransportError::Server { code: "ErrorInvalidRecipients".into(), message: String::new() }));
         assert!(!outcome_unknown(&TransportError::SessionExpired));
         assert!(!outcome_unknown(&TransportError::Throttled { retry_after: None }));
+        // Отказ по бюджету нагрузки — явный отказ сервера (или запрос вовсе не ушёл): письмо не
+        // отправлено, а повторить можно.
+        let over_budget = TransportError::OverBudget { retry_after: std::time::Duration::from_secs(300) };
+        assert!(!outcome_unknown(&over_budget));
+        let fail = ComposeFail::from_transport(&over_budget);
+        assert!(fail.retry && !fail.network && fail.message.starts_with("Сервер ограничил нагрузку на учётную запись"), "{fail:?}");
         let rep = maybe_sent("Нет связи с сервером".into());
         assert!(rep.maybe_sent && rep.draft_saved && !rep.sent);
         assert!(rep.message.as_deref().unwrap().contains("исход отправки неизвестен"), "{rep:?}");
