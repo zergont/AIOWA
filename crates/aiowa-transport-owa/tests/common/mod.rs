@@ -62,6 +62,9 @@ pub struct Faults {
     pub expire_every: Option<Expiry>,
     /// HTTP 500 на операцию: имя операции → сколько раз ещё (`u32::MAX` — всегда).
     pub fail_op: HashMap<String, u32>,
+    /// Учётная запись исчерпала бюджет нагрузки: любая операция `service.svc` отвечает HTTP 500
+    /// с текстом настоящего сервера и просьбой подождать столько миллисекунд (§ 5v).
+    pub over_budget_ms: Option<u64>,
     /// GET `GetFileAttachment` отвечает HTTP 500: клиент должен перейти на операцию `GetAttachment` (§ 5).
     /// Каждая такая попытка пишется в [`Mailbox::rejected`] как `file_get`.
     pub reject_file_get: bool,
@@ -724,6 +727,9 @@ impl Mailbox {
         let version = v.pointer("/Header/RequestServerVersion").and_then(Value::as_str).unwrap_or("").to_string();
         let time_zone = v.pointer("/Header/TimeZoneContext/TimeZoneDefinition/Id").and_then(Value::as_str).unwrap_or("").to_string();
         self.calls.push(Call { op: op.clone(), version, time_zone, body: body.clone(), client_build: req.header("x-owa-clientbuildversion").map(String::from), session: token });
+        if let Some(ms) = self.faults.over_budget_ms {
+            return fault(&format!("Эта операция превышает бюджет регулирования для части политики \"LocalTime\"; значение политики: 0, тип бюджета: \"Owa\". Рекомендуемое время возврата: {ms} мс."));
+        }
         if let Some(left) = self.faults.fail_op.get_mut(&op)
             && *left > 0
         {

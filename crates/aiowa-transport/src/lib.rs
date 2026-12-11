@@ -15,6 +15,9 @@ use std::time::Duration;
 
 pub use async_trait::async_trait;
 
+mod load;
+pub use load::LoadMeter;
+
 /// Ошибка транспорта. Предикаты подсказывают движку синхронизации, что делать.
 #[derive(Debug, thiserror::Error)]
 pub enum TransportError {
@@ -33,6 +36,12 @@ pub enum TransportError {
     /// Сервер просит подождать (ErrorServerBusy, BackOffMilliseconds).
     #[error("сервер просит подождать {retry_after:?}")]
     Throttled { retry_after: Option<Duration> },
+    /// Учётная запись исчерпала бюджет нагрузки на сервере (политика регулирования Exchange):
+    /// сервер отказывает всем её сессиям и просит подождать `retry_after`. Повторять запрос
+    /// раньше нельзя; транспорт до конца срока сам отвечает этой ошибкой, не обращаясь к
+    /// серверу (`LoadMeter`).
+    #[error("сервер ограничил нагрузку учётной записи, просит подождать {} с", retry_after.as_secs())]
+    OverBudget { retry_after: Duration },
     /// Сетевая ошибка после отправки запроса: обрыв, таймаут ответа, ошибка чтения тела.
     /// Дошёл ли запрос до сервера — неизвестно.
     #[error("сеть: {0}")]
@@ -74,13 +83,15 @@ impl TransportError {
 
     /// Сервер отказал, потому что учётная запись исчерпала бюджет нагрузки (политика
     /// регулирования Exchange): сколько он просит подождать, ноль — если не сказал. Отказ
-    /// приходит двумя путями: кодом `ErrorServerBusy` (`Throttled`) и ответом HTTP 500 с
-    /// текстом «…превышает бюджет регулирования… Рекомендуемое время возврата: N мс»
-    /// (docs/protocol-owa-json.md, § 5v). Бюджет общий на все сессии пользователя — окно,
-    /// агент, браузерная OWA, — поэтому фоновая работа после такого отказа должна замолчать
-    /// надолго, а не повторять запрос.
+    /// приходит ответом HTTP 500 с текстом «…превышает бюджет регулирования… Рекомендуемое
+    /// время возврата: N мс» (docs/protocol-owa-json.md, § 5v) — транспорт OWA отдаёт его как
+    /// `OverBudget`, здесь тот же текст узнаётся и в сыром `Protocol` — или кодом
+    /// `ErrorServerBusy` (`Throttled`). Бюджет общий на все сессии пользователя — окно, агент,
+    /// браузерная OWA, — поэтому фоновая работа после такого отказа должна замолчать надолго,
+    /// а не повторять запрос.
     pub fn over_budget(&self) -> Option<Duration> {
         match self {
+            Self::OverBudget { retry_after } => Some(*retry_after),
             Self::Throttled { retry_after } => Some(retry_after.unwrap_or_default()),
             Self::Protocol { status: 500, raw, .. } => budget_backoff(raw),
             _ => None,
@@ -387,6 +398,14 @@ pub trait MailTransport: Send + Sync {
         Err(TransportError::Protocol { op: "FindItem".into(), status: 0, raw: "транспорт не умеет выбирать последние письма папки".into() })
     }
 
+    /// Сколько фоновой работе подождать перед следующей пачкой запросов, чтобы не исчерпать
+    /// бюджет нагрузки учётной записи на сервере (`LoadMeter::pause`). Ноль — ждать нечего;
+    /// так отвечает и транспорт, который нагрузку не считает. Действия человека этого не
+    /// спрашивают.
+    fn load_pause(&self) -> Duration {
+        Duration::ZERO
+    }
+
     /// Изменения личных контактов папки класса `IPF.Contact` (`SyncFolderItems` с формой
     /// `AllProperties`, docs/protocol-owa-json.md § 5q): контакты и группы со всеми полями, которые
     /// отдал сервер; `state` = `None` — полная выгрузка. Почтовую синхронизацию
@@ -602,7 +621,7 @@ pub trait MailTransport: Send + Sync {
 /// Текст отказа по бюджету нагрузки: `Some(пауза)`, если это он. Сервер пишет его на языке
 /// пользователя («бюджет регулирования», «throttling budget»), просьбу подождать — числом
 /// миллисекунд в конце; число не разобрано — ноль.
-fn budget_backoff(raw: &str) -> Option<Duration> {
+pub fn budget_backoff(raw: &str) -> Option<Duration> {
     /// Больше часа сервер не просит; мусор в числе не должен усыпить очередь навсегда.
     const MAX_MS: u64 = 3_600_000;
     let lower = raw.to_lowercase();
@@ -644,6 +663,11 @@ mod tests {
         assert_eq!(TransportError::SessionExpired.over_budget(), None);
         assert_eq!(TransportError::Throttled { retry_after: Some(Duration::from_secs(2)) }.over_budget(), Some(Duration::from_secs(2)));
         assert_eq!(TransportError::Throttled { retry_after: None }.over_budget(), Some(Duration::ZERO));
+        // Свой вид ошибки: так отказ отдаёт транспорт OWA, и так же он отвечает сам до конца срока.
+        let typed = TransportError::OverBudget { retry_after: Duration::from_secs(300) };
+        assert_eq!(typed.over_budget(), Some(Duration::from_secs(300)));
+        assert!(!typed.is_retryable() && !typed.is_item_failure() && !typed.needs_reauth() && !typed.is_network());
+        assert_eq!(typed.to_string(), "сервер ограничил нагрузку учётной записи, просит подождать 300 с");
         // Отказ по бюджету повторять сразу нельзя: он не «временная ошибка» для повторов.
         assert!(!ru.is_retryable() && !ru.is_item_failure() && !ru.needs_reauth());
     }

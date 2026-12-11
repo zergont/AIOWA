@@ -986,3 +986,54 @@ async fn mail_update_is_retried_after_drop() {
     }
     t.logoff().await.unwrap();
 }
+
+/// Отказ по бюджету нагрузки (HTTP 500 «превышает бюджет регулирования», § 5v) — свой вид ошибки
+/// `OverBudget`, без повторов. До конца срока, названного сервером, транспорт не отправляет ни
+/// одного запроса — ни этой операции, ни другой — и отвечает той же ошибкой сам; фоновой работе
+/// `load_pause` называет тот же срок. Счёт общий у транспортов, которым его передали
+/// (`OwaConfig::load_meter`): повторный вход запрет не снимает.
+#[tokio::test]
+async fn over_budget_refusal_closes_the_transport_until_the_term() {
+    let server = FakeOwa::start().await;
+    let meter = Arc::new(aiowa_transport::LoadMeter::new());
+    let shared = || OwaConfig { load_meter: Some(meter.clone()), ..config(&server) };
+    let t = OwaTransport::connect(creds(&server, PASSWORD), shared()).await.expect("вход");
+    let second = OwaTransport::connect(creds(&server, PASSWORD), shared()).await.expect("второй вход");
+    assert_eq!(t.load_pause(), Duration::ZERO, "пока запас есть, фоновая работа не ждёт");
+    let (metas, _) = sync_folder(&t, INBOX).await;
+    let ids: Vec<ItemId> = metas.iter().map(|m| m.item_id.clone()).collect();
+    let before = server.state().calls.len();
+
+    server.state().faults.over_budget_ms = Some(299_564);
+    let r = t.sync_folder_items(&folder(INBOX), None, 10, true).await;
+    let asked = match &r {
+        Err(e @ TransportError::OverBudget { retry_after }) => {
+            assert!(!e.is_retryable() && !e.is_item_failure() && !e.needs_reauth(), "отказ не повторяется и сессию не рвёт");
+            assert_eq!(e.over_budget(), Some(*retry_after));
+            *retry_after
+        }
+        other => panic!("ожидался отказ по бюджету: {other:?}"),
+    };
+    assert!(asked > Duration::from_secs(299) && asked <= Duration::from_millis(299_564), "срок сервера: {asked:?}");
+    assert_eq!(server.state().calls.len(), before + 1, "отказ пришёл с сервера один раз");
+    assert_eq!(server.state().logins_ok(), 2, "повторного входа не было");
+
+    // Сервер уже отвечает как обычно, но срок не вышел: запросы не уходят.
+    server.state().faults.over_budget_ms = None;
+    let again = t.sync_folder_items(&folder(INBOX), None, 10, true).await;
+    assert!(matches!(&again, Err(TransportError::OverBudget { retry_after }) if *retry_after <= asked && *retry_after > Duration::from_secs(290)), "{again:?}");
+    assert!(matches!(t.sync_folder_hierarchy(None).await, Err(TransportError::OverBudget { .. })), "другая операция тоже ждёт");
+    assert!(matches!(t.get_items(&ids, ItemFetchShape::WithUniqueBody).await, Err(TransportError::OverBudget { .. })), "пачка писем тоже");
+    assert!(matches!(t.get_attachment("нет такого", 1 << 20).await, Err(TransportError::OverBudget { .. })), "скачивание вложения тоже");
+    assert!(matches!(second.sync_folder_hierarchy(None).await, Err(TransportError::OverBudget { .. })), "транспорт с тем же счётом тоже");
+    assert_eq!(server.state().calls.len(), before + 1, "до конца срока сервер не получил ни одного запроса");
+    let pause = t.load_pause();
+    assert!(pause > Duration::from_secs(290) && pause <= Duration::from_secs(300), "фоновая работа ждёт конца срока: {pause:?}");
+
+    // Транспорт со своим счётом о чужом отказе не знает.
+    let fresh = connect(&server).await;
+    assert!(fresh.sync_folder_hierarchy(None).await.is_ok());
+    for tr in [t, second, fresh] {
+        tr.logoff().await.unwrap();
+    }
+}

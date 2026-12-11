@@ -227,9 +227,10 @@ enum Cmd {
         /// Писем в порции
         #[arg(long, default_value_t = 100)]
         portion: usize,
-        /// Без пауз между порциями. Только для коротких замеров: поток запросов без пауз через
-        /// полчаса исчерпывает бюджет нагрузки учётной записи, и сервер пять минут отказывает
-        /// всем её сессиям — и окну, и браузерной OWA
+        /// Без своих пауз между порциями, для замеров: первые минут двенадцать порции идут
+        /// подряд, дальше — с паузами счёта нагрузки (поток запросов без пауз через полчаса
+        /// исчерпывает бюджет учётной записи, и сервер пять минут отказывает всем её сессиям —
+        /// и окну, и браузерной OWA)
         #[arg(long)]
         no_pause: bool,
     },
@@ -2086,8 +2087,10 @@ async fn attachment_lists_run(engine: &Engine, limit: usize, portion: usize, pac
             let reached = step.reached.and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok()).map(|t| t.strftime("%Y-%m").to_string()).unwrap_or_default();
             println!("порций {portions}: писем {letters}, списков {lists}, вложений {attachments}, нет на сервере {gone}, пустых {empty}, отказов {failed}; дошли до {reached}; {} с", started.elapsed().as_secs());
         }
-        if paced && (limit == 0 || letters < limit) {
-            tokio::time::sleep(aiowa_sync::attachment_lists_pause(took)).await;
+        if limit == 0 || letters < limit {
+            // Без пауз порции идут подряд, пока счёт нагрузки транспорта не уйдёт в долг
+            // (минут двенадцать работы); дальше — с его паузами.
+            tokio::time::sleep(if paced { engine.attachment_lists_wait(took) } else { engine.load_pause() }).await;
         }
     }
     let secs = network.as_secs_f64().max(0.001);

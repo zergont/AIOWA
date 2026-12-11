@@ -429,6 +429,7 @@ pub(crate) fn error_kind(e: &TransportError) -> String {
         TransportError::SessionLimit => "SessionLimit".into(),
         TransportError::AuthFailed(_) => "AuthFailed".into(),
         TransportError::Throttled { .. } => "Throttled".into(),
+        TransportError::OverBudget { .. } => "OverBudget".into(),
         TransportError::Network(_) => "Network".into(),
         TransportError::Connect(_) => "Connect".into(),
         TransportError::Cancelled => "Cancelled".into(),

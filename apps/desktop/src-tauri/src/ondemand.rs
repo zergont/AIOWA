@@ -82,6 +82,9 @@ pub(crate) fn is_stale_object(e: &TransportError) -> bool {
 /// бывает HTML страницы) и подробности входа в окно не попадают, они остаются в журнале.
 pub(crate) fn describe_transport(e: &TransportError) -> String {
     match e {
+        TransportError::OverBudget { retry_after } => over_budget_text(*retry_after),
+        // Тот же отказ сырым ответом — от транспорта, который его не разбирает.
+        TransportError::Protocol { status: 500, .. } if e.over_budget().is_some() => over_budget_text(e.over_budget().unwrap_or_default()),
         TransportError::SessionExpired | TransportError::CsrfRejected => "Сессия истекла, повторите попытку".into(),
         TransportError::SessionLimit => "Сервер занят: исчерпан лимит сессий на ящик, повторите позже".into(),
         TransportError::AuthFailed(_) => "Вход отклонён сервером: проверьте пароль (настройки → «Сменить пароль…»)".into(),
@@ -94,6 +97,23 @@ pub(crate) fn describe_transport(e: &TransportError) -> String {
         TransportError::Server { code, .. } => format!("Сервер отказал: {code}"),
         TransportError::Cancelled => "Отменено".into(),
         TransportError::TooLarge { limit } => format!("Файл больше лимита {} МБ", limit / (1024 * 1024)),
+    }
+}
+
+/// Отказ сервера по бюджету нагрузки словами — для окна и для агента: учётная запись
+/// исчерпала отведённое ей время сервера, и до названного срока запросы к нему не уходят
+/// (docs/attachment-lists.md, «Бюджет нагрузки на сервере»). Срок — по часам этого компьютера,
+/// с округлением до минуты вверх: «через N минут» на экране устаревает, время — нет.
+pub(crate) fn over_budget_text(retry_after: Duration) -> String {
+    over_budget_text_at(&jiff::Zoned::now(), retry_after)
+}
+
+fn over_budget_text_at(now: &jiff::Zoned, retry_after: Duration) -> String {
+    const BASE: &str = "Сервер ограничил нагрузку на учётную запись";
+    let secs = i64::try_from(retry_after.as_secs()).unwrap_or(i64::MAX).saturating_add(59);
+    match now.checked_add(jiff::SignedDuration::from_secs(secs)) {
+        Ok(until) if !retry_after.is_zero() => format!("{BASE}: запросы приостановлены до {}", until.strftime("%H:%M")),
+        _ => format!("{BASE}, повторите позже"),
     }
 }
 
@@ -261,7 +281,7 @@ pub(crate) async fn message_fetch(item_pk: i64, state: State<'_, AppState>, sync
                 Ok(Ok(_)) => {}
                 // Отказ по этому вложению (сервер, размер, не файловое вложение) запоминаем, чтобы не
                 // просить его при каждом раскрытии; письмо показываем без этой картинки.
-                Ok(Err(SyncError::Transport(e))) if e.is_item_failure() || matches!(e, TransportError::TooLarge { .. }) || (matches!(e, TransportError::Protocol { .. }) && !e.is_retryable()) => {
+                Ok(Err(SyncError::Transport(e))) if e.is_item_failure() || matches!(e, TransportError::TooLarge { .. }) || (matches!(e, TransportError::Protocol { .. }) && !e.is_retryable() && e.over_budget().is_none()) => {
                     warn!(attachment_pk = a.attachment_pk, error = %e, "инлайновая картинка не скачана");
                     if let Err(e) = store.mark_attachment_failed(a.attachment_pk, FETCH_FAILED) {
                         warn!(attachment_pk = a.attachment_pk, error = %e, "не удалось пометить вложение");
@@ -413,6 +433,30 @@ pub(crate) async fn open_external(url: String) -> CmdResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Отказ по бюджету нагрузки — понятная фраза со сроком по часам компьютера, без текста
+    /// протокола: и своим видом ошибки, и сырым ответом сервера.
+    #[test]
+    fn over_budget_is_described_with_the_clock_time() {
+        let now: jiff::Zoned = "2026-12-11T15:10:20+03:00[Europe/Moscow]".parse().unwrap();
+        let text = |secs: u64| over_budget_text_at(&now, Duration::from_secs(secs));
+        assert_eq!(text(300), "Сервер ограничил нагрузку на учётную запись: запросы приостановлены до 15:16");
+        assert_eq!(text(40), "Сервер ограничил нагрузку на учётную запись: запросы приостановлены до 15:11", "до минуты — вверх");
+        assert_eq!(text(9 * 3600), "Сервер ограничил нагрузку на учётную запись: запросы приостановлены до 00:11");
+        assert_eq!(text(0), "Сервер ограничил нагрузку на учётную запись, повторите позже");
+
+        let typed = describe_transport(&TransportError::OverBudget { retry_after: Duration::from_secs(300) });
+        assert!(typed.starts_with("Сервер ограничил нагрузку на учётную запись: запросы приостановлены до "), "{typed}");
+        let raw = "Эта операция превышает бюджет регулирования для части политики \"LocalTime\"; значение политики: 0, тип бюджета: \"Owa\". Рекомендуемое время возврата: 299564 мс.";
+        let untyped = describe_transport(&TransportError::Protocol { op: "GetItem".into(), status: 500, raw: raw.into() });
+        assert!(untyped.starts_with("Сервер ограничил нагрузку на учётную запись: запросы приостановлены до "), "{untyped}");
+        for text in [&typed, &untyped] {
+            assert!(!text.contains("бюджет") && !text.contains("LocalTime") && !text.contains("мс"), "текст протокола в окно не идёт: {text}");
+        }
+        // Обычный HTTP 500 — как раньше.
+        assert_eq!(describe_transport(&TransportError::Protocol { op: "GetItem".into(), status: 500, raw: "сбой".into() }), "Сервер ответил неожиданно (HTTP 500)");
+        assert_eq!(describe_sync(&SyncError::Transport(TransportError::OverBudget { retry_after: Duration::ZERO })), "Сервер ограничил нагрузку на учётную запись, повторите позже");
+    }
 
     #[test]
     fn only_recently_saved_paths_can_be_revealed() {

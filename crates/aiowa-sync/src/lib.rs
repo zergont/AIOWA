@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 #[derive(Debug, thiserror::Error)]
 pub enum SyncError {
@@ -240,17 +240,22 @@ pub enum SyncEvent {
 /// Приёмник событий хода. Вызывается из асинхронного контекста, должен быть быстрым.
 pub type ProgressFn = Arc<dyn Fn(&SyncEvent) + Send + Sync>;
 
+/// Пауза ради бюджета нагрузки спит такими кусками: между ними проверяется остановка.
+const PACE_SLICE: Duration = Duration::from_millis(500);
+
 pub struct Engine {
     transport: Arc<dyn MailTransport>,
     store: Arc<Store>,
     account: AccountId,
     cancel: Arc<AtomicBool>,
     progress: Option<ProgressFn>,
+    /// В этом запуске уже была пауза ради бюджета нагрузки: в журнал о ней пишется один раз.
+    paced: AtomicBool,
 }
 
 impl Engine {
     pub fn new(transport: Arc<dyn MailTransport>, store: Arc<Store>, account: AccountId, cancel: Arc<AtomicBool>) -> Self {
-        Self { transport, store, account, cancel, progress: None }
+        Self { transport, store, account, cancel, progress: None, paced: AtomicBool::new(false) }
     }
 
     /// Подписка на события хода. Один приёмник; повторный вызов заменяет предыдущий.
@@ -267,6 +272,43 @@ impl Engine {
 
     fn check_cancel(&self) -> Result<()> {
         if self.cancel.load(Ordering::Relaxed) { Err(SyncError::Cancelled) } else { Ok(()) }
+    }
+
+    /// Пауза фоновой очереди списков вложений после порции, занявшей `worked`: своя, втрое
+    /// дольше порции (`attachment_lists_pause`), или дольше — если счёт нагрузки транспорта в
+    /// долгу после другой работы в этом же процессе (синхронизация, загрузка текста писем).
+    pub fn attachment_lists_wait(&self, worked: Duration) -> Duration {
+        attachment_lists_pause(worked).max(self.transport.load_pause())
+    }
+
+    /// Сколько транспорт просит подождать фоновую работу прямо сейчас (`MailTransport::load_pause`).
+    pub fn load_pause(&self) -> Duration {
+        self.transport.load_pause()
+    }
+
+    /// Пауза перед следующей пачкой запросов длинного потока: первая выгрузка папки, текст
+    /// писем, вложения. Учётной записи на сервере отведён бюджет нагрузки,
+    /// общий на все её сессии; транспорт ведёт ему счёт (`MailTransport::load_pause`) и, когда
+    /// запас кончился, просит подождать — иначе через полчаса запросов подряд сервер откажет
+    /// всем: окну, агенту, браузерной OWA. Обычная синхронизация до пауз не доходит: они
+    /// начинаются после минут работы без перерыва. Остановка синхронизации паузу прерывает.
+    async fn pace(&self, what: &str) -> Result<()> {
+        let mut left = self.transport.load_pause();
+        if left.is_zero() {
+            return Ok(());
+        }
+        if self.paced.swap(true, Ordering::Relaxed) {
+            debug!(what, pause_ms = left.as_millis() as u64, "пауза ради бюджета нагрузки на сервере");
+        } else {
+            info!(what, pause_s = left.as_secs(), "запросов подряд было много: дальше с паузами, чтобы сервер не ограничил учётную запись");
+        }
+        while !left.is_zero() {
+            self.check_cancel()?;
+            let step = left.min(PACE_SLICE);
+            tokio::time::sleep(step).await;
+            left -= step;
+        }
+        self.check_cancel()
     }
 
     /// Папки по выбору пользователя, в порядке синхронизации.
@@ -674,6 +716,7 @@ impl Engine {
                 info!(folder = name, pages, "достигнут предел пачек, папка синхронизирована частично");
                 break;
             }
+            self.pace("SyncFolderItems").await?;
             let transport = self.transport.clone();
             let fr = folder_ref.clone();
             let st = state.clone();
@@ -774,6 +817,7 @@ impl Engine {
                 break;
             }
             let ids: Vec<ItemId> = batch.iter().map(|(_, id)| id.clone()).collect();
+            self.pace("GetItem").await?;
             let transport = self.transport.clone();
             let ids_for_call = ids.clone();
             let result = with_retry("GetItem", || {
@@ -859,6 +903,7 @@ impl Engine {
             }
             for todo in &batch {
                 self.check_cancel()?;
+                self.pace("GetAttachment").await?;
                 match self.fetch_one_attachment(todo, opts.max_attachment_bytes, opts.attachment_text_chars).await {
                     Ok(f) => {
                         report.attachments_fetched += 1;
@@ -869,8 +914,9 @@ impl Engine {
                         done += 1;
                     }
                     // По вложению поэлементны также слишком большой ответ и неожиданный ответ на запрос
-                    // файла (например, не файловое вложение); сессия, вход и сеть — нет.
-                    Err(SyncError::Transport(e)) if e.is_item_failure() || matches!(e, TransportError::TooLarge { .. }) || (matches!(e, TransportError::Protocol { .. }) && !e.is_retryable()) => {
+                    // файла (например, не файловое вложение); сессия, вход, сеть и отказ по бюджету
+                    // нагрузки (в каком бы виде транспорт его ни отдал) — нет.
+                    Err(SyncError::Transport(e)) if e.is_item_failure() || matches!(e, TransportError::TooLarge { .. }) || (matches!(e, TransportError::Protocol { .. }) && !e.is_retryable() && e.over_budget().is_none()) => {
                         // Имя файла — в предупреждении для окна, в журнал только ключ (политика журналов).
                         warn!(folder = name, attachment_pk = todo.attachment_pk, error = %e, "вложение не скачано");
                         self.emit(SyncEvent::Warning { stage: SyncStage::Attachments, folder: Some(name.to_string()), message: format!("вложение «{}» не скачано: {e}", todo.name.as_deref().unwrap_or("?")) });

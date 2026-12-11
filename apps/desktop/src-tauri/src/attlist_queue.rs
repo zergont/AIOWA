@@ -10,7 +10,8 @@
 //! или идёт синхронизация — ждёт. Дойдя до конца, засыпает и раз в неделю проходит ящик снова — за
 //! это время могли появиться письма вне окна загрузки текста.
 //!
-//! Паузы — из-за бюджета нагрузки на сервере (`aiowa_sync::attachment_lists_pause`): он общий на
+//! Паузы — из-за бюджета нагрузки на сервере (`Engine::attachment_lists_wait`: своя пауза
+//! очереди или пауза счёта нагрузки транспорта, если она дольше): он общий на
 //! все сессии пользователя, и поток запросов без пауз через полчаса кончается отказом всем им.
 //! Если сервер всё же отказал по бюджету, очередь молчит не меньше получаса.
 //!
@@ -19,7 +20,7 @@
 
 use crate::sync::SyncState;
 use crate::{now_ms, AppState};
-use aiowa_sync::{attachment_lists_due, attachment_lists_pause, attachment_lists_rest, AttachmentListsStep, Engine, SyncError};
+use aiowa_sync::{attachment_lists_due, attachment_lists_rest, AttachmentListsStep, Engine, SyncError};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -107,7 +108,7 @@ async fn turn(state: &AppState, sync: &SyncState, tally: &mut Tally) -> Duration
             if tally.portions.is_multiple_of(LOG_EVERY) {
                 info!(letters = tally.letters, lists = tally.lists, attachments = tally.attachments, gone = tally.gone, empty = tally.empty, failed = tally.failed, reached = %month(step.reached), "списки вложений: ход");
             }
-            attachment_lists_pause(started.elapsed())
+            engine.attachment_lists_wait(started.elapsed())
         }
         Err(SyncError::Transport(e)) if e.over_budget().is_some() => {
             // Бюджет нагрузки учётной записи исчерпан — очередью или другой работой пользователя.

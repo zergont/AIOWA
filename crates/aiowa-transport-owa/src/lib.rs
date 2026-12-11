@@ -14,8 +14,8 @@ use aiowa_core::{
     NewCalendarItem, OutgoingAttachment, OutgoingMessage, Signature, SyncState,
 };
 use aiowa_transport::{
-    async_trait, AttachmentContent, Credentials, DeleteMode, FolderCounts, ItemFetchShape, ItemResult, MailTransport, NotificationEvent, NotificationKind, Result, ServerInfo, StreamEnd, SubscriptionRequest,
-    SubscriptionResult, TransportError, UploadProgress, WriteResult,
+    async_trait, budget_backoff, AttachmentContent, Credentials, DeleteMode, FolderCounts, ItemFetchShape, ItemResult, MailTransport, NotificationEvent, NotificationKind, Result, ServerInfo, StreamEnd, SubscriptionRequest,
+    SubscriptionResult, LoadMeter, TransportError, UploadProgress, WriteResult,
  ResolvedPerson,};
 use base64::prelude::*;
 use jiff::Timestamp;
@@ -57,6 +57,10 @@ pub struct OwaConfig {
     /// системный прокси, чтобы тестовый трафик не уходил дальше петлевого адреса. `None` (по
     /// умолчанию) — обычная работа по HTTPS.
     pub base_url: Option<String>,
+    /// Счёт нагрузки учётной записи на сервере (`LoadMeter`). `None` — у транспорта свой.
+    /// Процесс, который после потери сессии входит заново, передаёт сюда один и тот же счёт:
+    /// бюджет на сервере от нового входа не обнуляется.
+    pub load_meter: Option<Arc<LoadMeter>>,
 }
 
 impl Default for OwaConfig {
@@ -71,12 +75,15 @@ impl Default for OwaConfig {
             user_agent: format!("AIOWA/{}", env!("CARGO_PKG_VERSION")),
             upload_timeout: Duration::from_secs(600),
             base_url: None,
+            load_meter: None,
         }
     }
 }
 
 struct Inner {
     client: Client,
+    /// Счёт нагрузки на сервер: все запросы `service.svc` и скачивание вложений.
+    meter: Arc<LoadMeter>,
     jar: Arc<Jar>,
     base: Url,
     creds: Credentials,
@@ -288,6 +295,11 @@ fn non_json_excerpt(text: &str) -> String {
     }
 }
 
+/// Текст ошибки уровня сервиса из тела ответа `{"Body": {"ErrorCode": …, "FaultMessage": …}}`.
+fn fault_message(text: &str) -> Option<String> {
+    serde_json::from_str::<Value>(text).ok()?.pointer("/Body/FaultMessage")?.as_str().map(str::to_string)
+}
+
 fn truncate(s: &str, n: usize) -> String {
     let mut out: String = s.chars().take(n).collect();
     if s.chars().count() > n {
@@ -397,6 +409,7 @@ impl OwaTransport {
         .map_err(|e| TransportError::Protocol { op: "config".into(), status: 0, raw: e.to_string() })?;
         let inner = Arc::new(Inner {
             client,
+            meter: config.load_meter.clone().unwrap_or_default(),
             jar,
             base,
             permits: Semaphore::new(config.concurrency.max(1)),
@@ -626,6 +639,7 @@ impl OwaTransport {
 
     async fn call_once_with(&self, op: &str, payload: bytes::Bytes, timeout: Option<Duration>, idempotent: bool, on_sent: Option<SentFn>) -> Result<Value> {
         let inner = &self.inner;
+        self.check_budget(op)?;
         let id = inner.action_id.fetch_sub(1, Ordering::SeqCst);
         let mut url = inner.base.join("owa/service.svc").expect("url");
         url.query_pairs_mut().append_pair("action", op).append_pair("ID", &id.to_string()).append_pair("AC", "1");
@@ -662,17 +676,40 @@ impl OwaTransport {
             return Err(classify_redirect(&loc));
         }
         let text = r.text().await.map_err(net)?;
+        inner.meter.spend(started.elapsed());
         debug!(op, %status, ms = started.elapsed().as_millis(), bytes = text.len(), "service.svc");
         if !status.is_success() {
             // Ошибка уровня сервиса приходит как {"Body":{"ErrorCode":500,"FaultMessage":...}}
-            if let Ok(v) = serde_json::from_str::<Value>(&text)
-                && let Some(fault) = v.pointer("/Body/FaultMessage").and_then(Value::as_str)
+            let fault = fault_message(&text);
+            let said = fault.as_deref().unwrap_or(&text);
+            if status.as_u16() == 500
+                && let Some(asked) = budget_backoff(said)
             {
-                return Err(TransportError::Protocol { op: op.into(), status: status.as_u16(), raw: truncate(fault, 300) });
+                return Err(self.over_budget(op, asked));
             }
-            return Err(TransportError::Protocol { op: op.into(), status: status.as_u16(), raw: truncate(&text, 300) });
+            return Err(TransportError::Protocol { op: op.into(), status: status.as_u16(), raw: truncate(said, 300) });
         }
         serde_json::from_str::<Value>(&text).map_err(|e| TransportError::Protocol { op: op.into(), status: status.as_u16(), raw: format!("не JSON ({e}), {} байт: {}", text.len(), non_json_excerpt(&text)) })
+    }
+
+    /// Сервер отказал учётной записи по бюджету нагрузки, и срок, который он назвал, не вышел:
+    /// запрос не отправляется — сервер откажет снова, всем сессиям пользователя.
+    fn check_budget(&self, op: &str) -> Result<()> {
+        match self.inner.meter.closed() {
+            Some(left) => {
+                debug!(op, left_s = left.as_secs(), "запрос не отправлен: сервер ограничил нагрузку учётной записи");
+                Err(TransportError::OverBudget { retry_after: left })
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Сервер ответил отказом по бюджету нагрузки (HTTP 500, «превышает бюджет регулирования»,
+    /// docs/protocol-owa-json.md § 5v): запомнить срок и отдать отказ своим видом ошибки.
+    fn over_budget(&self, op: &str, asked: Duration) -> TransportError {
+        let rest = self.inner.meter.refused(asked);
+        warn!(op, asked_s = asked.as_secs(), rest_s = rest.as_secs(), "сервер ограничил нагрузку учётной записи: до конца срока запросы не отправляются");
+        TransportError::OverBudget { retry_after: rest }
     }
 
     /// Скачивание файлового вложения с одной попыткой повторного входа.
@@ -721,6 +758,17 @@ impl OwaTransport {
     /// `GET /owa/service.svc/s/GetFileAttachment?id=<AttachmentId>&X-OWA-CANARY=<канарейка>`:
     /// бинарный ответ с `Content-Type` файла и `Content-Disposition: attachment; filename=...`.
     async fn get_file_attachment_get(&self, id: &str, max_bytes: u64) -> Result<AttachmentContent> {
+        self.check_budget("GetFileAttachment")?;
+        let started = Instant::now();
+        let r = self.get_file_attachment_unmetered(id, max_bytes).await;
+        // Запрос, не дошедший до сервера, его времени не занял.
+        if !matches!(r, Err(TransportError::Network(_) | TransportError::Connect(_))) {
+            self.inner.meter.spend(started.elapsed());
+        }
+        r
+    }
+
+    async fn get_file_attachment_unmetered(&self, id: &str, max_bytes: u64) -> Result<AttachmentContent> {
         let inner = &self.inner;
         let canary = inner.canary.read().expect("canary lock").clone().ok_or(TransportError::SessionExpired)?;
         let mut url = inner.base.join("owa/service.svc/s/GetFileAttachment").expect("url");
@@ -741,6 +789,13 @@ impl OwaTransport {
         let content_type = r.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(|s| s.to_string());
         if !status.is_success() {
             let text = r.text().await.unwrap_or_default();
+            // Отказ по бюджету нагрузки: в каком виде он приходит на GET, не снято — ищем и в
+            // `FaultMessage`, и в теле как есть.
+            if status.as_u16() == 500
+                && let Some(asked) = budget_backoff(fault_message(&text).as_deref().unwrap_or(&text))
+            {
+                return Err(self.over_budget("GetFileAttachment", asked));
+            }
             return Err(TransportError::Protocol { op: "GetFileAttachment".into(), status: status.as_u16(), raw: truncate(&text, 300) });
         }
         // `text/html` без `Content-Disposition` файла — страница ошибки; HTML-вложение приходит
@@ -1548,6 +1603,7 @@ fn error_kind(e: &TransportError) -> &'static str {
         TransportError::SessionLimit => "SessionLimit",
         TransportError::AuthFailed(_) => "AuthFailed",
         TransportError::Throttled { .. } => "Throttled",
+        TransportError::OverBudget { .. } => "OverBudget",
         TransportError::Network(_) => "Network",
         TransportError::Protocol { .. } => "Protocol",
         TransportError::Server { .. } => "Server",
@@ -1765,6 +1821,10 @@ impl OwaTransport {
 
 #[async_trait]
 impl MailTransport for OwaTransport {
+    fn load_pause(&self) -> Duration {
+        self.inner.meter.pause()
+    }
+
     async fn sync_folder_hierarchy(&self, state: Option<&SyncState>) -> Result<FolderChanges> {
         let mut with_distinguished = true;
         loop {
