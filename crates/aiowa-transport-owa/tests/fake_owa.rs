@@ -249,6 +249,23 @@ async fn folder_sync_through_trait() {
     assert!(matches!(&normalized[0], ItemResult::Ok(m) if m.body.as_ref().and_then(|b| b.full_body.as_deref()).is_some_and(|b| b.contains("Колыму"))));
     assert_eq!(last_body(&server, "GetItem")["ShapeName"], "ItemNormalizedBody");
 
+    // Только список вложений (§ 5v): без именованной формы, одно свойство; ни текста, ни получателей.
+    let ghost = ItemId { id: "нет-такого".into(), change_key: None };
+    let lists = t.get_items(&[shipment.item_id.clone(), ghost], ItemFetchShape::AttachmentsOnly).await.unwrap();
+    match &lists[0] {
+        ItemResult::Ok(m) => {
+            assert_eq!(m.meta.item_id.id, shipment.item_id.id);
+            assert!(m.body.is_none() && m.to.is_empty() && m.meta.subject.is_none());
+            assert!(m.attachments.iter().any(|a| a.name.as_deref() == Some("спецификация.txt") && a.content_type.as_deref() == Some("text/plain") && !a.is_inline));
+        }
+        other => panic!("ожидался список вложений, получено {other:?}"),
+    }
+    assert!(matches!(&lists[1], ItemResult::Failed { code, .. } if code == "ErrorItemNotFound"));
+    let body = last_body(&server, "GetItem");
+    assert!(body["ShapeName"].is_null());
+    assert_eq!(body["ItemShape"]["BaseShape"], "IdOnly");
+    assert_eq!(body["ItemShape"]["AdditionalProperties"], json!([{ "__type": "PropertyUri:#Exchange", "FieldURI": "item:Attachments" }]));
+
     // Вложение: GET service.svc/s/GetFileAttachment, имя из Content-Disposition в процентах (§ 5).
     let content = t.get_attachment(&file.id, 1 << 20).await.unwrap();
     assert_eq!(content.bytes, "Поставка шлёпанцев, 40 пар".as_bytes());

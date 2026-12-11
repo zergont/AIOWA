@@ -26,7 +26,7 @@ pub mod text;
 pub mod ui;
 pub mod view_state;
 
-use aiowa_core::{AccountId, Folder, FolderChange, FolderId, ItemChange, ItemId, ItemKind, LastVerb, MessageFull, MessageMeta, RecipientKind, SyncState};
+use aiowa_core::{AccountId, AttachmentMeta, Folder, FolderChange, FolderId, ItemChange, ItemId, ItemKind, LastVerb, MessageFull, MessageMeta, RecipientKind, SyncState};
 use jiff::Timestamp;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Transaction};
@@ -74,6 +74,38 @@ pub struct Store {
     /// понимает, что устарел.
     write_generation: AtomicU64,
     recipient_cache: Mutex<Option<RecipientCache>>,
+}
+
+/// Положение фоновой очереди списков вложений (`Store::attachment_list_queue`): дата письма в
+/// миллисекундах (`None` — у письма нет даты, такие идут последними) и его ключ. Очередь идёт от
+/// новых писем к старым, при равной дате — от большего ключа к меньшему.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttachmentListCursor {
+    pub date: Option<i64>,
+    pub item_pk: i64,
+}
+
+impl AttachmentListCursor {
+    /// Запись для `sync_state`: `дата:ключ`, у письма без даты — `-:ключ`.
+    pub fn encode(&self) -> String {
+        match self.date {
+            Some(date) => format!("{date}:{}", self.item_pk),
+            None => format!("-:{}", self.item_pk),
+        }
+    }
+
+    pub fn decode(s: &str) -> Option<Self> {
+        let (date, pk) = s.trim().rsplit_once(':')?;
+        let date = if date == "-" { None } else { Some(date.parse().ok()?) };
+        Some(Self { date, item_pk: pk.parse().ok()? })
+    }
+}
+
+/// Письмо из очереди списков вложений и положение очереди после него.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentListTodo {
+    pub id: ItemId,
+    pub at: AttachmentListCursor,
 }
 
 /// Подсказка получателя для автодополнения в композере.
@@ -1235,26 +1267,7 @@ impl Store {
                     }
                 }
 
-                // Вложения: upsert по (item_pk, server_id), чтобы не терять скачанное; исчезнувшие удаляем.
-                let mut att = tx.prepare_cached(
-                    "INSERT INTO attachments(item_pk, server_id, name, content_type, size, is_inline, content_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                     ON CONFLICT(item_pk, server_id) DO UPDATE SET name = excluded.name, content_type = COALESCE(excluded.content_type, attachments.content_type),
-                       size = COALESCE(excluded.size, attachments.size), is_inline = excluded.is_inline, content_id = excluded.content_id",
-                )?;
-                for a in &m.attachments {
-                    att.execute(params![item_pk, a.id, a.name, a.content_type, a.size, a.is_inline as i64, a.content_id])?;
-                }
-                {
-                    // Вложения вложенных писем (`parent_pk`) живут, пока есть их письмо-родитель:
-                    // сервер о них не знает, и по его списку их не сверяют.
-                    let mut st = tx.prepare_cached("SELECT attachment_pk, server_id FROM attachments WHERE item_pk = ?1 AND parent_pk IS NULL")?;
-                    let rows: Vec<(i64, String)> = st.query_map(params![item_pk], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<Vec<_>, _>>()?;
-                    for (pk, sid) in rows {
-                        if !m.attachments.iter().any(|a| a.id == sid) {
-                            stale_files.extend(delete_attachment_tree(tx, pk)?);
-                        }
-                    }
-                }
+                stale_files.extend(upsert_attachment_rows(tx, item_pk, &m.attachments)?);
 
                 let (body_type, unique_blob, full_blob, unique_text, truncated) = match &m.body {
                     Some(b) => {
@@ -1281,6 +1294,67 @@ impl Store {
                 stored += 1;
             }
             touched.recompute(tx)?;
+            Ok((stored, stale_files))
+        })?;
+        for p in stale_files {
+            let _ = std::fs::remove_file(p);
+        }
+        Ok(stored)
+    }
+
+    /// Письма с вложениями, о которых известна только отметка «с вложениями»: текст не загружен и
+    /// строк в `attachments` нет (фоновая очередь списков, docs/attachment-lists.md). От новых к
+    /// старым, после положения `after`; письма без даты — последними.
+    pub fn attachment_list_queue(&self, account: AccountId, after: Option<AttachmentListCursor>, limit: usize) -> Result<Vec<AttachmentListTodo>> {
+        const DATE: &str = "COALESCE(i.received_at, i.sent_at)";
+        const UNKNOWN: &str = "i.account_id = ?1 AND i.deleted = 0 AND i.has_attachments = 1 AND i.body_state <> 1
+             AND NOT EXISTS (SELECT 1 FROM attachments a WHERE a.item_pk = i.item_pk)";
+        fn todo(r: &rusqlite::Row) -> rusqlite::Result<AttachmentListTodo> {
+            Ok(AttachmentListTodo { id: ItemId { id: r.get(1)?, change_key: r.get(2)? }, at: AttachmentListCursor { date: r.get(3)?, item_pk: r.get(0)? } })
+        }
+        self.with_conn(|c| {
+            let mut out: Vec<AttachmentListTodo> = Vec::new();
+            // Письма с датой идут по индексу `items_account_date`: граница по дате — его диапазон.
+            if after.is_none_or(|a| a.date.is_some()) {
+                let (date, pk) = after.and_then(|a| a.date.map(|d| (d, a.item_pk))).unwrap_or((i64::MAX, i64::MAX));
+                let mut st = c.prepare_cached(&format!(
+                    "SELECT i.item_pk, i.server_id, i.change_key, {DATE} FROM items i
+                     WHERE {UNKNOWN} AND {DATE} <= ?2 AND ({DATE} < ?2 OR i.item_pk < ?3)
+                     ORDER BY {DATE} DESC, i.item_pk DESC LIMIT ?4"
+                ))?;
+                out.extend(st.query_map(params![account.0, date, pk, limit as i64], todo)?.collect::<std::result::Result<Vec<_>, _>>()?);
+            }
+            if out.len() < limit {
+                let pk = after.filter(|a| a.date.is_none()).map_or(i64::MAX, |a| a.item_pk);
+                let mut st = c.prepare_cached(&format!(
+                    "SELECT i.item_pk, i.server_id, i.change_key, NULL FROM items i
+                     WHERE {UNKNOWN} AND {DATE} IS NULL AND i.item_pk < ?2 ORDER BY i.item_pk DESC LIMIT ?3"
+                ))?;
+                out.extend(st.query_map(params![account.0, pk, (limit - out.len()) as i64], todo)?.collect::<std::result::Result<Vec<_>, _>>()?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Списки вложений писем, текст которых не загружен (фоновая очередь, docs/attachment-lists.md).
+    /// Строки `attachments` пишутся так же, как вместе с текстом письма, и письмо переиндексируется:
+    /// имена файлов попадают в поиск. Текст, получатели и `body_state` не меняются. Пустой список и
+    /// письмо, которого в базе уже нет, пропускаются. Возвращает число записанных списков.
+    pub fn store_attachment_lists(&self, account: AccountId, lists: &[(ItemId, Vec<AttachmentMeta>)]) -> Result<usize> {
+        let (stored, stale_files) = self.with_tx(|tx| {
+            let mut stored = 0;
+            let mut stale_files: Vec<PathBuf> = Vec::new();
+            for (id, attachments) in lists {
+                if attachments.is_empty() {
+                    continue;
+                }
+                let Some(item) = item_state(tx, account, &id.id)?.filter(|i| !i.deleted) else { continue };
+                // Снять с индекса до записи строк: имена вложений — часть индексируемого текста.
+                fts_delete(tx, item.item_pk)?;
+                stale_files.extend(upsert_attachment_rows(tx, item.item_pk, attachments)?);
+                fts_insert(tx, item.item_pk)?;
+                stored += 1;
+            }
             Ok((stored, stale_files))
         })?;
         for p in stale_files {
@@ -2557,12 +2631,15 @@ fn search_ids_sql(account: AccountId, q: &query::SearchQuery, fts: Option<&str>,
             wanted.push(format!("instr(norm_lower(a.name), ?{}) > 0", args.len()));
         }
         let known = format!("EXISTS (SELECT 1 FROM attachments a WHERE a.item_pk = i.item_pk AND a.is_inline = 0 AND {})", wanted.join(" AND "));
-        // Имена вложений известны только у писем с загруженным текстом. Когда назван только вид,
-        // остальные письма остаются в выдаче — лучше лишнее письмо, чем пропущенное. Когда названо
-        // имя, нужны письма именно с таким файлом: письмо, имён которого не знаем, в выдачу не идёт
-        // (слова запроса в именах таких писем тоже не ищутся).
+        // Список вложений приходит с текстом письма, а у писем без текста его в фоне догружает
+        // очередь списков (docs/attachment-lists.md). Пока у письма с вложениями нет ни одной
+        // строки, что в нём вложено — неизвестно. Когда назван только вид, такие письма остаются
+        // в выдаче — лучше лишнее письмо, чем пропущенное. Когда названо имя, нужны письма именно
+        // с таким файлом: письмо, имён которого не знаем, в выдачу не идёт (слова запроса в
+        // именах таких писем тоже не ищутся).
         let pictures = pictures && q.attachment_names.is_empty();
-        let files = if q.attachment_names.is_empty() { format!("i.has_attachments = 1 AND (i.body_state = 0 OR {known})") } else { format!("i.has_attachments = 1 AND {known}") };
+        let unknown = "NOT EXISTS (SELECT 1 FROM attachments a0 WHERE a0.item_pk = i.item_pk)";
+        let files = if q.attachment_names.is_empty() { format!("i.has_attachments = 1 AND ({unknown} OR {known})") } else { format!("i.has_attachments = 1 AND {known}") };
         if pictures {
             // Фотография, вставленная в текст письма, — тоже картинка, хотя сервер такое письмо
             // письмом с вложениями не считает.
@@ -2857,6 +2934,30 @@ fn fts_insert(tx: &Transaction, item_pk: i64) -> Result<()> {
     tx.prepare_cached("UPDATE items SET fts_indexed = 1, fts_preview = 1 WHERE item_pk = ?1")?.execute(params![item_pk])?;
     tx.prepare_cached(schema::FTS_INSERT_SQL)?.execute(params![item_pk])?;
     Ok(())
+}
+
+/// Список вложений письма с сервера — в таблицу: upsert по `(item_pk, server_id)`, чтобы не терять
+/// скачанное; исчезнувшие удаляются. Возвращает пути файлов кэша, оставшихся без строки.
+fn upsert_attachment_rows(tx: &Transaction, item_pk: i64, attachments: &[AttachmentMeta]) -> Result<Vec<PathBuf>> {
+    let mut att = tx.prepare_cached(
+        "INSERT INTO attachments(item_pk, server_id, name, content_type, size, is_inline, content_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(item_pk, server_id) DO UPDATE SET name = excluded.name, content_type = COALESCE(excluded.content_type, attachments.content_type),
+           size = COALESCE(excluded.size, attachments.size), is_inline = excluded.is_inline, content_id = excluded.content_id",
+    )?;
+    for a in attachments {
+        att.execute(params![item_pk, a.id, a.name, a.content_type, a.size, a.is_inline as i64, a.content_id])?;
+    }
+    // Вложения вложенных писем (`parent_pk`) живут, пока есть их письмо-родитель: сервер о них
+    // не знает, и по его списку их не сверяют.
+    let mut st = tx.prepare_cached("SELECT attachment_pk, server_id FROM attachments WHERE item_pk = ?1 AND parent_pk IS NULL")?;
+    let rows: Vec<(i64, String)> = st.query_map(params![item_pk], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut stale_files = Vec::new();
+    for (pk, sid) in rows {
+        if !attachments.iter().any(|a| a.id == sid) {
+            stale_files.extend(delete_attachment_tree(tx, pk)?);
+        }
+    }
+    Ok(stale_files)
 }
 
 /// Вложение письма по идентификатору сервера (или по своему: `EMBEDDED_PREFIX`, `NESTED_PREFIX`).
@@ -4178,7 +4279,7 @@ mod tests {
         };
         let set = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
         assert_eq!(found("вложение:да").len(), 8);
-        // Вид: по расширению или по типу; письмо без загруженного текста остаётся в выдаче.
+        // Вид: по расширению или по типу; письмо, список вложений которого неизвестен, остаётся в выдаче.
         assert_eq!(found("вложение:письмо"), set(&["MSG", "ITEM", "BARE"]));
         assert_eq!(found("вложение:msg"), set(&["MSG", "ITEM", "BARE"]), "расширение — тот же вид");
         assert_eq!(found("вложение:календарь"), set(&["ICS", "BARE"]));
@@ -4201,6 +4302,97 @@ mod tests {
         assert_eq!(found("вложение:счет вложение:акт"), set(&[]), "части имени — в имени одного файла");
         // Вместе со словами запроса.
         assert_eq!(found("смотрите вложение:заявка"), set(&["MSG", "ITEM"]));
+    }
+
+    #[test]
+    fn attachment_lists_for_letters_without_text() {
+        let s = tmp_store("att-lists");
+        let acc = s.account("h", "u").unwrap();
+        s.upsert_folders(acc, &[folder("Входящие", Some("inbox"))]).unwrap();
+        let (fpk, _) = s.folder_by_distinguished(acc, "inbox").unwrap().unwrap();
+        let file = |id: &str, name: &str, content_type: &str| AttachmentMeta { id: id.into(), name: Some(name.into()), content_type: Some(content_type.into()), size: Some(500), is_inline: false, content_id: None };
+        let id = |id: &str| ItemId { id: id.into(), change_key: None };
+        let bare = |id: &str, date: &str| {
+            let mut m = meta_at(id, &format!("Тема {id}"), date, Some(id));
+            m.has_attachments = true;
+            ItemChange::Create(m)
+        };
+        // Четыре письма с вложениями без текста, письмо без вложений и письмо с текстом.
+        s.apply_item_changes(
+            acc,
+            fpk,
+            &[
+                bare("NEW", "2026-12-10T10:00:00Z"),
+                bare("MID", "2026-12-09T10:00:00Z"),
+                bare("TWIN", "2026-12-09T10:00:00Z"),
+                bare("OLD", "2020-01-01T10:00:00Z"),
+                bare("NODATE", "2026-12-01T10:00:00Z"),
+                ItemChange::Create(meta_at("PLAIN", "Без вложений", "2026-12-08T10:00:00Z", Some("plain"))),
+            ],
+        )
+        .unwrap();
+        s.with_conn(|c| Ok(c.execute("UPDATE items SET received_at = NULL, sent_at = NULL WHERE server_id = 'NODATE'", [])?)).unwrap();
+        s.store_full_messages(acc, fpk, &[full(meta_at("FULL", "Тема FULL", "2026-12-11T10:00:00Z", Some("full")), "<p>Смета во вложении</p>", vec![file("f1", "Смета.xlsx", "application/octet-stream")])]).unwrap();
+        let ids = |q: &[AttachmentListTodo]| q.iter().map(|t| t.id.id.clone()).collect::<Vec<_>>();
+        let found = |query: &str| -> BTreeSet<String> {
+            let pks: Vec<i64> = s.search(acc, query, 50).unwrap().into_iter().map(|h| h.item_pk).collect();
+            pks.iter().map(|pk| s.debug_query(&format!("SELECT server_id FROM items WHERE item_pk = {pk}")).unwrap()[1].clone()).collect()
+        };
+        let set = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
+        let one = |sql: &str| s.debug_query(sql).unwrap()[1].clone();
+
+        // Очередь: только письма с вложениями без текста и без списка; от новых к старым, при
+        // равной дате — от большего ключа, письмо без даты — последним.
+        assert_eq!(ids(&s.attachment_list_queue(acc, None, 10).unwrap()), ["NEW", "TWIN", "MID", "OLD", "NODATE"]);
+        // Порциями: каждая продолжает с положения предыдущей, и письма с одной датой не теряются.
+        let first = s.attachment_list_queue(acc, None, 2).unwrap();
+        assert_eq!(ids(&first), ["NEW", "TWIN"]);
+        let second = s.attachment_list_queue(acc, Some(first[1].at), 2).unwrap();
+        assert_eq!(ids(&second), ["MID", "OLD"]);
+        let third = s.attachment_list_queue(acc, Some(second[1].at), 2).unwrap();
+        assert_eq!(ids(&third), ["NODATE"]);
+        assert_eq!(third[0].at.date, None);
+        assert!(s.attachment_list_queue(acc, Some(third[0].at), 2).unwrap().is_empty());
+        // Положение переживает запись в `sync_state`.
+        for at in [first[1].at, third[0].at, AttachmentListCursor { date: Some(-5), item_pk: 7 }] {
+            assert_eq!(AttachmentListCursor::decode(&at.encode()), Some(at));
+        }
+        assert_eq!(AttachmentListCursor::decode(""), None);
+
+        // Пока списка нет: имя не ищется, а при отборе по виду письмо остаётся в выдаче.
+        assert_eq!(found("вложение:договор"), set(&[]));
+        assert_eq!(found("вложение:pdf"), set(&["NEW", "MID", "TWIN", "OLD", "NODATE"]));
+        assert_eq!(found("договор"), set(&[]));
+
+        // Список пришёл без текста письма. Пустой список и письмо, которого в базе нет, пропущены.
+        let inline = AttachmentMeta { id: "m2".into(), name: Some("image001.png".into()), content_type: Some("image/png".into()), size: Some(90), is_inline: true, content_id: Some("cid1".into()) };
+        let lists = [(id("MID"), vec![file("m1", "Договор поставки.pdf", "application/pdf"), inline]), (id("NEW"), vec![]), (id("НЕТ"), vec![file("x1", "x.pdf", "application/pdf")])];
+        assert_eq!(s.store_attachment_lists(acc, &lists).unwrap(), 1);
+        assert_eq!(one("SELECT body_state || ':' || has_attachments FROM items WHERE server_id = 'MID'"), "0:1", "текст письма по-прежнему не загружен");
+        assert_eq!(one("SELECT COUNT(*) FROM attachments a JOIN items i ON i.item_pk = a.item_pk WHERE i.server_id = 'MID'"), "2");
+        // Имя ищется оператором и обычным словом; по виду письмо с известным списком сверяется.
+        assert_eq!(found("вложение:договор"), set(&["MID"]));
+        assert_eq!(found("вложение:pdf вложение:поставки"), set(&["MID"]));
+        assert_eq!(found("договор"), set(&["MID"]));
+        assert_eq!(found("вложение:pdf"), set(&["NEW", "MID", "TWIN", "OLD", "NODATE"]));
+        assert_eq!(found("вложение:таблица"), set(&["FULL", "NEW", "TWIN", "OLD", "NODATE"]), "в письме MID таблицы нет — список известен");
+        assert_eq!(found("вложение:картинка"), set(&["NEW", "TWIN", "OLD", "NODATE"]), "встроенная картинка подписи — не вложение-картинка");
+        assert_eq!(ids(&s.attachment_list_queue(acc, None, 10).unwrap()), ["NEW", "TWIN", "OLD", "NODATE"]);
+
+        // Повторная запись дублей не даёт, исчезнувшее вложение уходит и из поиска.
+        assert_eq!(s.store_attachment_lists(acc, &[(id("MID"), vec![file("m1", "Соглашение.pdf", "application/pdf")])]).unwrap(), 1);
+        assert_eq!(one("SELECT COUNT(*) FROM attachments a JOIN items i ON i.item_pk = a.item_pk WHERE i.server_id = 'MID'"), "1");
+        assert_eq!(found("договор"), set(&[]));
+        assert_eq!(found("вложение:соглашение"), set(&["MID"]));
+        // Позже пришёл текст письма: строка вложения та же, письмо из очереди не возвращается.
+        let before = one("SELECT a.attachment_pk FROM attachments a JOIN items i ON i.item_pk = a.item_pk WHERE i.server_id = 'MID'");
+        s.store_full_messages(acc, fpk, &[full(meta_at("MID", "Тема MID", "2026-12-09T10:00:00Z", Some("MID")), "<p>Текст</p>", vec![file("m1", "Соглашение.pdf", "application/pdf")])]).unwrap();
+        assert_eq!(one("SELECT a.attachment_pk FROM attachments a JOIN items i ON i.item_pk = a.item_pk WHERE i.server_id = 'MID'"), before);
+        assert_eq!(found("вложение:соглашение"), set(&["MID"]));
+        // Удалённое письмо в очередь не идёт, и список ему не пишется.
+        s.mark_items_deleted(acc, &[id("OLD")]).unwrap();
+        assert_eq!(s.store_attachment_lists(acc, &[(id("OLD"), vec![file("o1", "o.pdf", "application/pdf")])]).unwrap(), 0);
+        assert_eq!(ids(&s.attachment_list_queue(acc, None, 10).unwrap()), ["NEW", "TWIN", "NODATE"]);
     }
 
     #[test]

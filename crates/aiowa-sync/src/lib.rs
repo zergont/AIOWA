@@ -10,7 +10,7 @@
 
 use aiowa_core::{AccountId, FolderChange, FolderId, FolderRef, ItemChange, ItemId, SyncState};
 use aiowa_extract::Extraction;
-use aiowa_store::{AttachmentText, AttachmentTodo, Store, StoreError, SyncFolder, FETCH_FAILED};
+use aiowa_store::{AttachmentListCursor, AttachmentText, AttachmentTodo, Store, StoreError, SyncFolder, FETCH_FAILED};
 use aiowa_transport::{ItemFetchShape, ItemResult, MailTransport, TransportError};
 use jiff::{SignedDuration, Timestamp};
 use std::collections::HashSet;
@@ -137,6 +137,59 @@ pub enum BodyFetchOutcome {
     Gone,
     /// Сервер отказал по этому письму; локально `body_state = 2`.
     Failed { code: String, message: String },
+}
+
+/// Ключи `sync_state` фоновой очереди списков вложений (docs/attachment-lists.md): положение
+/// прохода (`AttachmentListCursor::encode`, пусто — проход начнётся с самых новых писем), сколько
+/// списков записано за текущий проход и когда очередь закончила работу (мс).
+pub const ATTACHMENT_LISTS_CURSOR_KEY: &str = "attlist.cursor";
+pub const ATTACHMENT_LISTS_PROGRESS_KEY: &str = "attlist.pass_stored";
+pub const ATTACHMENT_LISTS_DONE_KEY: &str = "attlist.done_at";
+
+/// Итог одной порции очереди списков вложений (`Engine::attachment_lists_step`), только счётчики.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AttachmentListsStep {
+    /// Писем взято из очереди. 0 — проход дошёл до конца (см. `finished`).
+    pub taken: usize,
+    /// Писем, список которых записан, и вложений в этих списках.
+    pub stored: usize,
+    pub attachments: usize,
+    /// Писем уже нет на сервере: помечены удалёнными.
+    pub gone: usize,
+    /// Сервер вернул пустой список / отказал по письму: письмо остаётся без списка.
+    pub empty: usize,
+    pub failed: usize,
+    /// Дата самого старого письма порции, мс (для журнала).
+    pub reached: Option<i64>,
+    /// Очередь закончила работу: писем без списка, которые сервер отдаёт, не осталось.
+    pub finished: bool,
+}
+
+/// Пора ли очереди списков вложений работать: она ещё не заканчивала, проход идёт или с конца
+/// прошлой работы прошло больше `repass` (за это время могли появиться письма вне окна текста).
+pub fn attachment_lists_due(store: &Store, account: AccountId, now_ms: i64, repass: Duration) -> Result<bool> {
+    let done_at = store.get_state(account, ATTACHMENT_LISTS_DONE_KEY)?.and_then(|v| v.trim().parse::<i64>().ok());
+    Ok(done_at.is_none_or(|at| now_ms.saturating_sub(at) > repass.as_millis() as i64))
+}
+
+/// Пауза очереди списков вложений после порции, которая шла `worked`: втрое дольше самой
+/// порции, то есть очередь занимает сервер четверть времени.
+///
+/// Сервер считает учётной записи время обработки её запросов и возвращает его медленнее, чем
+/// идут часы: прогон без пауз 11.12.2026 через 33 минуты получил отказ «превышен бюджет
+/// регулирования» с просьбой подождать пять минут (docs/attachment-lists.md). Бюджет общий на
+/// все сессии пользователя, поэтому очередь берёт из него заведомо меньше, чем сервер
+/// возвращает, а остальное оставляет синхронизации, открытию писем и браузерной OWA.
+pub fn attachment_lists_pause(worked: Duration) -> Duration {
+    (worked * 3).clamp(Duration::from_secs(3), Duration::from_secs(60))
+}
+
+/// Сколько очереди списков вложений молчать после отказа по бюджету нагрузки
+/// (`TransportError::over_budget`): не меньше, чем просит сервер, и не меньше получаса. За пять
+/// минут, о которых он просит, бюджет только выходит из запрета, и первая же порция вернула бы
+/// учётную запись на его границу.
+pub fn attachment_lists_rest(asked: Duration) -> Duration {
+    asked.max(Duration::from_secs(30 * 60))
 }
 
 /// Итог скачивания одного вложения.
@@ -835,6 +888,81 @@ impl Engine {
         }
         info!(folder = name, done, "вложения загружены");
         Ok(())
+    }
+
+    /// Одна порция фоновой очереди списков вложений (docs/attachment-lists.md): до `limit` писем
+    /// с вложениями, у которых нет ни текста, ни списка, от новых к старым. С сервера приходит
+    /// только список (`ItemFetchShape::AttachmentsOnly`); текст письма и `body_state` не трогаются.
+    ///
+    /// Положение прохода лежит в `sync_state`, поэтому после перезапуска очередь продолжает с того
+    /// же места. Дойдя до конца, проход повторяется с начала, пока приносит новые списки (письма
+    /// могли прийти, пока он шёл); проход без единого нового списка — конец работы. Письмо, по
+    /// которому сервер отказал или вернул пустой список, остаётся без списка до следующего раза.
+    /// Отказ по соединению (сеть, сессия, вход) приходит как `Err`, положение не меняется.
+    pub async fn attachment_lists_step(&self, limit: usize) -> Result<AttachmentListsStep> {
+        self.check_cancel()?;
+        let state = |key: &str| self.store.get_state(self.account, key);
+        let after = state(ATTACHMENT_LISTS_CURSOR_KEY)?.as_deref().and_then(AttachmentListCursor::decode);
+        let pass_stored: u64 = state(ATTACHMENT_LISTS_PROGRESS_KEY)?.and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        let queue = self.store.attachment_list_queue(self.account, after, limit.max(1))?;
+        let Some(last) = queue.last().map(|t| t.at) else {
+            // Конец прохода. Проход с самого начала ничего не нашёл или прошёл впустую — работа
+            // закончена; иначе ещё один проход с начала.
+            let finished = after.is_none() || pass_stored == 0;
+            self.store.set_state(self.account, ATTACHMENT_LISTS_CURSOR_KEY, Some(""))?;
+            self.store.set_state(self.account, ATTACHMENT_LISTS_PROGRESS_KEY, Some("0"))?;
+            if finished {
+                self.store.set_state(self.account, ATTACHMENT_LISTS_DONE_KEY, Some(&Timestamp::now().as_millisecond().to_string()))?;
+            }
+            return Ok(AttachmentListsStep { finished, ..AttachmentListsStep::default() });
+        };
+        let ids: Vec<ItemId> = queue.iter().map(|t| t.id.clone()).collect();
+        let mut step = AttachmentListsStep { taken: ids.len(), reached: last.date, ..AttachmentListsStep::default() };
+        let transport = self.transport.clone();
+        let ids_for_call = ids.clone();
+        let result = with_retry("GetItem", || {
+            let t = transport.clone();
+            let ids = ids_for_call.clone();
+            async move { t.get_items(&ids, ItemFetchShape::AttachmentsOnly).await }
+        })
+        .await;
+        match result {
+            Ok(results) => {
+                let mut lists = Vec::with_capacity(results.len());
+                let mut gone = Vec::new();
+                step.failed = ids.len().saturating_sub(results.len());
+                for (id, r) in ids.iter().zip(results) {
+                    match r {
+                        ItemResult::Ok(m) if m.attachments.is_empty() => step.empty += 1,
+                        ItemResult::Ok(m) => {
+                            step.attachments += m.attachments.len();
+                            lists.push((id.clone(), m.attachments));
+                        }
+                        ItemResult::Failed { code, .. } if code == "ErrorItemNotFound" => gone.push(id.clone()),
+                        ItemResult::Failed { code, .. } => {
+                            warn!(code, "списки вложений: сервер отказал по письму");
+                            step.failed += 1;
+                        }
+                    }
+                }
+                step.stored = self.store.store_attachment_lists(self.account, &lists)?;
+                if !gone.is_empty() {
+                    step.gone = self.store.mark_items_deleted(self.account, &gone)?;
+                }
+            }
+            // Отказ сервера по операции целиком — про эти письма, а не про соединение: порция
+            // пропускается, иначе очередь встала бы на ней навсегда.
+            Err(SyncError::Transport(e)) if e.is_item_failure() => {
+                warn!(count = ids.len(), error = %e, "списки вложений: порция отвергнута целиком");
+                step.failed = ids.len();
+            }
+            Err(e) => return Err(e),
+        }
+        self.store.set_state(self.account, ATTACHMENT_LISTS_CURSOR_KEY, Some(&last.encode()))?;
+        if step.stored + step.gone > 0 {
+            self.store.set_state(self.account, ATTACHMENT_LISTS_PROGRESS_KEY, Some(&(pass_stored + (step.stored + step.gone) as u64).to_string()))?;
+        }
+        Ok(step)
     }
 
     /// Тело одного письма по требованию (открытие в окне): зеркало `fetch_bodies` для одного

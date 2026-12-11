@@ -558,6 +558,78 @@ async fn fetch_body_on_demand() {
     assert_eq!(fake.get_calls.load(Ordering::SeqCst), 3);
 }
 
+/// Очередь списков вложений: порции от новых писем к старым, положение в базе, повтор прохода,
+/// пока он приносит списки, и конец работы; отказ соединения положение не двигает.
+#[tokio::test]
+async fn attachment_lists_queue_steps() {
+    use aiowa_sync::{attachment_lists_due, AttachmentListsStep, SyncError, ATTACHMENT_LISTS_CURSOR_KEY, ATTACHMENT_LISTS_DONE_KEY};
+    use std::time::Duration;
+    let store = test_store("attlists");
+    let account = store.account("fake", "u").unwrap();
+    let fake = Fake::new();
+    let engine = Engine::new(fake.clone(), store.clone(), account, Arc::new(AtomicBool::new(false)));
+    let opts = SyncOptions { folders: FolderSelection::Named(vec!["inbox".into()]), fetch_bodies: false, fetch_attachments: false, ..SyncOptions::default() };
+    engine.run(&opts).await.unwrap();
+    let (inbox_pk, _) = store.folder_by_distinguished(account, "inbox").unwrap().unwrap();
+    // Письма с отметкой «с вложениями» без текста: у «a» сервер знает три вложения, у «plain»
+    // список пуст, «gone» на сервере уже нет, по «broken» сервер отказывает.
+    let with_files = |id: &str, days_ago: i64| {
+        let mut m = if id == "a" { server_a() } else { meta(id, "С вложением", days_ago) };
+        m.has_attachments = true;
+        m
+    };
+    store
+        .apply_item_changes(
+            account,
+            inbox_pk,
+            &[ItemChange::Update(with_files("a", 1)), ItemChange::Create(with_files("plain", 2)), ItemChange::Update(with_files("gone", 3)), ItemChange::Create(with_files("broken", 4))],
+        )
+        .unwrap();
+    let state = |key: &str| store.get_state(account, key).unwrap();
+    let week = Duration::from_secs(7 * 24 * 3600);
+    assert!(attachment_lists_due(&store, account, 1_000, week).unwrap(), "очередь ещё не работала");
+    let calls = || fake.get_calls.load(Ordering::SeqCst);
+    let before = calls();
+
+    // Первая порция — два самых новых письма: список «a» записан, у «plain» он пуст.
+    let step = engine.attachment_lists_step(2).await.unwrap();
+    assert_eq!((step.taken, step.stored, step.attachments, step.empty, step.gone, step.failed, step.finished), (2, 1, 3, 1, 0, 0, false));
+    assert!(step.reached.is_some());
+    let a_pk = store.list_items(account, inbox_pk, 20).unwrap().into_iter().find(|r| r.item_id.id == "a").unwrap().item_pk;
+    assert_eq!(store.item_ref(a_pk).unwrap().unwrap().body_state, 0, "текст письма не загружен");
+    assert_eq!(store.attachments_of_item(a_pk).unwrap().len(), 3);
+    assert!(store.message_body(a_pk).unwrap().is_none());
+    assert!(state(ATTACHMENT_LISTS_CURSOR_KEY).is_some_and(|c| !c.is_empty()), "положение записано");
+
+    // Отказ соединения: `Err`, положение на месте.
+    let cursor = state(ATTACHMENT_LISTS_CURSOR_KEY);
+    fake.auth_dead.store(true, Ordering::SeqCst);
+    assert!(matches!(engine.attachment_lists_step(2).await, Err(SyncError::Transport(TransportError::AuthFailed(_)))));
+    assert_eq!(state(ATTACHMENT_LISTS_CURSOR_KEY), cursor);
+    fake.auth_dead.store(false, Ordering::SeqCst);
+
+    // Вторая порция (новый движок — как после перезапуска): «gone» помечено удалённым, отказ по «broken».
+    let engine = Engine::new(fake.clone(), store.clone(), account, Arc::new(AtomicBool::new(false)));
+    let step = engine.attachment_lists_step(2).await.unwrap();
+    assert_eq!((step.taken, step.stored, step.gone, step.failed, step.finished), (2, 0, 1, 1, false));
+    assert!(store.list_items(account, inbox_pk, 20).unwrap().iter().all(|r| r.item_id.id != "gone"));
+
+    // Конец прохода: он принёс списки, поэтому повторяется с начала — и берёт только письма без
+    // списка («plain» и «broken»); второй проход впустую — работа закончена.
+    assert_eq!(engine.attachment_lists_step(2).await.unwrap(), AttachmentListsStep::default());
+    assert_eq!(state(ATTACHMENT_LISTS_CURSOR_KEY).as_deref(), Some(""));
+    assert!(state(ATTACHMENT_LISTS_DONE_KEY).is_none());
+    let step = engine.attachment_lists_step(10).await.unwrap();
+    assert_eq!((step.taken, step.stored, step.empty, step.failed, step.finished), (2, 0, 1, 1, false));
+    let step = engine.attachment_lists_step(10).await.unwrap();
+    assert!(step.finished && step.taken == 0);
+    let done_at: i64 = state(ATTACHMENT_LISTS_DONE_KEY).unwrap().parse().unwrap();
+    assert!(!attachment_lists_due(&store, account, done_at + 1_000, week).unwrap(), "после конца работы очередь спит");
+    assert!(attachment_lists_due(&store, account, done_at + week.as_millis() as i64 + 1, week).unwrap(), "через неделю — новый проход");
+    // Каждая порция — один запрос к серверу; конец прохода запросов не делает.
+    assert_eq!(calls() - before, 4);
+}
+
 /// Отклонённый вход — беда соединения, а не письма: `fetch_body` и этап тел отдают `Err`,
 /// `body_state` остаётся 0, вложения не помечаются, запуск останавливается после первой пачки.
 #[tokio::test]
@@ -881,4 +953,18 @@ async fn window_actions_do_not_wait_for_running_sync() {
     let report = running.await.unwrap().unwrap();
     assert_eq!(report.recent_items, 1);
     assert_eq!(store.item_ref(a.item_pk).unwrap().unwrap().body_state, 1, "тело, загруженное во время выгрузки, на месте");
+}
+
+/// Темп очереди списков вложений: пауза втрое дольше порции; отдых после отказа сервера по бюджету
+/// нагрузки — не меньше получаса и не меньше, чем он просит.
+#[test]
+fn attachment_lists_pacing() {
+    use aiowa_sync::{attachment_lists_pause, attachment_lists_rest};
+    use std::time::Duration;
+    assert_eq!(attachment_lists_pause(Duration::from_millis(200)), Duration::from_secs(3));
+    assert_eq!(attachment_lists_pause(Duration::from_secs(4)), Duration::from_secs(12));
+    assert_eq!(attachment_lists_pause(Duration::from_secs(90)), Duration::from_secs(60));
+    assert_eq!(attachment_lists_rest(Duration::from_secs(300)), Duration::from_secs(30 * 60));
+    assert_eq!(attachment_lists_rest(Duration::ZERO), Duration::from_secs(30 * 60));
+    assert_eq!(attachment_lists_rest(Duration::from_secs(3600)), Duration::from_secs(3600));
 }

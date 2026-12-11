@@ -1839,12 +1839,19 @@ impl MailTransport for OwaTransport {
             ItemFetchShape::Meta => "MailListItem",
             ItemFetchShape::WithUniqueBody => "ItemPart",
             ItemFetchShape::WithFullBody => "ItemNormalizedBody",
+            // Без именованной формы: одно свойство `item:Attachments` (§ 5v).
+            ItemFetchShape::AttachmentsOnly => "",
         };
+        let lists_only = shape == ItemFetchShape::AttachmentsOnly;
         // Reply-To нужен только формам с получателями; у списка (`MailListItem`) его не просим.
-        let want_reply_to = shape != ItemFetchShape::Meta;
+        let want_reply_to = shape != ItemFetchShape::Meta && !lists_only;
         let mut out: Vec<ItemResult> = Vec::with_capacity(ids.len());
         for chunk in ids.chunks(self.inner.config.get_item_batch.max(1)) {
-            let v = self.get_item_chunk(chunk, shape_name, want_reply_to).await?;
+            let v = if lists_only {
+                self.call("GetItem", protocol::V_2017, protocol::get_item_attachments_body(chunk, None, false)).await?
+            } else {
+                self.get_item_chunk(chunk, shape_name, want_reply_to).await?
+            };
             let msgs = protocol::response_messages(&v);
             if msgs.is_empty() {
                 return Err(TransportError::Protocol { op: "GetItem".into(), status: 200, raw: protocol::json_shape(&v, 2) });

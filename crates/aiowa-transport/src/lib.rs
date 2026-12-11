@@ -72,6 +72,21 @@ impl TransportError {
         matches!(self, Self::Server { .. }) && !self.is_retryable()
     }
 
+    /// Сервер отказал, потому что учётная запись исчерпала бюджет нагрузки (политика
+    /// регулирования Exchange): сколько он просит подождать, ноль — если не сказал. Отказ
+    /// приходит двумя путями: кодом `ErrorServerBusy` (`Throttled`) и ответом HTTP 500 с
+    /// текстом «…превышает бюджет регулирования… Рекомендуемое время возврата: N мс»
+    /// (docs/protocol-owa-json.md, § 5v). Бюджет общий на все сессии пользователя — окно,
+    /// агент, браузерная OWA, — поэтому фоновая работа после такого отказа должна замолчать
+    /// надолго, а не повторять запрос.
+    pub fn over_budget(&self) -> Option<Duration> {
+        match self {
+            Self::Throttled { retry_after } => Some(retry_after.unwrap_or_default()),
+            Self::Protocol { status: 500, raw, .. } => budget_backoff(raw),
+            _ => None,
+        }
+    }
+
     /// Нужен ли повторный вход перед следующей попыткой.
     pub fn needs_reauth(&self) -> bool {
         matches!(self, Self::SessionExpired | Self::CsrfRejected)
@@ -137,6 +152,9 @@ pub enum ItemFetchShape {
     WithUniqueBody,
     /// То же плюс полное тело с цитатами.
     WithFullBody,
+    /// Только список вложений письма, без текста и получателей: в ответе у письма заполнены
+    /// идентификатор и `attachments` (фоновая очередь списков, docs/attachment-lists.md).
+    AttachmentsOnly,
 }
 
 /// Результат запроса одного элемента в `get_items`: позиция соответствует запрошенному id.
@@ -581,9 +599,54 @@ pub trait MailTransport: Send + Sync {
     fn server_info(&self) -> ServerInfo;
 }
 
+/// Текст отказа по бюджету нагрузки: `Some(пауза)`, если это он. Сервер пишет его на языке
+/// пользователя («бюджет регулирования», «throttling budget»), просьбу подождать — числом
+/// миллисекунд в конце; число не разобрано — ноль.
+fn budget_backoff(raw: &str) -> Option<Duration> {
+    /// Больше часа сервер не просит; мусор в числе не должен усыпить очередь навсегда.
+    const MAX_MS: u64 = 3_600_000;
+    let lower = raw.to_lowercase();
+    if !(lower.contains("бюджет") || lower.contains("budget")) {
+        return None;
+    }
+    let mut ms = None;
+    let mut previous: Option<u64> = None;
+    for token in lower.split_whitespace() {
+        let word = token.trim_matches(|c: char| !c.is_alphanumeric());
+        let unit = |suffix: &str| word.strip_suffix(suffix).map(|digits| if digits.is_empty() { previous } else { digits.parse().ok() });
+        if let Some(Some(n)) = unit("мс").or_else(|| unit("ms")) {
+            ms = Some(n);
+        }
+        previous = word.parse().ok();
+    }
+    Some(Duration::from_millis(ms.unwrap_or(0).min(MAX_MS)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn over_budget_is_recognised() {
+        // Ответ сервера 11.12.2026 на часовой поток GetItem без пауз.
+        let fault = |raw: &str| TransportError::Protocol { op: "GetItem".into(), status: 500, raw: raw.into() };
+        let ru = fault("Эта операция превышает бюджет регулирования для части политики \"LocalTime\"; значение политики: 0, тип бюджета: \"Owa\". Рекомендуемое время возврата: 299564 мс.");
+        assert_eq!(ru.over_budget(), Some(Duration::from_millis(299_564)));
+        let en = fault("This operation exceeds the throttling budget for policy part 'LocalTime', policy value '0', Budget type: 'Owa'. Suggested backoff time 120000 ms.");
+        assert_eq!(en.over_budget(), Some(Duration::from_millis(120_000)));
+        // Число слитно с единицей, без числа, с несуразным числом.
+        assert_eq!(fault("Budget exceeded, back off 1500ms").over_budget(), Some(Duration::from_millis(1500)));
+        assert_eq!(fault("превышен бюджет регулирования").over_budget(), Some(Duration::ZERO));
+        assert_eq!(fault("budget: 99999999999 ms").over_budget(), Some(Duration::from_secs(3600)));
+        // Другие отказы — не бюджет.
+        assert_eq!(fault("Object reference not set, 12 ms").over_budget(), None);
+        assert_eq!(TransportError::Protocol { op: "GetItem".into(), status: 503, raw: "budget 5 ms".into() }.over_budget(), None);
+        assert_eq!(TransportError::SessionExpired.over_budget(), None);
+        assert_eq!(TransportError::Throttled { retry_after: Some(Duration::from_secs(2)) }.over_budget(), Some(Duration::from_secs(2)));
+        assert_eq!(TransportError::Throttled { retry_after: None }.over_budget(), Some(Duration::ZERO));
+        // Отказ по бюджету повторять сразу нельзя: он не «временная ошибка» для повторов.
+        assert!(!ru.is_retryable() && !ru.is_item_failure() && !ru.needs_reauth());
+    }
 
     #[test]
     fn predicates() {

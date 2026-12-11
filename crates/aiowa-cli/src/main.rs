@@ -217,6 +217,22 @@ enum Cmd {
         #[arg(long)]
         yes_i_know: bool,
     },
+    /// Списки вложений писем без загруженного текста (docs/attachment-lists.md): та же очередь, что
+    /// в окне, с теми же паузами. Пишет в базу строки вложений и положение прохода; текст писем и
+    /// файлы не загружает. Печатает только счётчики и время
+    AttachmentLists {
+        /// Сколько писем обработать за запуск (0 — до конца очереди)
+        #[arg(long, default_value_t = 1000)]
+        limit: usize,
+        /// Писем в порции
+        #[arg(long, default_value_t = 100)]
+        portion: usize,
+        /// Без пауз между порциями. Только для коротких замеров: поток запросов без пауз через
+        /// полчаса исчерпывает бюджет нагрузки учётной записи, и сервер пять минут отказывает
+        /// всем её сессиям — и окну, и браузерной OWA
+        #[arg(long)]
+        no_pause: bool,
+    },
     /// Проверка Reply-To без записи: GetItem в форме ItemPart с message:ReplyTo по свежим письмам
     /// папки; печатаются только счётчики, наличие ключа и форма значения без содержимого
     ReplyToProbe {
@@ -2017,6 +2033,83 @@ async fn reply_to_probe(t: &OwaTransport, store: &Store, account: AccountId, fol
     Ok(())
 }
 
+/// Очередь списков вложений из консоли: порции до `limit` писем или до конца очереди, с паузами
+/// как у окна (`paced`) или подряд. Отказ сервера останавливает прогон; итог печатается и тогда.
+async fn attachment_lists_run(engine: &Engine, limit: usize, portion: usize, paced: bool) -> Result<()> {
+    let started = std::time::Instant::now();
+    let (mut portions, mut letters, mut lists, mut attachments, mut gone, mut empty, mut failed) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut network = std::time::Duration::ZERO;
+    let mut slowest = std::time::Duration::ZERO;
+    let mut finished = false;
+    let mut stopped: Option<anyhow::Error> = None;
+    while limit == 0 || letters < limit {
+        let step_started = std::time::Instant::now();
+        let step = match engine.attachment_lists_step(portion.clamp(1, 1000)).await {
+            Ok(step) => step,
+            Err(e) => {
+                // Отказ по бюджету нагрузки — не поломка: положение очереди сохранено.
+                let asked = match &e {
+                    aiowa_sync::SyncError::Transport(t) => t.over_budget(),
+                    _ => None,
+                };
+                stopped = Some(match asked {
+                    Some(asked) => anyhow!(
+                        "порция {}: сервер ограничил нагрузку учётной записи и просит подождать {} с; положение очереди сохранено, продолжать не раньше чем через {} мин",
+                        portions + 1,
+                        asked.as_secs(),
+                        aiowa_sync::attachment_lists_rest(asked).as_secs() / 60
+                    ),
+                    None => anyhow!("порция {}: {e}", portions + 1),
+                });
+                break;
+            }
+        };
+        if step.finished {
+            finished = true;
+            break;
+        }
+        if step.taken == 0 {
+            println!("проход дошёл до конца и начинается сначала");
+            continue;
+        }
+        let took = step_started.elapsed();
+        network += took;
+        slowest = slowest.max(took);
+        portions += 1;
+        letters += step.taken;
+        lists += step.stored;
+        attachments += step.attachments;
+        gone += step.gone;
+        empty += step.empty;
+        failed += step.failed;
+        if portions.is_multiple_of(10) {
+            let reached = step.reached.and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok()).map(|t| t.strftime("%Y-%m").to_string()).unwrap_or_default();
+            println!("порций {portions}: писем {letters}, списков {lists}, вложений {attachments}, нет на сервере {gone}, пустых {empty}, отказов {failed}; дошли до {reached}; {} с", started.elapsed().as_secs());
+        }
+        if paced && (limit == 0 || letters < limit) {
+            tokio::time::sleep(aiowa_sync::attachment_lists_pause(took)).await;
+        }
+    }
+    let secs = network.as_secs_f64().max(0.001);
+    println!(
+        "итог: порций {portions}, писем {letters}, списков записано {lists}, вложений {attachments}, нет на сервере {gone}, пустых списков {empty}, отказов {failed}; порции заняли {secs:.0} с ({:.0} писем в секунду), самая долгая {} мс, всего с паузами {} с; {}",
+        letters as f64 / secs,
+        slowest.as_millis(),
+        started.elapsed().as_secs(),
+        if finished {
+            "очередь пуста"
+        } else if stopped.is_some() {
+            "очередь остановлена отказом"
+        } else {
+            "очередь не закончена"
+        }
+    );
+    match stopped {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
 /// Проба списков вложений (docs/attachment-lists.md): только чтение, печатаются только счётчики.
 async fn attachment_list_probe(t: &OwaTransport, store: &Store, account: AccountId, batches: &str, host: &str) -> Result<()> {
     use aiowa_transport::{ItemFetchShape, ItemResult};
@@ -3614,7 +3707,8 @@ async fn real_main() -> Result<()> {
         }
         Cmd::Search { query, limit, stats } => {
             let store = Store::open(&db_path)?;
-            let account = store.account(&cli.host, &cli.user)?;
+            // Учётная запись базы, как её находит окно: логин в базе может быть записан иначе.
+            let account = store.resolve_account(&cli.host, &cli.user)?;
             // Первый поиск строит кэш корреспондентов ящика; время самого поиска — на втором.
             let warm = std::time::Instant::now();
             store.people_index(account)?;
@@ -3998,6 +4092,15 @@ async fn real_main() -> Result<()> {
             let account = store.resolve_account(&cli.host, &cli.user)?;
             let t = connect(&cli).await?;
             let result = attachment_list_probe(&t, &store, account, batches, &cli.host).await;
+            t.logoff().await.ok();
+            result?;
+        }
+        Cmd::AttachmentLists { limit, portion, no_pause } => {
+            let store = Arc::new(Store::open(&db_path)?);
+            let account = store.resolve_account(&cli.host, &cli.user)?;
+            let t = connect(&cli).await?;
+            let engine = Engine::new(Arc::new(t.clone()), store.clone(), account, Arc::new(AtomicBool::new(false)));
+            let result = attachment_lists_run(&engine, *limit, *portion, !*no_pause).await;
             t.logoff().await.ok();
             result?;
         }

@@ -231,8 +231,8 @@ pub fn get_item_ids_body(ids: &[ItemId]) -> Value {
     })
 }
 
-/// `GetItem` только со списком вложений (проба для docs/attachment-lists.md): ни текста письма,
-/// ни получателей. Без именованной формы — `BaseShape: IdOnly` и свойство `item:Attachments`
+/// `GetItem` только со списком вложений (`ItemFetchShape::AttachmentsOnly` и проба,
+/// docs/attachment-lists.md): ни текста письма, ни получателей. Без именованной формы — `BaseShape: IdOnly` и свойство `item:Attachments`
 /// (с `with_flag` ещё `item:HasAttachments`); с `shape_name` — именованная форма OWA и то же
 /// свойство сверх неё. Ключи изменений не кладутся: читается текущая версия письма.
 pub fn get_item_attachments_body(ids: &[ItemId], shape_name: Option<&str>, with_flag: bool) -> Value {
