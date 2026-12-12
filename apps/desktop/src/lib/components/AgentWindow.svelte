@@ -830,6 +830,8 @@
     gap: 2px;
   }
   .conv {
+    /* Строка не сжимается, когда разговоров больше, чем входит в столбец: список прокручивается. */
+    flex: none;
     flex-direction: column;
     align-items: stretch;
     gap: 0;
