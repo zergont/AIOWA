@@ -3,12 +3,13 @@
 //! а в главном окне тем временем работать.
 //!
 //! Страница — та же, что у главного окна, с `?view=…` (`main.ts`): `attachments` (вложения письма),
-//! `message` (беседа), `compose` (письмо в работе). Права окон — `capabilities/windows.json`.
+//! `message` (беседа), `compose` (письмо в работе), `agent` (окно «Агент», `docs/agent-design.md`
+//! § 12). Права окон — `capabilities/windows.json`.
 //! Окна закрываются вместе с главным (`lib.rs`), размер и место последнего закрытого окна каждого
 //! вида запоминаются (`remember_geometry`) и при открытии вписываются в свой монитор.
 //!
 //! Имена окон: `att-<письмо>-<номер>`, `att-n<письмо-вложение>-<номер>` (файлы вложенного письма,
-//! п. 55), `msg-<беседа>-<номер>`, `cmp-<номер>-<локальный черновик>`.
+//! п. 55), `msg-<беседа>-<номер>`, `cmp-<номер>-<локальный черновик>`, `agent-<номер>`.
 //! Проверка навигации помнит окна по имени и повторную загрузку страницы в то же имя отменяет,
 //! поэтому новое окно — всегда новое имя, а уже открытое находится по началу имени и поднимается.
 
@@ -36,16 +37,18 @@ enum Kind {
     Attachments,
     Message,
     Compose,
+    Agent,
 }
 
 impl Kind {
-    const ALL: [Kind; 3] = [Kind::Attachments, Kind::Message, Kind::Compose];
+    const ALL: [Kind; 4] = [Kind::Attachments, Kind::Message, Kind::Compose, Kind::Agent];
 
     fn prefix(self) -> &'static str {
         match self {
             Kind::Attachments => "att-",
             Kind::Message => "msg-",
             Kind::Compose => "cmp-",
+            Kind::Agent => crate::agent_window::WINDOW_PREFIX,
         }
     }
 
@@ -56,6 +59,7 @@ impl Kind {
             Kind::Attachments => "attachment_window_geometry",
             Kind::Message => "message_window_geometry",
             Kind::Compose => "compose_window_geometry",
+            Kind::Agent => "agent_window_geometry",
         }
     }
 
@@ -64,6 +68,7 @@ impl Kind {
             Kind::Attachments => (1000.0, 760.0),
             Kind::Message => (900.0, 820.0),
             Kind::Compose => (860.0, 760.0),
+            Kind::Agent => (1040.0, 820.0),
         }
     }
 
@@ -287,6 +292,23 @@ pub(crate) async fn compose_window(local_id: Option<String>, draft_item_pk: Opti
         OPEN_DRAFTS.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_default().insert(pk, label.clone());
     }
     info!(from_server_draft = draft_item_pk.is_some(), "окно письма в работе открыто");
+    Ok(())
+}
+
+/// Открыть окно «Агент» (или поднять уже открытое): оно одно на программу. `conversation` —
+/// разговор, который окно покажет сразу (щелчок по уведомлению о выполненном напоминании).
+#[tauri::command]
+pub(crate) async fn agent_window(conversation: Option<i64>, app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
+    if let Some(label) = raise(&app, Kind::Agent.prefix()) {
+        if let Some(id) = conversation {
+            let _ = app.emit_to(label.as_str(), "agent-open-conversation", id);
+        }
+        return Ok(());
+    }
+    let label = format!("{}{}", Kind::Agent.prefix(), NEXT.fetch_add(1, Ordering::Relaxed));
+    let query = conversation.map_or("view=agent".to_string(), |id| format!("view=agent&conversation={id}"));
+    open(&app, &state, Kind::Agent, &label, &query, "Агент")?;
+    info!(to_conversation = conversation.is_some(), "окно агента открыто");
     Ok(())
 }
 

@@ -63,6 +63,8 @@ use tauri_plugin_notification::NotificationExt;
 use tracing::{error, info, warn};
 
 mod advice;
+mod agent;
+mod agent_window;
 mod ai;
 mod child_windows;
 mod calendar;
@@ -618,6 +620,10 @@ impl MailServices {
     fn shutdown(&self, app: &tauri::AppHandle) {
         self.reminders.shutdown();
         self.notify.shutdown();
+        // Ходы агента останавливаются до выхода с сервера: новых запросов они уже не начнут.
+        if let Some(agent) = app.try_state::<Arc<agent_window::AgentService>>() {
+            agent_window::shutdown(&agent);
+        }
         staged::commit_all_blocking(app);
         self.sync.shutdown();
     }
@@ -720,6 +726,10 @@ pub fn run() {
         mcp::run_stdio();
         return;
     }
+    // Один ход встроенного агента без окна (`agent.rs`): так же, до журнала в stdout и до замка.
+    if std::env::args().skip(1).any(|a| a == agent::FLAG) {
+        std::process::exit(agent::run_cli());
+    }
     let log_dir = logging::init(logging::Console::Stdout);
     info!(version = env!("CARGO_PKG_VERSION"), logs = ?log_dir, "AIOWA запущен");
     let config_dir = config::config_dir();
@@ -792,6 +802,7 @@ pub fn run() {
         .manage(calendar_write::CalendarWriteState::default())
         .manage(directory::DirectoryState::default())
         .manage(updates::UpdatesState::default())
+        .manage(Arc::new(agent_window::AgentService::default()))
         .manage(CloseState::default());
     let services = match mail {
         Some(parts) => {
@@ -833,6 +844,8 @@ pub fn run() {
                     ocr_queue::start(app.handle().clone());
                     // Списки вложений писем без загруженного текста: поиск по вложениям по всему ящику.
                     attlist_queue::start(app.handle().clone());
+                    // Напоминания агента: часы смотрят на сроки, пока программа открыта.
+                    agent_window::schedules::start(app.handle().clone());
                 }
                 Ok(())
             }
@@ -918,6 +931,36 @@ pub fn run() {
             child_windows::message_window,
             child_windows::compose_window,
             child_windows::item_attachments,
+            child_windows::agent_window,
+            agent_window::agent_settings,
+            agent_window::agent_settings_set,
+            agent_window::agent_status,
+            agent_window::agent_conversations,
+            agent_window::agent_conversation,
+            agent_window::agent_conversation_rename,
+            agent_window::agent_conversation_delete,
+            agent_window::agent_ask,
+            agent_window::agent_continue,
+            agent_window::agent_cancel,
+            agent_window::agent_instructions,
+            agent_window::agent_instructions_set,
+            agent_window::agent_memory_list,
+            agent_window::agent_memory_note,
+            agent_window::agent_memory_save,
+            agent_window::agent_memory_delete,
+            agent_window::agent_memory_restore,
+            agent_window::agent_memory_undo,
+            agent_window::agent_memory_export,
+            agent_window::agent_memory_import,
+            agent_window::agent_draft_marks,
+            agent_window::agent_draft_decision,
+            agent_window::agent_open_target,
+            agent_window::schedules::agent_schedules,
+            agent_window::schedules::agent_schedule_save,
+            agent_window::schedules::agent_schedule_cancel,
+            agent_window::schedules::agent_schedule_restore,
+            agent_window::schedules::agent_schedule_delete,
+            agent_window::schedules::agent_schedule_run,
             ondemand::open_external,
             write::items_mark_read,
             write::items_set_flag,

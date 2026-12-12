@@ -112,6 +112,8 @@ pub(crate) enum ToastOpen {
     Folder { folder_pk: Option<i64> },
     /// Одно напоминание: окно открывает событие в календаре.
     Reminder { calendar_pk: i64, start_ms: i64 },
+    /// Агент выполнил напоминание: окно «Агент» открывает разговор с итогом.
+    Agent { conversation: i64 },
 }
 
 /// Показать тост; `open` — что открыть по щелчку на нём.

@@ -2,6 +2,7 @@
   import { onMount, tick, untrack } from "svelte";
   import { api, contextFromLocal, conversationKeyOf, conversationsText, draftAgent, draftAgentEdited, errorMessage, itemKindOf, messageNeedsFetch, messagesKey, newMailSender, onCalendarChanged, onCloseRequested, onComposeFinished, onFoldersChanged, onItemsChanged, onLocalDraftsChanged, onNewMail, onNotifyStatus, onReminder, onSyncProgress, onToastOpen, onWriteFailed, type AccountInfo, type ComposeContext, type ComposeKind, type ComposeRecipient, type ContactForm, type Conversation, type Folder, type ItemsChanged, type Message, type NewMail, type NotifyStatus, type ReminderDto, type SearchAiStatus, type SearchHit, type SearchInfo, type SearchRefineState, type SearchResult, type StageAction, type StagedDto, type SyncStatus, type ToastOpen, type WriteReport } from "./lib/api";
   import { onSyncLive, type SyncLive } from "./lib/api";
+  import { BUILTIN_AGENT, onAgentSettingsChanged, type AgentMark } from "./lib/api";
   import { ICON, failureText, findArchiveFolder, type DragPayload, type ItemAction } from "./lib/actions";
   import { focusBack, type Anchor } from "./lib/popover";
   import { hint, keysOf, matchHotkey, preventBrowserKeys } from "./lib/hotkeys";
@@ -216,6 +217,40 @@
   let compose = $state<ComposeContext | null>(null);
   /** Локальные черновики с прошлого запуска или закрытые без связи: полоса внизу предлагает открыть. */
   let unsavedDrafts = $state<LocalDraft[]>([]);
+  /** Агент включён на вкладке «ИИ»: в шапке есть кнопка его окна. */
+  let agentEnabled = $state(false);
+  /** Пометки письма встроенного агента, которое стоит в полосе (docs/agent-design.md § 6). */
+  let stripMarks = $state<AgentMark[]>([]);
+  const stripNote = $derived(
+    stripMarks.length === 0 ? "" : stripMarks.length === 1 ? `${stripMarks[0].kind === "new_address" ? "новый адрес" : "файл не из переписки"}: ${stripMarks[0].value}` : `помечено агентом: ${stripMarks.length}`,
+  );
+  $effect(() => {
+    const d = compose ? undefined : unsavedDrafts[0];
+    // Перечитывается и после правки письма агентом: у письма меняется updated_ms.
+    const key = d && draftAgent(d) === BUILTIN_AGENT ? `${d.draft_id}:${d.updated_ms}` : null;
+    if (!key || !d) {
+      stripMarks = [];
+      return;
+    }
+    let stale = false;
+    api
+      .agentDraftMarks(d.draft_id)
+      .then((m) => {
+        if (!stale) stripMarks = m?.marks ?? [];
+      })
+      .catch((e) => console.warn("agent_draft_marks:", errorMessage(e)));
+    return () => {
+      stale = true;
+    };
+  });
+
+  async function refreshAgent() {
+    try {
+      agentEnabled = (await api.agentSettings()).enabled;
+    } catch (e) {
+      console.warn("agent_settings:", errorMessage(e));
+    }
+  }
   /** Беседа, над карточками которой стоит композер ответа; у нового письма null. */
   let composeConversationPk = $state<number | null>(null);
   let composerDirty = $state(false);
@@ -1681,7 +1716,7 @@
     return folders.find((f) => f.folder_pk === folderPk && f.is_mail) ?? folders.find((f) => f.distinguished === "inbox") ?? null;
   }
 
-  /** Щелчок по тосту: письмо — к его беседе, сводка «N новых писем» — в папку, напоминание — к событию в календаре. */
+  /** Щелчок по тосту: письмо — к его беседе, сводка «N новых писем» — в папку, напоминание — к событию в календаре, итог агента — в окно «Агент». */
   function openFromToast(t: ToastOpen) {
     if (t.kind === "mail") {
       clearTimeout(newMailTimer);
@@ -1699,6 +1734,9 @@
       calendarKind = "day";
       calendarSelectedPk = t.calendar_pk;
       section = "calendar";
+    } else if (t.kind === "agent") {
+      // Агент выполнил напоминание: окно «Агент» открывает разговор с итогом.
+      void api.agentWindow(t.conversation).catch((e) => (error = errorMessage(e)));
     }
   }
 
@@ -2097,6 +2135,7 @@
     let unlistenLive: (() => void) | undefined;
     let unlistenComposeFinished: (() => void) | undefined;
     let unlistenLocalDrafts: (() => void) | undefined;
+    let unlistenAgent: (() => void) | undefined;
     let wasRunning = false;
     // Настройки окна (тема, задержка автопометки, интервал таймера, тосты) — первым делом:
     // тема прошлого запуска уже стоит из localStorage, здесь она сверяется с базой.
@@ -2148,6 +2187,8 @@
         unlistenComposeFinished = await onComposeFinished(afterCompose);
         // Чуть позже: закрытое окно ещё может числиться среди открытых, и его письмо не попало бы в полосу.
         unlistenLocalDrafts = await onLocalDraftsChanged(() => setTimeout(() => void refreshLocalDrafts(), 300));
+        unlistenAgent = await onAgentSettingsChanged(() => void refreshAgent());
+        void refreshAgent();
         account = await api.accountInfo();
         loadRecentQueries(account);
         void loadDirectoryCaps();
@@ -2181,6 +2222,7 @@
       unlistenClose?.();
       unlistenComposeFinished?.();
       unlistenLocalDrafts?.();
+      unlistenAgent?.();
       unlistenNotify?.();
       unlistenNewMail?.();
       unlistenToast?.();
@@ -2248,6 +2290,11 @@
       <div class="account caption" data-tauri-drag-region>
         {#if account}{account.user}{/if}
       </div>
+      {#if agentEnabled}
+        <button class="settings-btn" onclick={() => void api.agentWindow().catch((e) => (error = errorMessage(e)))} aria-label="Агент" title="Агент: попросить найти, сверить, подготовить письмо">
+          <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d={ICON.agent} fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" /></svg>
+        </button>
+      {/if}
       <button class="settings-btn" bind:this={settingsBtn} onclick={openSettings} aria-label="Настройки" aria-haspopup="dialog" aria-expanded={settingsOpen} title={hint("Настройки", "settings")}>
         <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d={ICON.settings} fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" /></svg>
       </button>
@@ -2329,6 +2376,7 @@
   {#if unsavedDrafts.length && !compose}
     <div class="restore-bar" role="status">
       <span class="restore-text">{draftAgent(unsavedDrafts[0]) ? (draftAgentEdited(unsavedDrafts[0]) ? "Черновик от агента, исправлен" : "Черновик от агента") : "Несохранённое письмо"}{unsavedDrafts.length > 1 ? ` (${unsavedDrafts.length})` : ""}: «{unsavedDrafts[0].subject || "без темы"}»</span>
+      {#if stripNote}<span class="restore-mark" title="AIOWA пометила это в письме агента: открой письмо и проверь">{stripNote}</span>{/if}
       <button class="restore-btn" onclick={() => void restoreDraft(unsavedDrafts[0])}>Открыть</button>
       <button class="restore-btn" onclick={() => void dropLocalDraft(unsavedDrafts[0])}>Удалить</button>
     </div>
@@ -2610,6 +2658,16 @@
     z-index: 5;
   }
   .restore-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .restore-mark {
+    flex: none;
+    max-width: 30vw;
+    padding: 0 6px;
+    border-radius: var(--radius-control);
+    box-shadow: inset 0 0 0 1px var(--warning);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;

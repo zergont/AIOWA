@@ -348,3 +348,167 @@ async fn json_by_schema_with_fallback() {
     assert_eq!(records.iter().map(|r| r.outcome.as_str()).collect::<Vec<_>>(), ["bad_request", "ok", "ok", "ok"]);
     assert!(records.iter().all(|r| r.feature == "разбор"));
 }
+
+/// Ход агента (шаг А1) против OpenAI-совместимого сервера: вызов инструмента приходит потоком,
+/// результат уходит вторым запросом вместе с вызовом в истории, ответ на него — целиком, без потока.
+#[tokio::test]
+async fn openai_turn_with_tool_call_and_result() {
+    use aiowa_ai::turn::{Part, ToolResult, ToolSpec, TurnDelta, TurnMessage, TurnRequest, TurnStop};
+    let server = serve(Arc::new(|r: &Seen| {
+        if r.path != "/v1/chat/completions" {
+            return json_reply("404 Not Found", r#"{"error":"not found"}"#);
+        }
+        let body = r.json();
+        let has_result = body["messages"].as_array().is_some_and(|m| m.iter().any(|x| x["role"] == "tool"));
+        if has_result {
+            return json_reply(
+                "200 OK",
+                r#"{"model":"q27","choices":[{"index":0,"message":{"role":"assistant","content":"Счёт № 4471 на 562 200 ₽.","reasoning_content":"Данные есть."},"finish_reason":"stop"}],"usage":{"prompt_tokens":900,"completion_tokens":30,"prompt_tokens_details":{"cached_tokens":850}}}"#,
+            );
+        }
+        sse_reply(vec![
+            "data: {\"model\":\"q27\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"Ищу счёт.\"}}]}\n\n".into(),
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_7\",\"type\":\"function\",\"function\":{\"name\":\"search_mail\",\"arguments\":\"{\\\"query\\\":\"}}]}}]}\n\n".into(),
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"счёт 4471\\\"}\"}}]}}]}\n\n".into(),
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n".into(),
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":800,\"completion_tokens\":25}}\n\n".into(),
+            "data: [DONE]\n\n".into(),
+        ])
+    }))
+    .await;
+    let (gw, log) = gateway();
+    let mut p = profile(ProviderKind::OpenAi, &server.base, "q27");
+    p.extra = r#"{"priority":"interactive","reasoning_effort":"low"}"#.into();
+    let mut request = TurnRequest {
+        feature: "агент",
+        system: "Ты помощник по почте".into(),
+        tools: vec![ToolSpec { name: "search_mail".into(), description: "Поиск писем".into(), schema: serde_json::json!({ "type": "object", "properties": { "query": { "type": "string" } }, "required": ["query"] }) }],
+        messages: vec![TurnMessage::user("Какая сумма в счёте 4471?")],
+        max_tokens: 16000,
+        effort: Some(Effort::XHigh),
+        show_reasoning: false,
+    };
+
+    let mut seen_deltas = Vec::new();
+    let first = gw
+        .turn(&p, None, PrivacyMode::OwnOnly, &request, &mut |d: TurnDelta<'_>| seen_deltas.push(format!("{d:?}")), &Cancel::new())
+        .await
+        .unwrap();
+    assert_eq!(first.stop, TurnStop::ToolUse);
+    assert!(first.calls_complete());
+    assert_eq!(first.message.calls.len(), 1);
+    let call = first.message.calls[0].clone();
+    assert_eq!((call.id.as_str(), call.name.as_str()), ("call_7", "search_mail"));
+    assert_eq!(call.args().unwrap()["query"], "счёт 4471");
+    assert_eq!(first.message.reasoning, "Ищу счёт.");
+    assert_eq!((first.input_tokens, first.output_tokens, first.cached_tokens), (Some(800), Some(25), None));
+    assert_eq!(seen_deltas, ["Reasoning(\"Ищу счёт.\")", "ToolCall { name: \"search_mail\" }"]);
+
+    request.messages.push(TurnMessage::Assistant(first.message));
+    request.messages.push(TurnMessage::Tool(ToolResult { call_id: call.id.clone(), name: call.name.clone(), parts: vec![Part::text("Счёт № 4471, сумма 562 200 ₽"), Part::image("image/png", "UE5H")], is_error: false }));
+    let mut text = String::new();
+    let second = gw
+        .turn(&p, None, PrivacyMode::OwnOnly, &request, &mut |d: TurnDelta<'_>| if let TurnDelta::Text(t) = d { text.push_str(t) }, &Cancel::new())
+        .await
+        .unwrap();
+    assert_eq!(second.stop, TurnStop::End);
+    assert_eq!((text.as_str(), second.message.text.as_str()), ("Счёт № 4471 на 562 200 ₽.", "Счёт № 4471 на 562 200 ₽."));
+    assert_eq!((second.input_tokens, second.cached_tokens), (Some(900), Some(850)));
+
+    let posts: Vec<Value> = server.seen.lock().unwrap().iter().map(Seen::json).collect();
+    assert_eq!(posts.len(), 2);
+    assert_eq!(posts[0]["tools"][0]["function"]["name"], "search_mail");
+    assert_eq!(posts[0]["reasoning_effort"], "xhigh", "глубина хода, а не поле профиля");
+    assert_eq!(posts[0]["priority"], "interactive");
+    assert_eq!(posts[0]["stream_options"]["include_usage"], true);
+    let m = posts[1]["messages"].as_array().unwrap();
+    assert_eq!(m.iter().map(|x| x["role"].as_str().unwrap()).collect::<Vec<_>>(), ["system", "user", "assistant", "tool", "user"]);
+    assert_eq!(m[2]["tool_calls"][0]["function"]["arguments"], "{\"query\":\"счёт 4471\"}");
+    assert_eq!(m[3]["tool_call_id"], "call_7");
+    assert_eq!(m[4]["content"][2]["image_url"]["url"], "data:image/png;base64,UE5H", "картинка результата — следом, сообщением пользователя");
+
+    let records = log.lock().unwrap().clone();
+    assert_eq!(records.iter().map(|r| (r.feature.as_str(), r.outcome.as_str())).collect::<Vec<_>>(), [("агент", "ok"), ("агент", "ok")]);
+    assert_eq!(records[1].input_tokens, Some(900));
+}
+
+/// Ход агента против Anthropic: размышления с подписью и вызов приходят потоком; во втором запросе
+/// блоки ответа возвращаются без изменений, результат вызова — блоком `tool_result`.
+#[tokio::test]
+async fn anthropic_turn_returns_blocks_untouched() {
+    use aiowa_ai::turn::{ToolResult, ToolSpec, TurnDelta, TurnMessage, TurnRequest, TurnStop};
+    let server = serve(Arc::new(|r: &Seen| {
+        if r.path != "/v1/messages" {
+            return json_reply("404 Not Found", r#"{"type":"error","error":{"type":"not_found_error","message":"nope"}}"#);
+        }
+        let body = r.json();
+        if body["messages"].as_array().is_some_and(|m| m.len() > 1) {
+            return sse_reply(anthropic_events(&["В счёте ", "562 200 ₽."], "end_turn"));
+        }
+        sse_reply(vec![
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-test\",\"usage\":{\"input_tokens\":40,\"cache_creation_input_tokens\":1200,\"cache_read_input_tokens\":0}}}\n\n".into(),
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n".into(),
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Нужен поиск.\"}}\n\n".into(),
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"c2lnbmF0dXJl\"}}\n\n".into(),
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n".into(),
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_01A\",\"name\":\"search_mail\",\"input\":{}}}\n\n".into(),
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"query\\\": \\\"счёт\"}}\n\n".into(),
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\" 4471\\\"}\"}}\n\n".into(),
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n".into(),
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":60}}\n\n".into(),
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".into(),
+        ])
+    }))
+    .await;
+    let (gw, log) = gateway();
+    let p = profile(ProviderKind::Anthropic, &server.base, "claude-test");
+    let k = key("sk-test-2");
+    let mut request = TurnRequest {
+        feature: "агент",
+        system: "Ты помощник по почте".into(),
+        tools: vec![ToolSpec { name: "search_mail".into(), description: "Поиск писем".into(), schema: serde_json::json!({ "type": "object", "properties": { "query": { "type": "string" } }, "required": ["query"] }) }],
+        messages: vec![TurnMessage::user("Какая сумма в счёте 4471?")],
+        max_tokens: 64000,
+        effort: Some(Effort::High),
+        show_reasoning: true,
+    };
+    let mut reasoning = String::new();
+    let first = gw
+        .turn(&p, Some(&k), PrivacyMode::Any, &request, &mut |d: TurnDelta<'_>| if let TurnDelta::Reasoning(t) = d { reasoning.push_str(t) }, &Cancel::new())
+        .await
+        .unwrap();
+    assert_eq!(first.stop, TurnStop::ToolUse);
+    assert_eq!(reasoning, "Нужен поиск.");
+    let call = first.message.calls[0].clone();
+    assert_eq!((call.id.as_str(), call.args().unwrap()["query"].as_str()), ("toolu_01A", Some("счёт 4471")));
+    assert_eq!((first.input_tokens, first.cached_tokens, first.output_tokens), (Some(1240), Some(0), Some(60)));
+
+    request.messages.push(TurnMessage::Assistant(first.message));
+    request.messages.push(TurnMessage::Tool(ToolResult::text(&call, "Счёт № 4471, сумма 562 200 ₽")));
+    let second = gw.turn(&p, Some(&k), PrivacyMode::Any, &request, &mut |_: TurnDelta<'_>| {}, &Cancel::new()).await.unwrap();
+    assert_eq!((second.message.text.as_str(), second.stop), ("В счёте 562 200 ₽.", TurnStop::End));
+
+    // Облако в режиме «только свои» до сервера не доходит.
+    let e = gw.turn(&p, Some(&k), PrivacyMode::OwnOnly, &request, &mut |_: TurnDelta<'_>| {}, &Cancel::new()).await.unwrap_err();
+    assert!(matches!(e, AiError::Policy));
+
+    let seen = server.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].header("x-api-key"), Some("sk-test-2"));
+    let (a, b) = (seen[0].json(), seen[1].json());
+    assert_eq!(a["tools"][0]["input_schema"]["required"][0], "query");
+    assert_eq!(a["tools"][0]["eager_input_streaming"], true);
+    assert_eq!(a["output_config"]["effort"], "high");
+    assert_eq!(a["thinking"]["display"], "summarized");
+    assert_eq!(a["cache_control"]["type"], "ephemeral");
+    assert_eq!(
+        b["messages"][1]["content"],
+        serde_json::json!([
+            { "type": "thinking", "thinking": "Нужен поиск.", "signature": "c2lnbmF0dXJl" },
+            { "type": "tool_use", "id": "toolu_01A", "name": "search_mail", "input": { "query": "счёт 4471" } }
+        ]),
+        "размышления с подписью и вызов возвращаются как пришли"
+    );
+    assert_eq!(b["messages"][2], serde_json::json!({ "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "toolu_01A", "content": "Счёт № 4471, сумма 562 200 ₽" }] }));
+    assert_eq!(log.lock().unwrap().iter().map(|r| r.outcome.as_str()).collect::<Vec<_>>(), ["ok", "ok"]);
+}

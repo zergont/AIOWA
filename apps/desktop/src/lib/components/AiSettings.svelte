@@ -11,7 +11,7 @@
    * агентов — что и сколько отдано.
    */
   import { onMount } from "svelte";
-  import { api, errorMessage, formatSize, type AiJournal, type AiMode, type AiPlace, type AiProfile, type AiProviderKind, type AiSettings, type AiSettingsPatch, type AiTest, type McpGroup, type McpSettings } from "../api";
+  import { api, errorMessage, formatSize, type AgentEffort, type AgentSettings, type AgentSettingsPatch, type AiJournal, type AiMode, type AiPlace, type AiProfile, type AiProviderKind, type AiSettings, type AiSettingsPatch, type AiTest, type McpGroup, type McpSettings } from "../api";
   import { copyText } from "../contact";
   import ConfirmPopover from "./ConfirmPopover.svelte";
 
@@ -49,10 +49,48 @@
     if (patch.mode) void loadMcp();
   }
 
+  // --- агент (docs/agent-design.md § 12) -----------------------------------------------------
+
+  let agent = $state<AgentSettings | null>(null);
+  let agentError = $state<string | null>(null);
+  const AGENT_EFFORT: { id: AgentEffort; label: string }[] = [
+    { id: "low", label: "неглубокие — быстрее" },
+    { id: "medium", label: "средние" },
+    { id: "high", label: "глубокие" },
+    { id: "xhigh", label: "очень глубокие — медленнее, точнее" },
+    { id: "max", label: "предельные" },
+  ];
+
+  async function loadAgent() {
+    agentError = null;
+    try {
+      agent = await api.agentSettings();
+    } catch (e) {
+      agentError = errorMessage(e);
+    }
+  }
+
+  async function updateAgent(patch: AgentSettingsPatch) {
+    try {
+      agent = await api.agentSettingsSet(patch);
+      flash("Сохранено");
+    } catch (e) {
+      flash(errorMessage(e), true);
+      await loadAgent();
+    }
+  }
+
+  /** Адрес поиска: негодный служба не примет — в поле возвращается то, что сохранено. */
+  async function setSearchUrl(field: HTMLInputElement) {
+    await updateAgent({ web_search_url: field.value.trim() || null });
+    field.value = agent?.web_search_url ?? "";
+  }
+
   onMount(() => {
     void load();
     void loadJournal();
     void loadMcp();
+    void loadAgent();
     return () => clearTimeout(statusTimer);
   });
 
@@ -520,6 +558,86 @@
         </div>
       </section>
     {/if}
+
+    <section class="block" aria-labelledby="{uid}-agent">
+      <h4 class="label" id="{uid}-agent">Агент</h4>
+      <p class="hint">Своё окно, где можно попросить обычным языком: найти письма, сверить документы, подготовить ответ. Агент сам ищет и читает почту, и всё прочитанное уходит в назначенную ему модель. Отправить, удалить или переместить письмо он не может.</p>
+      {#if agentError}
+        <p class="err">{agentError}</p>
+      {:else if agent}
+        {@const a = agent}
+        {@const chosen = s.profiles.find((p) => p.id === a.profile)}
+        <label class="check">
+          <input type="checkbox" checked={a.enabled} onchange={(e) => void updateAgent({ enabled: e.currentTarget.checked })} />
+          Включить агента
+        </label>
+        {#if a.enabled}
+          <p class="hint">Окно открывается кнопкой «Агент» вверху главного окна, рядом с настройками.{s.enabled ? "" : " ИИ-функции сейчас выключены выключателем вверху: пока они выключены, агент не заработает."}</p>
+          <div class="field">
+            <label class="label sub" for="{uid}-agent-model">Модель агента</label>
+            <select id="{uid}-agent-model" value={chosen ? chosen.id : ""} onchange={(e) => void updateAgent({ profile: e.currentTarget.value || null })}>
+              <option value="">— не назначено —</option>
+              {#each s.profiles as p (p.id)}<option value={p.id}>{p.name}{p.model ? ` · ${p.model}` : ""} · {PLACE[p.place]}</option>{/each}
+            </select>
+            {#if chosen?.place === "cloud"}
+              <p class="hint">Эта модель облачная: письма и вложения, которые агент прочитает по твоей просьбе, уйдут её провайдеру.</p>
+            {:else}
+              <p class="hint">Нужна сильная модель, умеющая вызывать инструменты. Без назначенной модели агент не работает.</p>
+            {/if}
+          </div>
+          <div class="field">
+            <label class="label sub" for="{uid}-agent-effort">Рассуждения модели</label>
+            <select id="{uid}-agent-effort" value={a.effort ?? ""} onchange={(e) => void updateAgent({ effort: (e.currentTarget.value || null) as AgentEffort | null })}>
+              <option value="">как решит сервер модели</option>
+              {#each AGENT_EFFORT as level (level.id)}<option value={level.id}>{level.label}</option>{/each}
+            </select>
+          </div>
+          <div class="field">
+            <label class="label sub" for="{uid}-agent-executors">Исполнители</label>
+            <select id="{uid}-agent-executors" value={String(a.executors)} onchange={(e) => void updateAgent({ executors: Number(e.currentTarget.value) })}>
+              <option value="0">не использовать</option>
+              <option value="1">по одному</option>
+              {#each [2, 3, 4] as n (n)}<option value={String(n)}>до {n} одновременно</option>{/each}
+            </select>
+            <p class="hint">Длинный документ или несколько больших бесед агент может поручить исполнителю: тот читает почту с чистого листа и возвращает краткий итог. Исполнитель только читает — писем не готовит и в память не пишет. На одной видеокарте запросы идут по очереди, поэтому больше одного исполнителя имеет смысл, только если сервер модели держит несколько запросов сразу.</p>
+          </div>
+          {#if a.executors > 0}
+            {@const worker = s.profiles.find((p) => p.id === a.executor_profile)}
+            <div class="field">
+              <label class="label sub" for="{uid}-agent-executor">Модель исполнителя</label>
+              <select id="{uid}-agent-executor" value={worker ? worker.id : ""} onchange={(e) => void updateAgent({ executor_profile: e.currentTarget.value || null })}>
+                <option value="">та же, что у агента</option>
+                {#each s.profiles as p (p.id)}<option value={p.id}>{p.name}{p.model ? ` · ${p.model}` : ""} · {PLACE[p.place]}</option>{/each}
+              </select>
+              {#if worker?.place === "cloud"}
+                <p class="hint">Эта модель облачная: письма и вложения, которые прочитает исполнитель, уйдут её провайдеру.</p>
+              {/if}
+            </div>
+          {/if}
+          <label class="check">
+            <input type="checkbox" checked={a.drafts} onchange={(e) => void updateAgent({ drafts: e.currentTarget.checked })} />
+            Разрешить агенту готовить письма
+          </label>
+          <label class="check">
+            <input type="checkbox" checked={a.web_search} onchange={(e) => void updateAgent({ web_search: e.currentTarget.checked })} />
+            Разрешить агенту искать в сети
+          </label>
+          <p class="hint">Агент ищет через поиск сервера модели — когда ты просишь найти что-то в сети или когда для ответа нужны общие сведения, которых нет в почте. Запрос уходит за пределы компьютера, поэтому AIOWA проверяет каждый: адреса, телефоны, номера счетов и фразы из писем в запрос не проходят, если ты не написал их сам. Каждый запрос виден в шагах разговора.</p>
+          {#if a.web_search}
+            <div class="field">
+              <label class="label sub" for="{uid}-agent-search">Адрес поиска</label>
+              <input id="{uid}-agent-search" type="text" class="wide mono" value={a.web_search_url ?? ""} placeholder="как у сервера модели: …/v1/search" spellcheck="false" autocomplete="off" onchange={(e) => void setSearchUrl(e.currentTarget)} />
+              {#if chosen?.place === "cloud" && !a.web_search_url}
+                <p class="hint">У облачной модели своего поиска нет: без адреса агент искать не сможет.</p>
+              {:else}
+                <p class="hint">Пусто — поиск того же сервера, что и модель агента.</p>
+              {/if}
+            </div>
+          {/if}
+          <p class="hint">Письмо не уходит: оно ждёт тебя в полосе «Черновик от агента». Адрес, которого не было в переписке, и вложение из чужой беседы AIOWA помечает и переспрашивает о них при отправке.</p>
+        {/if}
+      {/if}
+    </section>
 
     <section class="block" aria-labelledby="{uid}-mcp">
       <div class="head-row">

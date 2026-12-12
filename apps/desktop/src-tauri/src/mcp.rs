@@ -354,7 +354,7 @@ impl Server {
 
 /// Почта для сервера: учётная запись из конфига окна, база без миграций. Ошибка — текст, которым
 /// инструменты будут отвечать агенту (сам сервер при этом работает и объясняет, что не так).
-fn open_core() -> Result<Core, String> {
+pub(crate) fn open_core() -> Result<Core, String> {
     let config_dir = config::config_dir();
     let env = config::EnvAccount::from_env();
     let cfg = if env.host.is_some() && env.user.is_some() { None } else { config::load(&config_dir) };

@@ -12,7 +12,9 @@ pub mod mailtext;
 pub mod nlsearch;
 pub mod openai;
 pub mod profile;
+pub mod search;
 pub mod sse;
+pub mod turn;
 
 pub use profile::{Place, Profile, ProfileError, ProviderKind};
 
@@ -71,12 +73,19 @@ impl Message {
     }
 }
 
-/// Глубина рассуждения (только Anthropic, `output_config.effort`); у OpenAI-совместимых не передаётся.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Глубина рассуждения. В прежнем запросе ([`ChatRequest`]) — только Anthropic
+/// (`output_config.effort`), у OpenAI-совместимых не передаётся; в ходе агента
+/// ([`turn::TurnRequest`]) — у обоих (`reasoning_effort`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Effort {
     Low,
     Medium,
     High,
+    #[serde(rename = "xhigh")]
+    XHigh,
+    /// Только Anthropic; у OpenAI-совместимых — как `XHigh`.
+    Max,
 }
 
 /// Схема JSON, по которой модель должна ответить (`docs/ai-layer-design.md` § 2, принцип 7).

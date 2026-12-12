@@ -1,11 +1,12 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "windows",
-  "description": "отдельные окна (docs/obkatka.md пп. 31–32): просмотр вложений, письмо, черновик — своё окно без системной рамки: перетаскивание, кнопки окна, заголовок и тема",
+  "description": "отдельные окна (docs/obkatka.md пп. 31–32, docs/agent-design.md § 12): просмотр вложений, письмо, черновик, агент — своё окно без системной рамки: перетаскивание, кнопки окна, заголовок и тема",
   "windows": [
     "att-*",
     "msg-*",
-    "cmp-*"
+    "cmp-*",
+    "agent-*"
   ],
   "permissions": [
     "core:default",

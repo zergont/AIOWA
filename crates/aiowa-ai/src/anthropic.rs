@@ -6,7 +6,7 @@
 //! пропускаются), `message_delta` (причина остановки, токены ответа), `message_stop`; `ping` —
 //! пустые; `error` — отказ посреди потока (например, перегрузка).
 
-use crate::{AiError, ChatOutcome, ChatRequest, Effort, ModelInfo, Role, StopReason};
+use crate::{AiError, ChatOutcome, ChatRequest, ModelInfo, Role, StopReason};
 use crate::sse::SseEvent;
 use serde_json::{json, Value};
 
@@ -30,7 +30,7 @@ pub fn request_body(model: &str, req: &ChatRequest) -> Value {
         body["system"] = json!(req.system);
     }
     if let Some(e) = req.effort {
-        body["output_config"] = json!({ "effort": match e { Effort::Low => "low", Effort::Medium => "medium", Effort::High => "high" } });
+        body["output_config"] = json!({ "effort": crate::turn::anthropic::effort_name(e) });
     }
     if let Some(s) = &req.json_schema {
         body["output_config"]["format"] = json!({ "type": "json_schema", "schema": s.schema });
@@ -161,7 +161,7 @@ pub fn error_message(v: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Message;
+    use crate::{Effort, Message};
 
     fn ev(event: &str, data: &str) -> SseEvent {
         SseEvent { event: Some(event.into()), data: data.into() }
