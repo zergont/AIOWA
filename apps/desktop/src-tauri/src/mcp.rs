@@ -856,6 +856,13 @@ mod tests {
         assert_eq!(messages[0]["from"], "Иван Петров <ivan@x.ru>");
         assert_eq!(messages[0]["folder"], "Входящие");
         assert_eq!(messages[0]["unread"], true);
+        // Нашлось меньше предела — пометки нет; ровно предел — она стоит раньше списка писем.
+        assert!(found.get("more").is_none(), "{found}");
+        let first = ok(&s, "search_mail", json!({ "query": "насосы", "limit": 1 })).await;
+        let keys: Vec<&str> = first.as_object().unwrap().keys().map(String::as_str).collect();
+        let place = |key: &str| keys.iter().position(|k| *k == key);
+        assert!(first["more"].as_str().is_some_and(|m| m.contains("Показано писем: 1,") && m.contains("до:ГГГГ-ММ-ДД")), "{first}");
+        assert!(place("more") < place("messages") && place("skipped_in_drafts_and_deleted").is_none_or(|at| Some(at) < place("messages")), "{keys:?}");
         let everywhere = ok(&s, "search_mail", json!({ "query": "насосы", "include_drafts_and_deleted": true })).await;
         assert_eq!(everywhere["count"], 3);
         assert_eq!(ok(&s, "search_mail", json!({ "query": "тема:черновик", "include_drafts_and_deleted": true })).await["count"], 1, "операторы поиска работают");

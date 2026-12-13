@@ -1542,6 +1542,8 @@ pub(crate) struct AgentDraftSaved {
     pub cc: Vec<String>,
     /// Вложения: имя и размер.
     pub files: Vec<(String, u64)>,
+    /// Из конца текста убрано прощание, которое повторила бы подпись автора.
+    pub closing_trimmed: bool,
 }
 
 /// Правка письма агента (`update_draft`): меняется только заданное.
@@ -1647,6 +1649,46 @@ pub(crate) fn editor_html_to_text(html: &str) -> String {
     lines.join("\n")
 }
 
+/// Сколько последних непустых строк текста агента просматривается в поисках прощания.
+const CLOSING_TAIL_LINES: usize = 4;
+
+/// Строка прощания для сравнения: без регистра, без пробелов и знаков препинания в конце.
+fn closing_key(line: &str) -> String {
+    line.trim().trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | '.' | '!' | ';' | ':' | '-' | '–' | '—')).to_lowercase()
+}
+
+/// Первая строка подписи, которую окно само поставит под текстом письма агента; `None` — подпись
+/// не добавляется или пуста.
+fn signature_opening(store: &Store, account: AccountId) -> Option<String> {
+    let sig = signature_of(store, account).ok().filter(|s| s.auto_add)?;
+    aiowa_store::text::html_to_text(&sig.html).lines().map(str::trim).find(|l| !l.is_empty()).map(String::from)
+}
+
+/// Текст агента без прощания, которое повторила бы подпись. Окно ставит подпись автора под текстом,
+/// а она обычно сама начинается с прощания («С уважением,»): модель дописывает такую же строку, и
+/// в письме их оказывается две. Если одна из последних строк текста совпадает с первой строкой
+/// подписи, текст обрезается по ней: то, что агент написал ниже (имя, должность), подпись тоже
+/// даёт. Текст из одного прощания не трогается. Возвращает текст и признак, что он обрезан.
+fn without_repeated_closing<'a>(body: &'a str, signature_opening: Option<&str>) -> (&'a str, bool) {
+    let Some(key) = signature_opening.map(closing_key).filter(|k| k.chars().count() >= 3) else {
+        return (body, false);
+    };
+    let mut starts = Vec::new();
+    let mut at = 0;
+    for line in body.split_inclusive('\n') {
+        starts.push((at, line));
+        at += line.len();
+    }
+    let tail = starts.iter().rev().filter(|(_, line)| !line.trim().is_empty()).take(CLOSING_TAIL_LINES);
+    let Some(&(cut, _)) = tail.into_iter().find(|(_, line)| closing_key(line) == key) else {
+        return (body, false);
+    };
+    match body[..cut].trim_end() {
+        "" => (body, false),
+        kept => (kept, true),
+    }
+}
+
 /// Адресаты строками для ответа инструмента: «Имя <адрес>» или один адрес.
 fn shown_recipients(list: &[ComposeRecipientDto]) -> Vec<String> {
     list.iter().map(|r| r.name.as_deref().map_or_else(|| r.email.clone(), |n| format!("{n} <{}>", r.email))).collect()
@@ -1729,9 +1771,11 @@ pub(crate) fn forget_staged(store: &Store, files: &[PickedFile]) {
 
 /// Записать письмо агента локальным черновиком. Для ответа и пересылки адресаты и тема берутся из
 /// исходного письма, как в окне; заданное агентом их заменяет. В теле — только текст агента:
-/// подпись и цитату добавит окно, когда автор откроет письмо.
+/// подпись и цитату добавит окно, когда автор откроет письмо; прощание, с которого начинается
+/// подпись, из конца текста убирается.
 pub(crate) fn save_agent_draft(store: &Store, account: AccountId, user: &str, d: AgentDraft) -> CmdResult<AgentDraftSaved> {
-    let body = d.body.trim();
+    let opening = signature_opening(store, account);
+    let (body, closing_trimmed) = without_repeated_closing(d.body.trim(), opening.as_deref());
     if body.chars().count() > AGENT_BODY_CHARS {
         return Err(format!("Текст письма длиннее {AGENT_BODY_CHARS} символов"));
     }
@@ -1760,7 +1804,7 @@ pub(crate) fn save_agent_draft(store: &Store, account: AccountId, user: &str, d:
     if let Some(given) = d.subject.as_deref().map(agent_subject).filter(|s| !s.is_empty()) {
         subject = given;
     }
-    let saved = AgentDraftSaved { draft_id: uuid::Uuid::new_v4().to_string(), subject: subject.clone(), to: shown_recipients(&to), cc: shown_recipients(&cc), files: d.files.iter().map(|f| (f.name.clone(), f.size)).collect() };
+    let saved = AgentDraftSaved { draft_id: uuid::Uuid::new_v4().to_string(), subject: subject.clone(), to: shown_recipients(&to), cc: shown_recipients(&cc), files: d.files.iter().map(|f| (f.name.clone(), f.size)).collect(), closing_trimmed };
     let dto = LocalDraftDto {
         draft_id: saved.draft_id.clone(),
         kind: d.kind,
@@ -1780,7 +1824,7 @@ pub(crate) fn save_agent_draft(store: &Store, account: AccountId, user: &str, d:
         updated_ms: 0,
     };
     store.local_draft_save(account, &dto.to_row()?).map_err(err)?;
-    info!(kind = ?d.kind, files = saved.files.len(), to = saved.to.len(), cc = saved.cc.len(), "письмо агента записано локальным черновиком");
+    info!(kind = ?d.kind, files = saved.files.len(), to = saved.to.len(), cc = saved.cc.len(), closing_trimmed, "письмо агента записано локальным черновиком");
     Ok(saved)
 }
 
@@ -1846,7 +1890,14 @@ pub(crate) fn update_agent_draft(store: &Store, account: AccountId, draft_id: &s
         Some(s) if s.is_empty() => return Err(Invalid("Тема пустая. Чтобы оставить прежнюю тему, не передавай subject".into())),
         other => other,
     };
-    let body = patch.body.as_deref().map(str::trim);
+    let opening = patch.body.as_ref().and_then(|_| signature_opening(store, account));
+    let (body, closing_trimmed) = match patch.body.as_deref().map(str::trim) {
+        Some(text) => {
+            let (kept, trimmed) = without_repeated_closing(text, opening.as_deref());
+            (Some(kept), trimmed)
+        }
+        None => (None, false),
+    };
     if body.is_some_and(|b| b.chars().count() > AGENT_BODY_CHARS) {
         return Err(Invalid(format!("Текст письма длиннее {AGENT_BODY_CHARS} символов")));
     }
@@ -1903,8 +1954,8 @@ pub(crate) fn update_agent_draft(store: &Store, account: AccountId, draft_id: &s
             continue;
         }
         forget_staged(store, &removed);
-        info!(kind = ?d.kind, changed = ?changed, files = d.attachments.len(), added = patch.add_files.len(), removed = removed.len(), "письмо агента исправлено");
-        let saved = AgentDraftSaved { draft_id: d.draft_id, subject: d.subject, to: shown_recipients(&d.to), cc: shown_recipients(&d.cc), files: d.attachments.iter().map(|f| (f.name.clone(), f.size)).collect() };
+        info!(kind = ?d.kind, changed = ?changed, files = d.attachments.len(), added = patch.add_files.len(), removed = removed.len(), closing_trimmed, "письмо агента исправлено");
+        let saved = AgentDraftSaved { draft_id: d.draft_id, subject: d.subject, to: shown_recipients(&d.to), cc: shown_recipients(&d.cc), files: d.attachments.iter().map(|f| (f.name.clone(), f.size)).collect(), closing_trimmed };
         return Ok(AgentDraftUpdated { kind: d.kind, saved, changed });
     }
     Err(Failed("Письмо меняется прямо сейчас: повтори правку".into()))
@@ -2718,6 +2769,48 @@ mod tests {
             assert_eq!(editor_html_to_text(&text_to_editor_html(text)), text, "{text}");
         }
         assert_eq!(editor_html_to_text(&text_to_editor_html("  с краями  \r\n  отступ  \n")), "с краями\n  отступ");
+    }
+
+    #[test]
+    fn closing_repeated_by_the_signature_is_cut() {
+        let sig = Some("С уважением,");
+        // Прощание в конце текста — то же, с чего начинается подпись: регистр и знаки не важны.
+        assert_eq!(without_repeated_closing("Готов посчитать ставку.\n\nС уважением,", sig), ("Готов посчитать ставку.", true));
+        assert_eq!(without_repeated_closing("Готов посчитать ставку.\nс уважением", sig), ("Готов посчитать ставку.", true));
+        // Имя и должность под прощанием уходят вместе с ним: их даёт подпись.
+        assert_eq!(without_repeated_closing("Текст.\r\n\r\nС уважением,\r\nИван Петров\r\nинженер", sig), ("Текст.", true));
+        // Другое прощание, прощание в середине текста и текст из одного прощания не трогаются.
+        for kept in ["Текст.\n\nС наилучшими пожеланиями,\nИван", "С уважением,\nк вашему опыту\nи труду\nотношусь\nвсерьёз.\nЖду ответа.", "С уважением,", "С уважением,\nИван"] {
+            assert_eq!(without_repeated_closing(kept, sig), (kept, false), "{kept}");
+        }
+        // Подписи нет или её первая строка слишком коротка, чтобы быть прощанием.
+        assert_eq!(without_repeated_closing("Текст.\n\nС уважением,", None), ("Текст.\n\nС уважением,", false));
+        assert_eq!(without_repeated_closing("Текст.\n--", Some("--")), ("Текст.\n--", false));
+    }
+
+    #[test]
+    fn agent_letter_loses_the_closing_only_when_the_signature_adds_it() {
+        let (store, acc) = agent_store("closing");
+        let letter = |body: &str| AgentDraft { body: body.into(), ..agent_letter(vec![]) };
+        let text = |id: &str| editor_html_to_text(&LocalDraftDto::from_row(store.local_draft(id).unwrap().unwrap()).body_html);
+        // Подписи нет: текст агента остаётся как есть.
+        let plain = save_agent_draft(&store, acc, "u", letter("Согласны.\n\nС уважением,")).unwrap();
+        assert_eq!((text(&plain.draft_id).as_str(), plain.closing_trimmed), ("Согласны.\n\nС уважением,", false));
+        // Подпись записана, но сама не добавляется: то же.
+        let html = "<div>С уважением,</div><div><b>Иван Петров</b></div><div>ООО «Насосы»</div>";
+        store_signature(&store, acc, &SignatureDto { html: html.into(), auto_add: false }).unwrap();
+        assert!(!save_agent_draft(&store, acc, "u", letter("Согласны.\n\nС уважением,")).unwrap().closing_trimmed);
+        // Подпись добавляется сама и начинается с прощания: второго в письме не будет.
+        store_signature(&store, acc, &SignatureDto { html: html.into(), auto_add: true }).unwrap();
+        let made = save_agent_draft(&store, acc, "u", letter("Согласны.\n\nС уважением,")).unwrap();
+        assert_eq!((text(&made.draft_id).as_str(), made.closing_trimmed), ("Согласны.", true));
+        let clean = save_agent_draft(&store, acc, "u", letter("Согласны.")).unwrap();
+        assert_eq!((text(&clean.draft_id).as_str(), clean.closing_trimmed), ("Согласны.", false));
+        // Правка текста проходит ту же проверку; правка одной темы её не касается.
+        let fixed = update_agent_draft(&store, acc, &clean.draft_id, &AgentDraftPatch { body: Some("Согласны, срок прежний.\n\nС уважением,\nИван".into()), ..Default::default() }, 10).unwrap();
+        assert_eq!((text(&clean.draft_id).as_str(), fixed.saved.closing_trimmed), ("Согласны, срок прежний.", true));
+        let renamed = update_agent_draft(&store, acc, &clean.draft_id, &AgentDraftPatch { subject: Some("Срок".into()), ..Default::default() }, 10).unwrap();
+        assert_eq!((text(&clean.draft_id).as_str(), renamed.saved.closing_trimmed), ("Согласны, срок прежний.", false));
     }
 
     #[test]

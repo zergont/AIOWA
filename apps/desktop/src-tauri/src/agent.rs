@@ -118,6 +118,28 @@ impl MailTools {
     }
 }
 
+/// Слова описания `get_attachment` о пути к файлу на диске: встроенному агенту путь не отдаётся.
+const PATH_WORDS: [&str; 2] = [" и путь к файлу на этом компьютере", " Файл по пути path можно читать своими средствами; менять и удалять его нельзя — это кэш AIOWA."];
+
+/// Описание инструмента для встроенного агента. Клиенту MCP `get_attachment` называет файл на
+/// диске — он читает его своими средствами. У встроенного агента таких средств нет, а в пути стоят
+/// имя почтового сервера и логин владельца, которым незачем уходить модели.
+fn description_for_agent(t: &ToolSpec) -> String {
+    match t.name {
+        "get_attachment" => PATH_WORDS.iter().fold(t.description.to_string(), |text, words| text.replace(words, "")),
+        _ => t.description.into(),
+    }
+}
+
+/// Убрать из ответа инструмента путь к файлу на диске владельца (см. `description_for_agent`).
+fn drop_local_path(tool: &str, value: &mut Value) {
+    if tool == "get_attachment"
+        && let Some(fields) = value.as_object_mut()
+    {
+        fields.remove("path");
+    }
+}
+
 /// Работа с базой — в блокирующем потоке; `None` — поток не завершился.
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     tauri::async_runtime::spawn_blocking(f).await.ok()
@@ -149,7 +171,7 @@ fn in_book(store: &Store, account: AccountId, address: &str) -> bool {
 #[async_trait]
 impl Tools for MailTools {
     fn defs(&self) -> Vec<ToolDef> {
-        mcp_tools::TOOLS.iter().filter(|t| self.allowed(t)).map(|t| ToolDef { name: t.name.into(), description: t.description.into(), schema: (t.schema)(), level: if t.read_only { Level::Read } else { Level::Write } }).collect()
+        mcp_tools::TOOLS.iter().filter(|t| self.allowed(t)).map(|t| ToolDef { name: t.name.into(), description: description_for_agent(t), schema: (t.schema)(), level: if t.read_only { Level::Read } else { Level::Write } }).collect()
     }
 
     async fn call(&self, name: &str, args: &Value) -> ToolReply {
@@ -165,6 +187,7 @@ impl Tools for MailTools {
         match mcp_tools::run(&self.core, spec.name, wide.as_ref().unwrap_or(args), CLIENT).await {
             Ok(rich) => {
                 let mut value = rich.output.value;
+                drop_local_path(spec.name, &mut value);
                 if let Some(only) = &self.only {
                     only.after(spec.name, args, &mut value);
                 }
@@ -653,6 +676,24 @@ mod tests {
         assert!(Opts::parse(args(&["--agent-run", "--steps", "много", "привет"])).unwrap_err().contains("целое число"));
         assert!(Opts::parse(args(&["--agent-run", "--send", "привет"])).unwrap_err().contains("Неизвестный параметр --send"));
         assert!(Opts::parse(args(&["--agent-run", "привет", "--effort"])).unwrap_err().contains("нужно значение"));
+    }
+
+    #[test]
+    fn local_file_path_is_kept_from_the_agent() {
+        let spec = mcp_tools::spec("get_attachment").expect("инструмент");
+        assert!(PATH_WORDS.iter().all(|words| spec.description.contains(words)), "описание get_attachment изменилось: поправь PATH_WORDS");
+        let shown = description_for_agent(spec);
+        assert!(!shown.contains("path") && !shown.contains("путь к файлу") && shown.starts_with("Вложение по attachment_id"), "{shown}");
+        // Остальные описания — как у клиента MCP.
+        let other = mcp_tools::spec("get_message").expect("инструмент");
+        assert_eq!(description_for_agent(other), other.description);
+        let mut value = json!({ "attachment_id": 7, "name": "смета.pdf", "path": "C:/data/7-смета.pdf", "text": "Итого" });
+        drop_local_path("get_attachment", &mut value);
+        assert_eq!(value, json!({ "attachment_id": 7, "name": "смета.pdf", "text": "Итого" }));
+        // Путь папки в дереве папок — не файл на диске: он остаётся.
+        let mut folders = json!({ "folders": [{ "path": "Входящие/Проекты" }] });
+        drop_local_path("list_folders", &mut folders);
+        assert_eq!(folders["folders"][0]["path"], "Входящие/Проекты");
     }
 
     #[test]

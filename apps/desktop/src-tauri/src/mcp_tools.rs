@@ -903,7 +903,11 @@ async fn search_mail(core: &Core, args: &Value) -> ToolResult {
             messages.push(compact(m));
         }
         let items = messages.len();
-        let mut out = vec![("understood_as", json!(outcome.understood.canonical)), ("count", json!(items)), ("messages", Value::Array(messages))];
+        // Пометки стоят раньше списка писем: длинный список модель может увидеть не целиком.
+        let mut out = vec![("understood_as", json!(outcome.understood.canonical)), ("count", json!(items))];
+        if items >= limit {
+            out.push(("more", json!(format!("Показано писем: {items}, свежие первыми; найдено могло быть больше. Остальные — тем же запросом с «до:ГГГГ-ММ-ДД» (дата самого старого из показанных) или сузив его операторами от:, папка:, после:"))));
+        }
         if let Some(note) = outcome.relaxed_note {
             out.push(("note", json!(note)));
         }
@@ -913,9 +917,7 @@ async fn search_mail(core: &Core, args: &Value) -> ToolResult {
         if skipped > 0 {
             out.push(("skipped_in_drafts_and_deleted", json!(skipped)));
         }
-        if items >= limit {
-            out.push(("more", json!("Показаны первые письма; сузьте запрос операторами (от:, после:, до:, папка:), чтобы увидеть остальные")));
-        }
+        out.push(("messages", Value::Array(messages)));
         Ok(ToolOutput { value: compact(out), items })
     })
     .await
@@ -1812,10 +1814,14 @@ async fn create_draft(core: &Core, args: &Value, client: &str) -> ToolResult {
             ("to", json!(saved.to)),
             ("cc", json!(saved.cc)),
             ("attachments", attachments_json(&saved.files)),
+            ("note", json!(saved.closing_trimmed.then_some(CLOSING_NOTE))),
             ("status", json!("Письмо НЕ отправлено. Оно ждёт пользователя в окне AIOWA: полоса «Черновик от агента» → «Открыть». Пользователь сам проверит адресатов, текст и вложения и отправит письмо. Пока он письмо не открыл, его можно поправить: update_draft с этим draft_id.")),
         ]),
     })
 }
+
+/// Заметка в ответе `create_draft` и `update_draft`, когда из конца текста убрано прощание.
+const CLOSING_NOTE: &str = "Прощание в конце текста убрано: с него начинается подпись пользователя, которую AIOWA поставит под письмом.";
 
 /// Отказ правки письма агента — текстом для агента и кодом для журнала.
 fn draft_refusal(why: compose::AgentDraftRefusal) -> ToolError {
@@ -1881,6 +1887,7 @@ async fn update_draft(core: &Core, args: &Value) -> ToolResult {
             ("to", json!(saved.to)),
             ("cc", json!(saved.cc)),
             ("attachments", attachments_json(&saved.files)),
+            ("note", json!(saved.closing_trimmed.then_some(CLOSING_NOTE))),
             ("status", json!("Письмо исправлено и по-прежнему НЕ отправлено: оно ждёт пользователя в окне AIOWA (полоса «Черновик от агента» → «Открыть»). Второго письма не создано.")),
         ]),
     })
