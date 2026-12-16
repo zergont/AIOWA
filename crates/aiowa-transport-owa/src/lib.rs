@@ -52,6 +52,9 @@ pub struct OwaConfig {
     /// Таймаут одного запроса `CreateAttachment`: файл до 25 МиБ в base64 на медленном канале
     /// не укладывается в общий `timeout`.
     pub upload_timeout: Duration,
+    /// Паузы перед повторами записи черновика, которую сервер отверг по конфликту
+    /// (`ErrorIrresolvableConflict`, docs/obkatka.md п. 62): сколько пауз, столько и повторов.
+    pub settle_pauses: Vec<Duration>,
     /// Только для тестов: базовый URL сервера вместо `https://{Credentials::host}/`, например
     /// `http://127.0.0.1:порт/` фейкового сервера OWA (`tests/common`). С ним клиент не берёт
     /// системный прокси, чтобы тестовый трафик не уходил дальше петлевого адреса. `None` (по
@@ -74,6 +77,8 @@ impl Default for OwaConfig {
             max_body_size: 2_097_152,
             user_agent: format!("AIOWA/{}", env!("CARGO_PKG_VERSION")),
             upload_timeout: Duration::from_secs(600),
+            // Вместе 15,5 с; предел ожидания отправки в окне (`SEND_TIMEOUT`) взят с запасом на них.
+            settle_pauses: [500, 1000, 2000, 4000, 8000].map(Duration::from_millis).to_vec(),
             base_url: None,
             load_meter: None,
         }
@@ -1623,6 +1628,11 @@ fn fail_rest(out: &mut Vec<WriteResult>, ids: &[ItemId], e: &TransportError) {
 }
 
 fn server_error(code: String, message: String, msg: &Value) -> TransportError {
+    if code == CONFLICT {
+        // Дальше первой фразы сервер перечисляет свойства письма с обеими версиями — сотни строк,
+        // среди них адреса: в журнале им не место.
+        return TransportError::Server { code, message: message.split(".,").next().unwrap_or_default().chars().take(180).collect() };
+    }
     if code == "ErrorServerBusy" {
         let retry_after = msg
             .to_string()
@@ -1633,6 +1643,46 @@ fn server_error(code: String, message: String, msg: &Value) -> TransportError {
         return TransportError::Throttled { retry_after };
     }
     TransportError::Server { code, message }
+}
+
+/// Отказ «письмо на сервере изменилось, пока шёл запрос». Сервер получает его и от самого себя:
+/// после `CreateItem` ответа и после больших вложений он ещё дописывает в черновик служебные поля
+/// поиска, и запрос, который пришёл в это время, отвергает (docs/obkatka.md п. 62). Запрос при этом
+/// не выполнен, поэтому повтор безопасен и для `SendItem`.
+const CONFLICT: &str = "ErrorIrresolvableConflict";
+
+fn is_conflict(e: &TransportError) -> bool {
+    matches!(e, TransportError::Server { code, .. } if code == CONFLICT)
+}
+
+/// Что с черновиком после отказа по конфликту и паузы.
+enum Settled {
+    /// Черновик на месте, ключ перечитан.
+    Fresh(ItemId),
+    /// Черновика на сервере больше нет.
+    Gone,
+    /// Перечитать не вышло.
+    Unread,
+}
+
+impl OwaTransport {
+    /// Подождать, пока сервер закончит свою запись в черновик, и перечитать его ключ.
+    async fn settle(&self, op: &str, item: &ItemId, pause: Duration) -> Settled {
+        info!(op, pause_ms = pause.as_millis() as u64, "сервер ещё дописывает черновик, повтор после паузы");
+        tokio::time::sleep(pause).await;
+        match self.refresh_item_ids(std::slice::from_ref(item)).await.map(|mut r| r.pop()) {
+            Ok(Some(WriteResult::Ok { id })) => Settled::Fresh(id),
+            Ok(Some(WriteResult::Failed { code, .. })) if code == "ErrorItemNotFound" => Settled::Gone,
+            Ok(other) => {
+                warn!(op, answer = ?other.map(|r| r.is_ok()), "ключ черновика после конфликта не перечитан");
+                Settled::Unread
+            }
+            Err(e) => {
+                warn!(op, error = %e, "ключ черновика после конфликта не перечитан");
+                Settled::Unread
+            }
+        }
+    }
 }
 
 /// Справочник организации (§ 5l): ответы как есть (`*_value`) — для CLI, который печатает их
@@ -2038,26 +2088,42 @@ impl MailTransport for OwaTransport {
         let mut current = item.clone();
         let total: u64 = files.iter().map(|f| f.bytes.len() as u64).sum();
         let mut done: u64 = 0;
+        // Повтор после конфликта шлёт файл заново: показанное окну число при этом не убывает.
+        let peak = Arc::new(AtomicU64::new(0));
+        let report = progress.map(|p| move |sent: u64| p(peak.fetch_max(sent, Ordering::Relaxed).max(sent), total));
         for (i, f) in files.iter().enumerate() {
-            let body = protocol::create_attachment_body(&current, f);
             let size = f.bytes.len() as u64;
             let timeout = Some(self.inner.config.upload_timeout);
-            let v = match &progress {
-                Some(report) => {
-                    // Тело запроса — JSON с base64: его отправленная доля переводится в байты файла.
-                    let (report, base) = (report.clone(), done);
-                    let on_sent: SentFn = Arc::new(move |sent, of| report(base + (size as u128 * sent as u128 / of.max(1) as u128) as u64, total));
-                    self.call_upload("CreateAttachment", protocol::V_2017, body, timeout, on_sent).await?
+            let mut pauses = self.inner.config.settle_pauses.iter();
+            let root = loop {
+                let body = protocol::create_attachment_body(&current, f);
+                let v = match &report {
+                    Some(report) => {
+                        // Тело запроса — JSON с base64: его отправленная доля переводится в байты файла.
+                        let (report, base) = (report.clone(), done);
+                        let on_sent: SentFn = Arc::new(move |sent, of| report(base + (size as u128 * sent as u128 / of.max(1) as u128) as u64));
+                        self.call_upload("CreateAttachment", protocol::V_2017, body, timeout, on_sent).await?
+                    }
+                    None => self.call_with_timeout("CreateAttachment", protocol::V_2017, body, timeout).await?,
+                };
+                let e = match Self::first_message("CreateAttachment", &v) {
+                    Ok(m) => {
+                        Self::log_shape("CreateAttachment", m);
+                        break protocol::parse_attachment_root(m);
+                    }
+                    Err(e) => e,
+                };
+                let Some(pause) = pauses.next().filter(|_| is_conflict(&e)) else { return Err(e) };
+                match self.settle("CreateAttachment", &current, *pause).await {
+                    Settled::Fresh(id) => current = id,
+                    Settled::Gone | Settled::Unread => return Err(e),
                 }
-                None => self.call_with_timeout("CreateAttachment", protocol::V_2017, body, timeout).await?,
             };
             done += size;
-            if let Some(report) = &progress {
-                report(done, total);
+            if let Some(report) = &report {
+                report(done);
             }
-            let m = Self::first_message("CreateAttachment", &v)?;
-            Self::log_shape("CreateAttachment", m);
-            match protocol::parse_attachment_root(m) {
+            match root {
                 Some(root) => {
                     debug!(index = i, bytes = f.bytes.len(), root_same = root.id == current.id, ck_len = root.change_key.as_deref().map(str::len), "вложение приложено");
                     current = root;
@@ -2071,10 +2137,26 @@ impl MailTransport for OwaTransport {
     }
 
     async fn send_draft(&self, item: &ItemId) -> Result<()> {
-        let v = self.call("SendItem", protocol::V_2017, protocol::send_item_body(item)).await?;
-        let m = Self::first_message("SendItem", &v)?;
-        Self::log_shape("SendItem", m);
-        Ok(())
+        let mut current = item.clone();
+        let mut pauses = self.inner.config.settle_pauses.iter();
+        loop {
+            let v = self.call("SendItem", protocol::V_2017, protocol::send_item_body(&current)).await?;
+            let e = match Self::first_message("SendItem", &v) {
+                Ok(m) => {
+                    Self::log_shape("SendItem", m);
+                    return Ok(());
+                }
+                Err(e) => e,
+            };
+            let Some(pause) = pauses.next().filter(|_| is_conflict(&e)) else { return Err(e) };
+            match self.settle("SendItem", &current, *pause).await {
+                Settled::Fresh(id) => current = id,
+                Settled::Unread => return Err(e),
+                // Отвергнутое письмо остаётся в «Черновиках». Раз его там нет, оно могло и уйти:
+                // `Protocol` у `SendItem` — «исход неизвестен», а не «не отправлено».
+                Settled::Gone => return Err(TransportError::Protocol { op: "SendItem".into(), status: 0, raw: "после отказа по конфликту черновика на сервере нет".into() }),
+            }
+        }
     }
 
     async fn update_draft(&self, item: &ItemId, msg: &OutgoingMessage) -> Result<ItemId> {
@@ -2112,33 +2194,53 @@ impl MailTransport for OwaTransport {
         if ids.is_empty() {
             return Err(TransportError::Protocol { op: "DeleteAttachment".into(), status: 0, raw: "список вложений для удаления пуст".into() });
         }
-        let v = self.call("DeleteAttachment", protocol::V_2017, protocol::delete_attachment_body(ids)).await?;
-        let msgs = protocol::response_messages(&v);
-        if msgs.is_empty() {
-            if let Some(code) = v.pointer("/Body/ResponseCode").and_then(Value::as_str).filter(|c| *c != "NoError") {
-                return Err(TransportError::Server { code: code.to_string(), message: v.pointer("/Body/MessageText").and_then(Value::as_str).unwrap_or("").to_string() });
-            }
-            return Err(TransportError::Protocol { op: "DeleteAttachment".into(), status: 200, raw: format!("нет ResponseMessages: {}", protocol::json_shape(&v, 2)) });
-        }
+        let mut left = ids.to_vec();
         let mut root: Option<ItemId> = None;
-        let mut first_err: Option<TransportError> = None;
-        let mut failed = 0usize;
-        for (i, m) in msgs.iter().enumerate() {
-            if let Some((code, message)) = protocol::message_error(m) {
-                failed += 1;
-                if first_err.is_none() {
-                    first_err = Some(server_error(code, message, m));
+        let mut pauses = self.inner.config.settle_pauses.iter();
+        let (v, failed, first_err) = loop {
+            let v = self.call("DeleteAttachment", protocol::V_2017, protocol::delete_attachment_body(&left)).await?;
+            let msgs = protocol::response_messages(&v);
+            if msgs.is_empty() {
+                if let Some(code) = v.pointer("/Body/ResponseCode").and_then(Value::as_str).filter(|c| *c != "NoError") {
+                    return Err(TransportError::Server { code: code.to_string(), message: v.pointer("/Body/MessageText").and_then(Value::as_str).unwrap_or("").to_string() });
                 }
+                return Err(TransportError::Protocol { op: "DeleteAttachment".into(), status: 200, raw: format!("нет ResponseMessages: {}", protocol::json_shape(&v, 2)) });
+            }
+            let mut first_err: Option<TransportError> = None;
+            let mut failed = 0usize;
+            // Отвергнутые по конфликту: сервер ещё дописывал черновик, эти — ещё раз после паузы.
+            let mut again: Vec<String> = Vec::new();
+            for (i, m) in msgs.iter().enumerate() {
+                if let Some((code, message)) = protocol::message_error(m) {
+                    failed += 1;
+                    if code == CONFLICT {
+                        again.extend(left.get(i).cloned());
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(server_error(code, message, m));
+                    }
+                    continue;
+                }
+                if i == 0 {
+                    // Форма ответа без содержимого: ключи сообщения и форма RootItemId (строки — длинами).
+                    debug!(op = "DeleteAttachment", response_type = protocol::str_of(m, "__type").unwrap_or("?"), shape = %protocol::json_shape(m, 2), "форма ответа");
+                }
+                if let Some(r) = protocol::parse_delete_attachment_root(m) {
+                    root = Some(r);
+                }
+            }
+            if !again.is_empty()
+                && again.len() == failed
+                && let Some(pause) = pauses.next()
+            {
+                info!(op = "DeleteAttachment", left = again.len(), pause_ms = pause.as_millis() as u64, "сервер ещё дописывает черновик, повтор после паузы");
+                tokio::time::sleep(*pause).await;
+                left = again;
                 continue;
             }
-            if i == 0 {
-                // Форма ответа без содержимого: ключи сообщения и форма RootItemId (строки — длинами).
-                debug!(op = "DeleteAttachment", response_type = protocol::str_of(m, "__type").unwrap_or("?"), shape = %protocol::json_shape(m, 2), "форма ответа");
-            }
-            if let Some(r) = protocol::parse_delete_attachment_root(m) {
-                root = Some(r);
-            }
-        }
+            break (v, failed, first_err);
+        };
+        let msgs = protocol::response_messages(&v);
         debug!(requested = ids.len(), messages = msgs.len(), failed, root_in_response = root.is_some(), ck_len = root.as_ref().and_then(|r| r.change_key.as_deref()).map(str::len), "вложения черновика удалены");
         if let Some(e) = first_err {
             return Err(e);

@@ -523,6 +523,79 @@ async fn send_message_with_attachments() {
     t.logoff().await.unwrap();
 }
 
+/// Сервер ещё дописывает черновик и отвергает запись по конфликту (docs/obkatka.md п. 62): клиент
+/// ждёт, перечитывает ключ и повторяет — файл приложен один раз, письмо ушло одно. Другой отказ не
+/// повторяется; конфликт, который не проходит, возвращается отказом без перечня свойств письма.
+#[tokio::test]
+async fn draft_writes_wait_for_the_server_to_settle() {
+    let server = FakeOwa::start().await;
+    let quick = OwaConfig { settle_pauses: vec![Duration::from_millis(1); 3], ..config(&server) };
+    let t = OwaTransport::connect(creds(&server, PASSWORD), quick).await.unwrap();
+    let msg = |subject: &str| OutgoingMessage { to: vec![person("Вася Пупкин", "vasya@aiowa.test")], subject: subject.into(), body_html: "<div>Текст</div>".into(), ..OutgoingMessage::default() };
+    let file = |name: &str, len: usize| OutgoingAttachment { content_id: None, name: name.into(), content_type: None, bytes: vec![7; len] };
+    let refuse = |op: &str, times: u32| {
+        server.state().faults.conflict_op.insert(op.into(), times);
+    };
+    let conflict = |r: &TransportError| matches!(r, TransportError::Server { code, .. } if code == "ErrorIrresolvableConflict");
+
+    // Загрузка: первый файл отвергнут дважды, потом оба приложены — каждый один раз.
+    let draft = t.create_draft(&ComposeKind::New, &msg("[AIOWA test] конфликт")).await.unwrap();
+    refuse("CreateAttachment", 2);
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+    let sink = seen.clone();
+    let progress: aiowa_transport::UploadProgress = std::sync::Arc::new(move |sent, _| sink.lock().unwrap().push(sent));
+    let draft = t.add_attachments(&draft, &[file("а.bin", 900), file("б.bin", 100), file("в.bin", 50)], Some(progress)).await.unwrap();
+    assert_eq!(server.state().calls_of("CreateAttachment").len(), 5);
+    let on_server = |id: &str| server.state().item(id).unwrap().attachments.iter().map(|a| a.name.clone()).collect::<Vec<_>>();
+    assert_eq!(on_server(&draft.id), vec!["а.bin", "б.bin", "в.bin"]);
+    let seen = seen.lock().unwrap().clone();
+    assert!(seen.windows(2).all(|w| w[0] <= w[1]) && seen.last() == Some(&1050), "повтор не откатывает показанное: {seen:?}");
+
+    // Удаление: отвергнутые по конфликту вложения удаляются следующим запросом, удалённые — не повторяются.
+    let ids: Vec<String> = t.get_draft(&draft).await.unwrap().attachments[1..].iter().map(|a| a.id.clone()).collect();
+    refuse("DeleteAttachment", 1);
+    let draft = t.delete_attachments(&ids).await.unwrap();
+    assert_eq!(on_server(&draft.id), vec!["а.bin"]);
+    let asked: Vec<usize> = server.state().calls_of("DeleteAttachment").iter().map(|c| c.body["AttachmentIds"].as_array().unwrap().len()).collect();
+    assert_eq!(asked, vec![2, 1]);
+
+    // Отправка: два отказа, третий запрос — со свежим ключом; письмо одно.
+    refuse("SendItem", 2);
+    t.send_draft(&draft).await.unwrap();
+    {
+        let st = server.state();
+        let keys: Vec<_> = st.calls_of("SendItem").iter().map(|c| c.body["ItemIds"][0]["ChangeKey"].as_str().unwrap().to_string()).collect();
+        assert_eq!(keys.len(), 3);
+        assert!(keys[0] != keys[1] && keys[1] != keys[2], "каждый повтор — с перечитанным ключом");
+        assert_eq!((st.sent.len(), st.sent[0].attachments.len()), (1, 1));
+    }
+
+    // Конфликт не проходит: повторов столько, сколько пауз, и отказ; письмо осталось черновиком.
+    let stuck = t.create_draft(&ComposeKind::New, &msg("[AIOWA test] не проходит")).await.unwrap();
+    refuse("SendItem", u32::MAX);
+    let before = server.state().calls_of("SendItem").len();
+    let e = t.send_draft(&stuck).await.unwrap_err();
+    assert!(conflict(&e), "{e:?}");
+    assert!(e.to_string().chars().count() < 260 && !e.to_string().contains("xxx"), "свойства письма в текст ошибки не попадают: {e}");
+    assert_eq!(server.state().calls_of("SendItem").len() - before, 4);
+    assert!(server.state().item(&stuck.id).unwrap().is_draft);
+    assert_eq!(server.state().sent.len(), 1);
+
+    // Письма после отказа в «Черновиках» нет: исход неизвестен, а не «не отправлено», и без повтора.
+    server.state().faults.vanish_after_conflict = true;
+    let before = server.state().calls_of("SendItem").len();
+    let e = t.send_draft(&stuck).await.unwrap_err();
+    assert!(matches!(&e, TransportError::Protocol { op, .. } if op == "SendItem"), "{e:?}");
+    assert_eq!(server.state().calls_of("SendItem").len() - before, 1);
+
+    // Чужой отказ не повторяется: письма нет.
+    refuse("SendItem", 0);
+    let before = server.state().calls_of("SendItem").len();
+    assert!(matches!(t.send_draft(&stuck).await, Err(TransportError::Server { code, .. }) if code == "ErrorItemNotFound"));
+    assert_eq!(server.state().calls_of("SendItem").len() - before, 1);
+    t.logoff().await.unwrap();
+}
+
 /// Истечение сессии (440, 401, редирект на `logon.aspx`): ровно один повторный вход; сессия,
 /// которая не поднимается, отдаёт `SessionExpired` без третьего входа; параллельные вызовы
 /// входят один раз на всех; вложение — тот же путь.

@@ -92,6 +92,12 @@ pub struct Faults {
     /// Обрыв после отправки: сервер обрабатывает запрос операции (он пишется в [`Mailbox::calls`]
     /// и меняет ящик) и закрывает соединение, не ответив. Имя операции → сколько раз ещё.
     pub drop_response: HashMap<String, u32>,
+    /// Отказ `ErrorIrresolvableConflict` на запись в черновик: сервер в это время сам дописывал
+    /// письмо (§ 5f, docs/obkatka.md п. 62), ключ письма после отказа новый. Имя операции
+    /// (`CreateAttachment`, `DeleteAttachment`, `SendItem`) → сколько раз ещё.
+    pub conflict_op: HashMap<String, u32>,
+    /// После отказа `SendItem` по конфликту письма в «Черновиках» уже нет.
+    pub vanish_after_conflict: bool,
 }
 
 /// Запрос, задержанный сервером до сигнала теста.
@@ -650,6 +656,18 @@ impl Mailbox {
         }
     }
 
+    /// Отказ по конфликту (`Faults::conflict_op`): сервер сам дописал письмо, запрос отвергнут, а
+    /// ключ письма уже новый.
+    fn take_conflict(&mut self, op: &str, id: &str) -> Option<Value> {
+        let left = self.faults.conflict_op.get_mut(op).filter(|n| **n > 0)?;
+        *left -= 1;
+        if let Some(it) = self.items.iter_mut().find(|i| i.id == id) {
+            it.ck += 1;
+        }
+        let text = format!("The send or update operation could not be performed because the change key passed in the request does not match the current change key for the item., Property = {}", "x".repeat(500));
+        Some(json!({ "MessageText": text, "ResponseCode": "ErrorIrresolvableConflict", "ResponseClass": "Error" }))
+    }
+
     /// Сбой по режиму `fail_op` для операции `op` (остаток уменьшается).
     fn take_fail(&mut self, op: &str) -> bool {
         match self.faults.fail_op.get_mut(op) {
@@ -753,6 +771,7 @@ impl Mailbox {
             "DeleteItem" => self.delete_item(body),
             "CreateItem" => self.create_item(body),
             "CreateAttachment" => self.create_attachment(body),
+            "DeleteAttachment" => self.delete_attachment(body),
             "SendItem" => self.send_item(body),
             other => Err(format!("фейк: операция {other} не поддерживается")),
         };
@@ -1343,6 +1362,9 @@ impl Mailbox {
         const TYPE: &str = "AttachmentInfoResponseMessage:#Exchange";
         let (id, _) = item_id(body.get("ParentItemId"))?;
         let atts = body.get("Attachments").and_then(Value::as_array).ok_or("нет Attachments")?;
+        if let Some(refusal) = self.take_conflict("CreateAttachment", &id) {
+            return Ok(vec![refusal]);
+        }
         let Some(idx) = self.items.iter().position(|i| i.id == id) else {
             return Ok(atts.iter().map(|_| not_found(TYPE)).collect());
         };
@@ -1376,6 +1398,31 @@ impl Mailbox {
         Ok(out)
     }
 
+    /// `DeleteAttachment` (§ 5f): сообщение ответа на каждое вложение, в удачном — ключ письма.
+    fn delete_attachment(&mut self, body: &Value) -> Result<Vec<Value>, String> {
+        const TYPE: &str = "DeleteAttachmentResponseMessage:#Exchange";
+        let ids: Vec<String> = body.get("AttachmentIds").and_then(Value::as_array).ok_or("нет AttachmentIds")?.iter().filter_map(|a| a.get("Id").and_then(Value::as_str).map(String::from)).collect();
+        let mut out = Vec::new();
+        for id in ids {
+            let Some(idx) = self.items.iter().position(|it| it.attachments.iter().any(|a| it.attachment_id(a) == id)) else {
+                out.push(error_message(TYPE, "ErrorInvalidAttachmentId", "The attachment could not be found."));
+                continue;
+            };
+            let parent = self.items[idx].id.clone();
+            if let Some(refusal) = self.take_conflict("DeleteAttachment", &parent) {
+                out.push(refusal);
+                continue;
+            }
+            let it = &mut self.items[idx];
+            let seq = it.attachments.iter().find(|a| it.attachment_id(a) == id).map(|a| a.seq);
+            it.attachments.retain(|a| Some(a.seq) != seq);
+            it.ck += 1;
+            it.rev += 1;
+            out.push(json!({ "__type": TYPE, "ResponseCode": "NoError", "ResponseClass": "Success", "RootItemId": { "RootItemId": it.id, "RootItemChangeKey": it.change_key() } }));
+        }
+        Ok(out)
+    }
+
     /// `SendItem` (§ 5f): ключ черновика должен быть текущим (от последнего `CreateAttachment`);
     /// устаревший — отказ по письму (`ErrorItemNotFound`, как ожидает документ). Копия — в
     /// `SavedItemFolderId`, письмо себе приходит во «Входящие». Сообщение ответа без `__type`.
@@ -1384,6 +1431,13 @@ impl Mailbox {
         let save_to = if save { Some(self.resolve_target_folder(body.get("SavedItemFolderId"))?.ok_or("нет папки SavedItemFolderId")?) } else { None };
         let mut out = Vec::new();
         for (id, ck) in item_ids(body.get("ItemIds"))? {
+            if let Some(refusal) = self.take_conflict("SendItem", &id) {
+                if std::mem::take(&mut self.faults.vanish_after_conflict) {
+                    self.items.retain(|i| i.id != id);
+                }
+                out.push(refusal);
+                continue;
+            }
             let Some(idx) = self.items.iter().position(|i| i.id == id && ck.as_deref().is_none_or(|c| i.key_matches(c))) else {
                 out.push(json!({ "MessageText": "The specified object was not found in the store.", "ResponseCode": "ErrorItemNotFound", "ResponseClass": "Error" }));
                 continue;

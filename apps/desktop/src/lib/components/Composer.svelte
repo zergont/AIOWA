@@ -319,10 +319,12 @@
    * с сервера неизвестен: их `AttachmentId` появится только в черновике, бэкенд находит их сам.
    */
   let removedOriginal = $state<number[]>(untrack(() => ctx.restore?.removed_original ?? []));
+  /** На сколько байт размер вложения на сервере бывает больше самого файла (`SIZE_OVERHEAD` бэкенда). */
+  const SIZE_OVERHEAD = 4096;
   /**
    * `AttachmentId` вложений черновика, совпавших с убранными вложениями оригинала: имя без учёта
-   * регистра и размер, а если размер не совпал — по имени, когда вложение с таким именем одно
-   * (так же сверяет бэкенд, `original_ids`).
+   * регистра и размер, а если размер не совпал — по имени, когда вложение с таким именем одно,
+   * или по размеру с накладными сервера, когда такое одно (так же сверяет бэкенд, `original_ids`).
    */
   function originalIdsIn(list: DraftAttachment[]): string[] {
     const out: string[] = [];
@@ -331,7 +333,8 @@
       if (!a) continue;
       const name = (a.name ?? "").toLowerCase();
       const free = list.filter((f) => !out.includes(f.server_id) && (f.name ?? "").toLowerCase() === name);
-      const hit = free.find((f) => a.size != null && f.size === a.size) ?? (free.length === 1 ? free[0] : undefined);
+      const near = free.filter((f) => a.size != null && f.size != null && Math.abs(f.size - a.size) <= SIZE_OVERHEAD);
+      const hit = free.find((f) => a.size != null && f.size === a.size) ?? (free.length === 1 ? free[0] : near.length === 1 ? near[0] : undefined);
       if (hit) out.push(hit.server_id);
     }
     return out;
@@ -347,10 +350,11 @@
   const pendingFiles = $derived(attachments.length > 0 || removedServerIds.length > 0 || removedOriginal.length > 0);
   /**
    * Вложения черновика на сервере после сохранения или неудачной отправки: серверный список
-   * заменяет свой, загруженные файлы (то же имя без учёта регистра и размер, как сверяет бэкенд)
-   * перестают быть локальными, уже удалённые пропадают из убранных.
+   * заменяет свой, загруженные файлы перестают быть локальными, уже удалённые пропадают из убранных.
+   * Загруженные называет бэкенд (`placed`, пути): по размеру их не узнать, сервер прибавляет к нему
+   * накладные (п. 63 обкатки). Совпадение имени и размера — для списка, который пришёл без `placed`.
    */
-  function applyServerFiles(list: DraftAttachment[]) {
+  function applyServerFiles(list: DraftAttachment[], placed?: string[]) {
     const ids = new Set(list.map((f) => f.server_id));
     // Убранные вложения оригинала, которые ещё в черновике (не удалились или список пришёл после
     // «Развернуть»), становятся убранными серверными вложениями.
@@ -360,7 +364,7 @@
     const uploaded = (a: PickedFile) => list.some((f) => !stillRemoved.includes(f.server_id) && f.size === a.size && (f.name ?? "").toLowerCase() === a.name.toLowerCase());
     serverFiles = list;
     removedServerIds = stillRemoved;
-    attachments = attachments.filter((a) => !uploaded(a));
+    attachments = attachments.filter((a) => !(placed ? placed.includes(a.path) : uploaded(a)));
     serverListed = true;
   }
 
@@ -801,7 +805,7 @@
         // Сохранение с оговоркой (`message`) — вложения могли не загрузиться: картинки остаются в
         // очереди, следующее сохранение сверится с сервером и догрузит недостающее.
         if (rep.draft && !rep.message) uploadedCids = [...new Set([...uploadedCids, ...(req.inline_images ?? []).map((i) => i.cid)])];
-        if (rep.attachments) applyServerFiles(rep.attachments);
+        if (rep.attachments) applyServerFiles(rep.attachments, rep.placed);
         lastSavedKey = key;
         failedKey = null;
         savedAt = Date.now();
@@ -914,7 +918,7 @@
         lastSavedKey = key;
         savedByAuthor = true;
       }
-      if (rep.attachments) applyServerFiles(rep.attachments);
+      if (rep.attachments) applyServerFiles(rep.attachments, rep.placed);
       // Исход SendItem неизвестен: письмо могло уйти, автосохранение до следующей правки не пишет в черновик.
       if (rep.maybe_sent) failedKey = key;
       error = rep.message ?? (rep.draft_saved ? "Письмо не отправлено, черновик сохранён на сервере в «Черновиках»" : "Письмо не отправлено.");

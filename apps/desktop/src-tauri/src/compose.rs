@@ -53,10 +53,11 @@ use tracing::{debug, info, warn};
 
 /// Таймаут создания черновика (`CreateItem`) и обновления подписи.
 const CREATE_TIMEOUT: Duration = Duration::from_secs(60);
-/// Таймаут загрузки всех вложений (`CreateAttachment` по одному файлу, до 35 МиБ в base64).
+/// Таймаут загрузки одного вложения (`CreateAttachment`, до 25 МиБ в base64).
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(10 * 60);
-/// Таймаут отправки (`SendItem`).
-const SEND_TIMEOUT: Duration = Duration::from_secs(60);
+/// Таймаут отправки (`SendItem`) вместе с повторами после отказов по конфликту: отказ сервер отдаёт и
+/// за 9 с (docs/obkatka.md п. 62), а оборванный на полпути повтор стал бы «исход неизвестен».
+const SEND_TIMEOUT: Duration = Duration::from_secs(120);
 /// Таймаут перечитывания вложений черновика после их изменения: окно ждёт ответа, долго тянуть нельзя.
 const REREAD_TIMEOUT: Duration = Duration::from_secs(15);
 /// Сколько цитат оригиналов держать в памяти (композер один, хватит с запасом).
@@ -99,6 +100,19 @@ pub(crate) struct ComposeFail {
     pub original_gone: bool,
 }
 
+/// Сервер ещё дописывает черновик и отвергает запись (docs/obkatka.md п. 62): транспорт уже ждал и
+/// повторял, дальше — только время.
+const CONFLICT: &str = "ErrorIrresolvableConflict";
+
+fn is_conflict(e: &TransportError) -> bool {
+    matches!(e, TransportError::Server { code, .. } if code == CONFLICT)
+}
+
+/// Ошибка транспорта словами — для письма, которое пишется.
+fn describe(e: &TransportError) -> String {
+    if is_conflict(e) { "Сервер ещё обрабатывает это письмо, повторите через минуту".into() } else { describe_transport(e) }
+}
+
 impl ComposeFail {
     /// Отказ, который повтором не лечится: проверка запроса, база, удалённый оригинал.
     fn fixed(message: impl Into<String>) -> Self {
@@ -112,8 +126,8 @@ impl ComposeFail {
     fn from_transport(e: &TransportError) -> Self {
         let network = e.is_network();
         // Отказ по бюджету нагрузки повтором лечится — после срока, который назван в тексте.
-        let retry = network || e.is_retryable() || e.needs_reauth() || is_stale_object(e) || e.over_budget().is_some() || matches!(e, TransportError::Protocol { .. });
-        Self { message: describe_transport(e), retry, network, original_gone: false }
+        let retry = network || e.is_retryable() || e.needs_reauth() || is_stale_object(e) || is_conflict(e) || e.over_budget().is_some() || matches!(e, TransportError::Protocol { .. });
+        Self { message: describe(e), retry, network, original_gone: false }
     }
 
     /// Оригинала ответа или пересылки нет: цитату не собрать, повтор не поможет — только «без цитаты».
@@ -517,12 +531,16 @@ pub(crate) struct SendReport {
     /// Файловые вложения черновика на сервере после того, как этот вызов их менял (`None` —
     /// не менял или перечитать не вышло): окно сверяет с ними свой список.
     attachments: Option<Vec<DraftAttachmentDto>>,
+    /// Файлы запроса (пути), которые уже лежат в черновике на сервере: в списке окна они больше не
+    /// локальные. По размеру их не узнать — сервер прибавляет к нему накладные (docs/obkatka.md п. 63).
+    placed: Vec<String>,
 }
 
 impl SendReport {
-    fn with_draft(mut self, draft: DraftRef, attachments: Option<Vec<DraftAttachmentDto>>) -> Self {
+    fn with_draft(mut self, draft: DraftRef, attachments: Option<Vec<DraftAttachmentDto>>, placed: Vec<String>) -> Self {
         self.draft = Some(draft);
         self.attachments = attachments;
+        self.placed = placed;
         self
     }
 }
@@ -753,28 +771,53 @@ fn removed_ids(req: &ComposeRequest) -> Vec<String> {
     req.removed_attachment_ids.iter().map(|s| s.trim()).filter(|s| !s.is_empty() && seen.insert(s.to_string())).map(String::from).collect()
 }
 
-/// Файлы, которых ещё нет среди вложений черновика на сервере (имя без учёта регистра и размер
-/// совпадают — значит, файл уже приложен; у картинки текста письма — совпал `Content-ID`): повтор
-/// отправки после оборванной загрузки не прикладывает загруженное второй раз.
-fn filter_new_files(files: Vec<OutgoingAttachment>, on_server: &[AttachmentMeta]) -> Vec<OutgoingAttachment> {
+/// На сколько байт размер вложения на сервере бывает больше самого файла. У вложения черновика
+/// Exchange считает вместе с содержимым и его свойства (имя — несколько раз): на пробе 16.12.2026 —
+/// плюс 240–276 байт; при имени в 255 знаков набегает около тысячи.
+const SIZE_OVERHEAD: i64 = 4096;
+
+/// Есть ли файл среди вложений черновика на сервере.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Seen {
+    /// Нет: файл надо приложить.
+    New,
+    /// Уже приложен: то же имя и тот же размер, а у картинки текста письма — тот же `Content-ID`.
+    Same,
+    /// Имя то же, размер больше на накладные (`SIZE_OVERHEAD`): это может быть и другая версия
+    /// файла, поэтому решает содержимое этих вложений.
+    Maybe(Vec<String>),
+}
+
+/// Сверка файлов с вложениями черновика по именам и размерам: повтор после неудачной отправки или
+/// оборванной загрузки не должен приложить загруженное второй раз. Одно вложение — не больше
+/// одного файла: два одинаковых файла автор мог приложить нарочно.
+fn seen_on_server(files: &[OutgoingAttachment], on_server: &[AttachmentMeta]) -> Vec<Seen> {
+    let mut taken: HashSet<&str> = HashSet::new();
     files
-        .into_iter()
-        .filter(|f| {
+        .iter()
+        .map(|f| {
             // Картинка текста письма уже на сервере, если там есть встроенное вложение с её Content-ID.
             if let Some(cid) = &f.content_id {
                 let cid = crate::normalize_cid(cid);
-                return !on_server.iter().any(|a| a.content_id.as_deref().is_some_and(|c| crate::normalize_cid(c) == cid));
+                let there = on_server.iter().any(|a| a.content_id.as_deref().is_some_and(|c| crate::normalize_cid(c) == cid));
+                return if there { Seen::Same } else { Seen::New };
             }
-            let name = f.name.to_lowercase();
-            !on_server.iter().any(|a| !a.is_inline && a.size == Some(f.bytes.len() as i64) && a.name.as_deref().is_some_and(|n| n.to_lowercase() == name))
+            let (name, len) = (f.name.to_lowercase(), f.bytes.len() as i64);
+            let namesakes = || on_server.iter().filter(|a| !a.is_inline && !taken.contains(a.id.as_str()) && a.name.as_deref().is_some_and(|n| n.to_lowercase() == name));
+            if let Some(a) = namesakes().find(|a| a.size == Some(len)) {
+                taken.insert(&a.id);
+                return Seen::Same;
+            }
+            let near: Vec<String> = namesakes().filter(|a| a.size.is_none_or(|s| s > len && s - len <= SIZE_OVERHEAD)).map(|a| a.id.clone()).collect();
+            if near.is_empty() { Seen::New } else { Seen::Maybe(near) }
         })
         .collect()
 }
 
-/// Сверка с вложениями черновика на сервере (см. `reconcile`): файлы, которых там ещё нет (убираемые
-/// вложения не в счёт), и убранные вложения, которые там ещё есть. `originals` — убранные из
+/// Сверка с вложениями черновика на сервере (см. `reconcile`): какие файлы там уже есть (убираемые
+/// вложения не в счёт) и какие из убранных вложений там ещё есть. `originals` — убранные из
 /// пересылки вложения исходного письма (имя и размер): их `AttachmentId` находится здесь же.
-fn reconcile_with(on_server: &[AttachmentMeta], mut removed: Vec<String>, originals: &[(String, Option<i64>)], files: Vec<OutgoingAttachment>) -> (Vec<OutgoingAttachment>, Vec<String>) {
+fn reconcile_with(on_server: &[AttachmentMeta], mut removed: Vec<String>, originals: &[(String, Option<i64>)], files: &[OutgoingAttachment]) -> (Vec<Seen>, Vec<String>) {
     for id in original_ids(on_server, originals) {
         if !removed.contains(&id) {
             removed.push(id);
@@ -782,19 +825,20 @@ fn reconcile_with(on_server: &[AttachmentMeta], mut removed: Vec<String>, origin
     }
     let kept: Vec<AttachmentMeta> = on_server.iter().filter(|a| !removed.contains(&a.id)).cloned().collect();
     let removed = removed.into_iter().filter(|id| on_server.iter().any(|a| &a.id == id)).collect();
-    (filter_new_files(files, &kept), removed)
+    (seen_on_server(files, &kept), removed)
 }
 
 /// Вложения черновика пересылки, совпавшие с убранными вложениями исходного письма (п. 42 обкатки):
 /// имя без учёта регистра и размер, а если размер не совпал — по одному имени, когда вложение с
-/// таким именем одно. Каждое вложение черновика — не больше одного раза. Не нашлось — его в
+/// таким именем одно, или по размеру с накладными сервера (`SIZE_OVERHEAD`), когда такое одно. Каждое вложение черновика — не больше одного раза. Не нашлось — его в
 /// черновике уже нет (убрано раньше или в OWA).
 fn original_ids(on_server: &[AttachmentMeta], originals: &[(String, Option<i64>)]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for (name, size) in originals {
         let name = name.to_lowercase();
         let free: Vec<&AttachmentMeta> = on_server.iter().filter(|a| !a.is_inline && !out.contains(&a.id) && a.name.as_deref().is_some_and(|n| n.to_lowercase() == name)).collect();
-        let hit = free.iter().find(|a| size.is_some() && a.size == *size).or(if free.len() == 1 { free.first() } else { None });
+        let near: Vec<&&AttachmentMeta> = free.iter().filter(|a| a.size.zip(*size).is_some_and(|(s, o)| (s - o).abs() <= SIZE_OVERHEAD)).collect();
+        let hit = free.iter().find(|a| size.is_some() && a.size == *size).or(if free.len() == 1 { free.first() } else { None }).or(if near.len() == 1 { Some(near[0]) } else { None });
         if let Some(a) = hit {
             out.push(a.id.clone());
         }
@@ -1208,15 +1252,17 @@ struct DraftWrite<'a> {
 enum DraftFailure {
     /// Черновика на сервере нет или он не обновлён: ошибка команды.
     Before(ComposeFail),
-    /// Черновик есть (`id`), а с вложениями не вышло; `touched` — вложения могли измениться.
-    After { id: ItemId, why: String, touched: bool },
+    /// Черновик есть (`id`), а с вложениями не вышло; `touched` — вложения могли измениться,
+    /// `placed` — файлы запроса, которые уже на сервере.
+    After { id: ItemId, why: String, touched: bool, placed: Vec<String> },
 }
 
 /// Записать письмо в черновик на сервере вместе с вложениями: нового — `CreateItem`, существующего
 /// (`existing`) и найденного после оборванного `CreateItem` — цитата у ответа и `UpdateItem`
 /// (`rewrite_draft`); затем сверка с сервером, новые файлы и удаление убранных. `prepared` — то,
-/// что вернул `prepare`. Ключ черновика запоминается после каждого шага. Возвращает черновик и
-/// признак, что вложения менялись.
+/// что вернул `prepare`: сначала файлы запроса, за ними картинки текста. Файлы уходят по одному,
+/// ключ черновика запоминается после каждого шага. Возвращает черновик и признак, что список
+/// вложений надо перечитать; удача — все файлы запроса уже на сервере.
 async fn write_draft(state: &AppState, sync: &SyncState, transport: &impl MailTransport, cs: &ComposeState, req: &ComposeRequest, prepared: (ComposeKind, OutgoingMessage, Vec<OutgoingAttachment>), how: DraftWrite<'_>) -> Result<(ItemId, bool), DraftFailure> {
     let (kind, mut msg, files) = prepared;
     let DraftWrite { existing, progress } = how;
@@ -1227,30 +1273,39 @@ async fn write_draft(state: &AppState, sync: &SyncState, transport: &impl MailTr
     // Убранные из пересылки вложения оригинала (п. 42): сервер только что скопировал их в черновик,
     // поэтому и новый черновик сверяется с сервером.
     let originals = removed_originals(&state.store, req);
-    let (mut current, files, removed) = match target {
+    let unplaced = |id: &ItemId, why: String| DraftFailure::After { id: id.clone(), why, touched: false, placed: Vec::new() };
+    let (mut current, known, removed) = match target {
         DraftTarget::Created(draft) if originals.is_empty() => {
             cs.remember(&draft);
-            (draft, files, Vec::new())
+            (draft, vec![false; files.len()], Vec::new())
         }
         DraftTarget::Created(draft) => {
             cs.remember(&draft);
-            let (files, removed) = reconcile(sync, transport, &draft, removed_ids(req), &originals, files).await.map_err(|why| DraftFailure::After { id: draft.clone(), why, touched: false })?;
-            (draft, files, removed)
+            let (known, removed) = reconcile(sync, transport, &draft, removed_ids(req), &originals, &files).await.map_err(|why| unplaced(&draft, why))?;
+            (draft, known, removed)
         }
         DraftTarget::Existing(item) => {
             let current = rewrite_draft(state, sync, transport, cs, req, &mut msg, &item).await.map_err(DraftFailure::Before)?;
-            let (files, removed) = reconcile(sync, transport, &current, removed_ids(req), &originals, files).await.map_err(|why| DraftFailure::After { id: current.clone(), why, touched: false })?;
-            (current, files, removed)
+            let (known, removed) = reconcile(sync, transport, &current, removed_ids(req), &originals, &files).await.map_err(|why| unplaced(&current, why))?;
+            (current, known, removed)
         }
     };
+    // Файл, который нашёлся на сервере, тоже меняет список окна: там он ещё локальный.
     let touched = !files.is_empty() || !removed.is_empty();
-    if !files.is_empty() {
-        match step(sync, "CreateAttachment", ATTACH_TIMEOUT, transport.add_attachments(&current, &files, Some(progress))).await {
+    let mut placed: Vec<String> = req.attachments.iter().zip(&known).filter(|(_, known)| **known).map(|(path, _)| path.clone()).collect();
+    let total: u64 = files.iter().zip(&known).filter(|(_, known)| !**known).map(|(f, _)| f.bytes.len() as u64).sum();
+    let mut done: u64 = 0;
+    for (i, f) in files.iter().enumerate().filter(|(i, _)| !known[*i]) {
+        let (report, base) = (progress.clone(), done);
+        let part: UploadProgress = Arc::new(move |sent, _| report(base + sent, total));
+        match step(sync, "CreateAttachment", ATTACH_TIMEOUT, transport.add_attachments(&current, std::slice::from_ref(f), Some(part))).await {
             Ok(id) => {
                 cs.remember(&id);
                 current = id;
+                done += f.bytes.len() as u64;
+                placed.extend(req.attachments.get(i).cloned());
             }
-            Err(why) => return Err(DraftFailure::After { id: current, why: why.message, touched }),
+            Err(why) => return Err(DraftFailure::After { id: current, why: why.message, touched, placed }),
         }
     }
     if !removed.is_empty() {
@@ -1259,7 +1314,7 @@ async fn write_draft(state: &AppState, sync: &SyncState, transport: &impl MailTr
                 cs.remember(&id);
                 current = id;
             }
-            Err(why) => return Err(DraftFailure::After { id: current, why: why.message, touched }),
+            Err(why) => return Err(DraftFailure::After { id: current, why: why.message, touched, placed }),
         }
     }
     Ok((current, touched))
@@ -2009,27 +2064,67 @@ pub(crate) async fn compose_context(kind: ComposeKindDto, item_pk: Option<i64>, 
     Ok(ComposeContext { kind, reference_item_pk: Some(pk), to, cc, bcc: vec![], subject, original: Some(original), own_addresses, signature, body_html: None, draft: None, importance: Importance::Normal })
 }
 
+/// Какие файлы уже на сервере: сомнительные (`Seen::Maybe`) решаются побайтным сравнением с
+/// вложением, которое отдаёт `fetch(AttachmentId, предел размера)`.
+async fn compare_content<Fut>(files: &[OutgoingAttachment], seen: Vec<Seen>, fetch: impl Fn(String, u64) -> Fut) -> Result<Vec<bool>, String>
+where
+    Fut: Future<Output = Result<Vec<u8>, ComposeFail>>,
+{
+    let mut taken: HashSet<String> = HashSet::new();
+    let mut known = Vec::with_capacity(files.len());
+    for (f, seen) in files.iter().zip(seen) {
+        let mut there = seen == Seen::Same;
+        if let Seen::Maybe(ids) = seen {
+            for id in ids {
+                if taken.contains(&id) {
+                    continue;
+                }
+                match fetch(id.clone(), f.bytes.len() as u64 + SIZE_OVERHEAD as u64).await {
+                    Ok(bytes) if bytes == f.bytes => {
+                        taken.insert(id);
+                        there = true;
+                        break;
+                    }
+                    Ok(_) => {}
+                    // Не прочиталось: ни приложить второй раз, ни промолчать о файле нельзя — отказ с повтором.
+                    Err(why) if why.retry => return Err(format!("Вложения черновика не сверены: {}", why.message)),
+                    // Сервер этого вложения не отдаёт вовсе (например, это письмо, а не файл): повтор не поможет.
+                    Err(why) => warn!(why = %why.message, "вложение черновика не прочитано, файл считается новым"),
+                }
+            }
+        }
+        known.push(there);
+    }
+    Ok(known)
+}
+
 /// Сверка с черновиком на сервере перед загрузкой и удалением вложений (`reconcile_with`): повтор
 /// после оборванной загрузки не прикладывает загруженное второй раз, а повтор после удачного
 /// `DeleteAttachment` (или вложение, убранное в OWA) не упирается в отказ по уже несуществующему
 /// вложению; убранные из пересылки вложения оригинала (`originals`) находятся по черновику.
 /// Черновик прочитать не удалось — всё как есть; но если из пересылки что-то убрано — ошибка:
 /// письмо не должно уйти с файлом, который автор убрал.
-async fn reconcile(sync: &SyncState, transport: &impl MailTransport, item: &ItemId, removed: Vec<String>, originals: &[(String, Option<i64>)], files: Vec<OutgoingAttachment>) -> Result<(Vec<OutgoingAttachment>, Vec<String>), String> {
+async fn reconcile(sync: &SyncState, transport: &impl MailTransport, item: &ItemId, removed: Vec<String>, originals: &[(String, Option<i64>)], files: &[OutgoingAttachment]) -> Result<(Vec<bool>, Vec<String>), String> {
     if files.is_empty() && removed.is_empty() && originals.is_empty() {
-        return Ok((files, removed));
+        return Ok((Vec::new(), removed));
     }
-    match step(sync, "GetItem", CREATE_TIMEOUT, transport.get_draft(item)).await {
-        Ok(draft) => Ok(reconcile_with(&draft.attachments, removed, originals, files)),
+    let (seen, removed) = match step(sync, "GetItem", CREATE_TIMEOUT, transport.get_draft(item)).await {
+        Ok(draft) => reconcile_with(&draft.attachments, removed, originals, files),
         Err(why) if originals.is_empty() => {
             warn!(why = %why.message, "черновик не прочитан перед изменением вложений, они меняются без сверки");
-            Ok((files, removed))
+            return Ok((vec![false; files.len()], removed));
         }
         Err(why) => {
             warn!(why = %why.message, originals = originals.len(), "черновик пересылки не прочитан: убранные вложения оригинала не найти");
-            Err(format!("Вложения исходного письма не убраны: {}", why.message))
+            return Err(format!("Вложения исходного письма не убраны: {}", why.message));
         }
+    };
+    let known = compare_content(files, seen, |id, limit| async move { step(sync, "GetAttachment", ATTACH_TIMEOUT, transport.get_attachment(&id, limit)).await.map(|got| got.bytes) }).await?;
+    let found = known.iter().filter(|k| **k).count();
+    if found > 0 {
+        info!(files = files.len(), found, "файлы письма уже в черновике на сервере, второй раз не прикладываются");
     }
+    Ok((known, removed))
 }
 
 /// Отправка: проверки → черновик → вложения → `SendItem`. Отказ до создания (или обновления)
@@ -2062,9 +2157,9 @@ pub(crate) async fn compose_send(req: ComposeRequest, on_progress: Channel<Uploa
             warn!(kind = ?req.kind, ?existing, ms = started.elapsed().as_millis() as u64, why = %why.message, retry = why.retry, "отправка: черновик не создан или не обновлён");
             return Err(why.prefixed(NOT_SENT));
         }
-        Err(DraftFailure::After { id, why, touched }) => {
+        Err(DraftFailure::After { id, why, touched, placed }) => {
             let files = if touched { server_files(&sync, &transport, &id).await } else { None };
-            return Ok(kept(why).with_draft(draft_ref(&state, &id), files));
+            return Ok(kept(why).with_draft(draft_ref(&state, &id), files, placed));
         }
     };
     // Окно может закрыться (или приложение упасть) до ответа на SendItem: локальный черновик
@@ -2092,18 +2187,18 @@ pub(crate) async fn compose_send(req: ComposeRequest, on_progress: Channel<Uploa
         Ok(Err(e)) if outcome_unknown(&e) => {
             warn!(error = %e.chain(), ms = started.elapsed().as_millis() as u64, "SendItem без ответа, исход неизвестен");
             sync.invalidate_on(&e).await;
-            Ok(maybe_sent(describe_transport(&e)).with_draft(draft_ref(&state, &current), None))
+            Ok(maybe_sent(describe_transport(&e)).with_draft(draft_ref(&state, &current), None, req.attachments))
         }
         Ok(Err(e)) => {
             warn!(error = %e.chain(), ms = started.elapsed().as_millis() as u64, "SendItem отклонён");
             sync.invalidate_on(&e).await;
             let files = if touched { server_files(&sync, &transport, &current).await } else { None };
-            Ok(kept(describe_transport(&e)).with_draft(draft_ref(&state, &current), files))
+            Ok(kept(describe(&e)).with_draft(draft_ref(&state, &current), files, req.attachments))
         }
         // Ответа на SendItem нет: письмо могло и уйти — сказать «не отправлено» было бы неправдой.
         Err(_) => {
             warn!("SendItem не уложился в таймаут, исход неизвестен");
-            Ok(maybe_sent(format!("Сервер не ответил за {} с", SEND_TIMEOUT.as_secs())).with_draft(draft_ref(&state, &current), None))
+            Ok(maybe_sent(format!("Сервер не ответил за {} с", SEND_TIMEOUT.as_secs())).with_draft(draft_ref(&state, &current), None, req.attachments))
         }
     }
 }
@@ -2351,18 +2446,18 @@ pub(crate) async fn compose_save_draft(req: ComposeRequest, on_progress: Channel
     let attached = files.len();
     let started = Instant::now();
     let transport = sync.transport().await.map_err(|e| ComposeFail::connect(&e).prefixed(NOT_SAVED))?;
-    let (id, touched, why) = match write_draft(&state, &sync, &transport, &cs, &req, (kind, msg, files), DraftWrite { existing: existing.as_deref(), progress: upload_reporter(on_progress) }).await {
-        Ok((id, touched)) => (id, touched, None),
+    let (id, touched, why, placed) = match write_draft(&state, &sync, &transport, &cs, &req, (kind, msg, files), DraftWrite { existing: existing.as_deref(), progress: upload_reporter(on_progress) }).await {
+        Ok((id, touched)) => (id, touched, None, req.attachments.clone()),
         Err(DraftFailure::Before(why)) => {
             warn!(kind = ?req.kind, ?existing, ms = started.elapsed().as_millis() as u64, why = %why.message, retry = why.retry, "сохранение черновика не удалось");
             return Err(why.prefixed(NOT_SAVED));
         }
-        Err(DraftFailure::After { id, why, touched }) => (id, touched, Some(why)),
+        Err(DraftFailure::After { id, why, touched, placed }) => (id, touched, Some(why), placed),
     };
     let files = if touched { server_files(&sync, &transport, &id).await } else { None };
     info!(kind = ?req.kind, attachments = attached, updated = existing.is_some(), attachments_failed = why.is_some(), ms = started.elapsed().as_millis() as u64, "черновик сохранён на сервере");
     let message = why.map(|w| format!("Текст черновика сохранён, а вложения изменить не вышло. {w}"));
-    Ok(SendReport { draft_saved: true, message, ..SendReport::default() }.with_draft(draft_ref(&state, &id), files))
+    Ok(SendReport { draft_saved: true, message, ..SendReport::default() }.with_draft(draft_ref(&state, &id), files, placed))
 }
 
 /// Подсказки адресатов по началу адреса или слова имени. Первый вызов строит кэш по всей базе
@@ -2950,8 +3045,8 @@ mod tests {
         let file = |name: &str, cid: Option<&str>| OutgoingAttachment { content_id: cid.map(String::from), name: name.into(), content_type: None, bytes: vec![0; 5] };
         let meta = |name: &str, inline: bool, cid: Option<&str>| AttachmentMeta { id: format!("id-{name}"), name: Some(name.into()), content_type: None, size: Some(5), is_inline: inline, content_id: cid.map(String::from) };
         let on_server = [meta("image.png", true, Some("<A1@aiowa>"))];
-        let left = filter_new_files(vec![file("image.png", Some("a1@aiowa")), file("image.png", Some("c3@aiowa")), file("image.png", None)], &on_server);
-        assert_eq!(left.iter().map(|f| f.content_id.as_deref()).collect::<Vec<_>>(), vec![Some("c3@aiowa"), None]);
+        let seen = seen_on_server(&[file("image.png", Some("a1@aiowa")), file("image.png", Some("c3@aiowa")), file("image.png", None)], &on_server);
+        assert_eq!(seen, vec![Seen::Same, Seen::New, Seen::New]);
     }
 
     #[test]
@@ -3416,11 +3511,12 @@ mod tests {
         // Черновик остался на сервере: окно получает его id и продолжает с ним, а не создаёт второй.
         let draft = DraftRef { server_id: "D".into(), change_key: Some("k".into()), item_pk: None };
         let files = vec![DraftAttachmentDto { attachment_pk: None, server_id: "a1".into(), name: Some("отчёт.pdf".into()), size: Some(10), content_type: None }];
-        let rep = kept("Сервер отказал: X".into()).with_draft(draft.clone(), Some(files));
+        let rep = kept("Сервер отказал: X".into()).with_draft(draft.clone(), Some(files), vec!["C:/отчёт.pdf".into()]);
         let v = serde_json::to_value(&rep).unwrap();
         assert_eq!(v["draft"]["server_id"], "D");
         assert_eq!(v["draft"]["change_key"], "k");
         assert_eq!(v["attachments"][0]["server_id"], "a1");
+        assert_eq!(v["placed"], serde_json::json!(["C:/отчёт.pdf"]));
         assert_eq!(serde_json::to_value(SendReport { sent: true, ..SendReport::default() }).unwrap()["draft"], serde_json::Value::Null);
     }
 
@@ -3451,6 +3547,15 @@ mod tests {
     }
 
     #[test]
+    fn busy_server_is_named_and_can_be_retried() {
+        let e = TransportError::Server { code: CONFLICT.into(), message: "The send or update operation could not be performed".into() };
+        let f = ComposeFail::from_transport(&e);
+        assert_eq!((f.message.as_str(), f.retry, f.network), ("Сервер ещё обрабатывает это письмо, повторите через минуту", true, false));
+        assert!(!outcome_unknown(&e), "отвергнутое письмо не ушло");
+        assert_eq!(describe(&TransportError::Server { code: "ErrorAccessDenied".into(), message: String::new() }), "Сервер отказал: ErrorAccessDenied");
+    }
+
+    #[test]
     fn change_keys_are_remembered_per_draft() {
         let cs = ComposeState::default();
         assert_eq!(cs.item_id("D1"), ItemId { id: "D1".into(), change_key: None });
@@ -3467,29 +3572,57 @@ mod tests {
         let file = |name: &str, len: usize| OutgoingAttachment { content_id: None, name: name.into(), content_type: None, bytes: vec![0; len] };
         let meta = |id: &str, name: &str, size: i64, inline: bool| AttachmentMeta { id: id.into(), name: Some(name.into()), content_type: None, size: Some(size), is_inline: inline, content_id: None };
         let on_server = [meta("a1", "Отчёт.PDF", 10, false), meta("a2", "картинка.png", 5, true)];
-        let names = |v: Vec<OutgoingAttachment>| v.into_iter().map(|f| f.name).collect::<Vec<_>>();
-        // Тот же файл (имя без учёта регистра, размер) пропускается; другой размер, другое имя и инлайновая картинка — нет.
-        assert_eq!(names(filter_new_files(vec![file("отчёт.pdf", 10), file("отчёт.pdf", 11), file("другой.pdf", 10), file("картинка.png", 5)], &on_server)), vec!["отчёт.pdf", "другой.pdf", "картинка.png"]);
-        assert_eq!(filter_new_files(vec![file("отчёт.pdf", 10)], &on_server).len(), 0);
-        assert_eq!(filter_new_files(vec![file("x.txt", 1)], &[]).len(), 1);
+        // Тот же файл (имя без учёта регистра, размер) пропускается; меньший размер на сервере, другое имя и инлайновая картинка — нет.
+        assert_eq!(seen_on_server(&[file("отчёт.pdf", 10), file("отчёт.pdf", 11), file("другой.pdf", 10), file("картинка.png", 5)], &on_server), vec![Seen::Same, Seen::New, Seen::New, Seen::New]);
+        assert_eq!(seen_on_server(&[file("x.txt", 1)], &[]), vec![Seen::New]);
+        // Сервер прибавил накладные (п. 63): имя то же, размер больше на сотни байт — решит содержимое.
+        // Больше на мегабайт — это другая версия файла.
+        let big = [meta("b1", "Смета.xlsx", 3_163_401, false), meta("b2", "акт.pdf", 2_000_000, false)];
+        assert_eq!(seen_on_server(&[file("смета.xlsx", 3_163_143), file("акт.pdf", 1_000_000)], &big), vec![Seen::Maybe(vec!["b1".into()]), Seen::New]);
+        // Два одинаковых файла приложены нарочно, а на сервере пока один: второй — новый.
+        assert_eq!(seen_on_server(&[file("отчёт.pdf", 10), file("отчёт.pdf", 10)], &on_server), vec![Seen::Same, Seen::New]);
+    }
+
+    #[test]
+    fn namesake_on_the_draft_is_told_by_its_content() {
+        let file = |fill: u8| OutgoingAttachment { content_id: None, name: "смета.xlsx".into(), content_type: None, bytes: vec![fill; 10] };
+        let maybe = |ids: &[&str]| Seen::Maybe(ids.iter().map(|i| i.to_string()).collect());
+        // Вложение «s1» — из единиц, «s2» — из двоек, «item» сервер не отдаёт, «busy» — не сейчас.
+        let run = |files: &[OutgoingAttachment], seen: Vec<Seen>| {
+            tauri::async_runtime::block_on(compare_content(files, seen, |id, limit| async move {
+                assert_eq!(limit, 10 + SIZE_OVERHEAD as u64);
+                match id.as_str() {
+                    "s1" => Ok(vec![1; 10]),
+                    "s2" => Ok(vec![2; 10]),
+                    "item" => Err(ComposeFail::fixed("Сервер отказал: ErrorInvalidAttachmentId")),
+                    _ => Err(ComposeFail::retryable("Сервер занят")),
+                }
+            }))
+        };
+        // Тот же файл узнан, другая версия под тем же именем — новый файл.
+        assert_eq!(run(&[file(2), file(3)], vec![maybe(&["s1", "s2"]), maybe(&["s1", "s2"])]), Ok(vec![true, false]));
+        // Два одинаковых файла, на сервере один: второй прикладывается.
+        assert_eq!(run(&[file(1), file(1)], vec![maybe(&["s1"]), maybe(&["s1"])]), Ok(vec![true, false]));
+        assert_eq!(run(&[file(1), file(1)], vec![Seen::Same, Seen::New]), Ok(vec![true, false]));
+        assert_eq!(run(&[file(1)], vec![maybe(&["item", "s1"])]), Ok(vec![true]));
+        assert!(run(&[file(1)], vec![maybe(&["busy", "s1"])]).unwrap_err().contains("не сверены"), "вслепую второй комплект не прикладывается");
     }
 
     #[test]
     fn reconcile_skips_uploaded_files_and_already_removed_attachments() {
         let file = |name: &str, len: usize| OutgoingAttachment { content_id: None, name: name.into(), content_type: None, bytes: vec![0; len] };
         let meta = |id: &str, name: &str, size: i64| AttachmentMeta { id: id.into(), name: Some(name.into()), content_type: None, size: Some(size), is_inline: false, content_id: None };
-        let names = |v: Vec<OutgoingAttachment>| v.into_iter().map(|f| f.name).collect::<Vec<_>>();
         let on_server = [meta("a1", "отчёт.pdf", 10), meta("a2", "старый.pdf", 7)];
         // Уже загруженный файл не грузится второй раз; уже удалённое вложение не удаляется снова.
-        let (files, removed) = reconcile_with(&on_server, vec!["a2".into(), "gone".into()], &[], vec![file("отчёт.pdf", 10), file("новый.pdf", 3)]);
-        assert_eq!(names(files), vec!["новый.pdf"]);
+        let (seen, removed) = reconcile_with(&on_server, vec!["a2".into(), "gone".into()], &[], &[file("отчёт.pdf", 10), file("новый.pdf", 3)]);
+        assert_eq!(seen, vec![Seen::Same, Seen::New]);
         assert_eq!(removed, vec!["a2".to_string()]);
         // Файл с тем же именем и размером, что у убираемого вложения, грузится: то вложение уйдёт.
-        let (files, removed) = reconcile_with(&on_server, vec!["a2".into()], &[], vec![file("старый.pdf", 7)]);
-        assert_eq!((files.len(), removed), (1, vec!["a2".to_string()]));
+        let (seen, removed) = reconcile_with(&on_server, vec!["a2".into()], &[], &[file("старый.pdf", 7)]);
+        assert_eq!((seen, removed), (vec![Seen::New], vec!["a2".to_string()]));
         // Повтор после удачного DeleteAttachment (или вложение убрано в OWA): удалять нечего.
-        let (files, removed) = reconcile_with(&on_server[..1], vec!["a2".into()], &[], vec![]);
-        assert!(files.is_empty() && removed.is_empty());
+        let (seen, removed) = reconcile_with(&on_server[..1], vec!["a2".into()], &[], &[]);
+        assert!(seen.is_empty() && removed.is_empty());
     }
 
     #[test]
@@ -3505,8 +3638,11 @@ mod tests {
         assert_eq!(original_ids(&on_server, &[orig("нет.txt", None), orig("акт.docx", None), orig("акт.docx", None)]), vec!["s5".to_string()]);
         // Сверка целиком: найденные оригиналы добавляются к убираемым, файл автора с тем же именем грузится.
         let file = |name: &str, len: usize| OutgoingAttachment { content_id: None, name: name.into(), content_type: None, bytes: vec![0; len] };
-        let (files, removed) = reconcile_with(&on_server, vec!["s2".into()], &[orig("отчёт.pdf", Some(100))], vec![file("Отчёт.PDF", 100)]);
-        assert_eq!((files.len(), removed), (1, vec!["s2".to_string(), "s1".to_string()]));
+        let (seen, removed) = reconcile_with(&on_server, vec!["s2".into()], &[orig("отчёт.pdf", Some(100))], &[file("Отчёт.PDF", 100)]);
+        assert_eq!((seen, removed), (vec![Seen::New], vec!["s2".to_string(), "s1".to_string()]));
+        // Одноимённые вложения с накладными сервера: подходит то, чей размер ближе накладных; подходят оба — не угадываем.
+        let padded = [meta("p1", "смета.xlsx", 50_250, false), meta("p2", "смета.xlsx", 70_250, false), meta("p3", "акт.docx", 900, false), meta("p4", "акт.docx", 1_200, false)];
+        assert_eq!(original_ids(&padded, &[orig("смета.xlsx", Some(70_000)), orig("акт.docx", Some(700))]), vec!["p2".to_string()]);
     }
 
     #[test]

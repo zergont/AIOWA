@@ -318,6 +318,30 @@ enum Cmd {
         #[arg(long)]
         yes_i_know: bool,
     },
+    /// Живая проверка отправки большого письма (docs/obkatka.md п. 62–63) одной сессией: CreateItem
+    /// «[AIOWA] проверка п. 62» на свой адрес → UpdateItem → три CreateAttachment → сразу SendItem.
+    /// Отказы по конфликту повторяет транспорт, в журнале они видны. Печатает только коды, размеры и
+    /// время. Без --yes-i-know только план
+    SendConflictCheck {
+        /// Размер большого файла, КиБ (ещё два — 30 и 80 КиБ)
+        #[arg(long, default_value_t = 3089)]
+        big_kib: usize,
+        /// Сколько секунд черновик лежит на сервере до UpdateItem и файлов (как после автосохранения)
+        #[arg(long, default_value_t = 0)]
+        age_s: u64,
+        /// Писать ответом на прежнее письмо этой же пробы во «Входящих», а не новым письмом
+        #[arg(long)]
+        reply: bool,
+        /// Между загрузкой и SendItem прочитать вложения черновика и сравнить их с файлами побайтно
+        #[arg(long)]
+        compare: bool,
+        /// Ничего не слать, а убрать письма прежних проб из «Входящих» и «Отправленных» в «Удалённые»
+        #[arg(long)]
+        cleanup: bool,
+        /// Подтверждение: письмо уйдёт из настоящего ящика на свой же адрес
+        #[arg(long)]
+        yes_i_know: bool,
+    },
     /// Показать подпись пользователя из настроек OWA (GetUserConfiguration), ничего не сохраняя
     Signature,
     /// Подсказки получателей из локальной базы по началу адреса или слова имени
@@ -2701,6 +2725,103 @@ async fn item_attachment_check(t: &OwaTransport, owner: &str, send: bool) -> Res
     outcome.map(|_| ())
 }
 
+const SEND_CONFLICT_SUBJECT: &str = "[AIOWA] проверка п. 62";
+
+/// Байты, которые не сжимаются: сервер не должен увидеть пустышку. Не случайные — повтор даёт то же.
+fn noise(len: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        })
+        .collect()
+}
+
+/// Что сервер говорит о вложениях черновика: на сколько его размер больше файла и то же ли в нём
+/// содержимое — по нему окно узнаёт уже загруженный файл (docs/obkatka.md п. 63).
+async fn say_draft_files(t: &OwaTransport, id: &ItemId, files: &[OutgoingAttachment]) -> Result<()> {
+    let draft = t.get_draft(id).await.map_err(|e| anyhow!("GetItem: {}", send_code(&e)))?;
+    println!("GetItem: вложений {}, из них файлов {}", draft.attachments.len(), draft.file_attachments().count());
+    for a in draft.file_attachments() {
+        let Some(f) = files.iter().find(|f| Some(f.name.as_str()) == a.name.as_deref()) else {
+            println!("  вложение с чужим именем");
+            continue;
+        };
+        let len = f.bytes.len();
+        match t.get_attachment(&a.id, len as u64 + 4096).await {
+            Ok(got) => println!("  файл {len} байт: размер на сервере {:+}, содержимое {}", a.size.unwrap_or_default() - len as i64, if got.bytes == f.bytes { "то же" } else { "ДРУГОЕ" }),
+            Err(e) => println!("  файл {len} байт: размер на сервере {:+}, не скачан: {}", a.size.unwrap_or_default() - len as i64, send_code(&e)),
+        }
+    }
+    Ok(())
+}
+
+/// Код отказа без текста сервера: в тексте конфликта — адреса и свойства письма.
+fn send_code(e: &aiowa_transport::TransportError) -> String {
+    match e {
+        aiowa_transport::TransportError::Server { code, .. } => format!("отказ {code}"),
+        other => format!("ошибка {}", other.to_string().chars().take(80).collect::<String>()),
+    }
+}
+
+/// Письма пробы узнаются по точной теме среди последних ста писем папки.
+async fn send_conflict_cleanup(t: &OwaTransport) -> Result<()> {
+    for (name, folder) in [("Входящие", aiowa_core::DistinguishedFolder::Inbox), ("Отправленные", aiowa_core::DistinguishedFolder::SentItems)] {
+        let metas = t.find_recent_items(&FolderRef::Distinguished(folder), 100).await.map_err(|e| anyhow!("FindItem: {}", send_code(&e)))?;
+        let ids: Vec<ItemId> = metas.into_iter().filter(|m| m.subject.as_deref() == Some(SEND_CONFLICT_SUBJECT)).map(|m| m.item_id).collect();
+        let moved = if ids.is_empty() { Vec::new() } else { t.delete_items(&ids, DeleteMode::ToDeletedItems).await.map_err(|e| anyhow!("DeleteItem: {}", send_code(&e)))? };
+        println!("«{name}»: писем пробы {}, убрано в «Удалённые» {}", ids.len(), moved.iter().filter(|r| r.is_ok()).count());
+    }
+    Ok(())
+}
+
+/// Проба `send-conflict-check`. Не ушедший черновик убирается в «Удалённые».
+async fn send_conflict_check(t: &OwaTransport, owner: &str, big_kib: usize, age_s: u64, reply: bool, compare: bool) -> Result<()> {
+    let me = Participant { name: None, email: Some(owner.to_string()), routing_type: None };
+    let msg = OutgoingMessage { to: vec![me], subject: SEND_CONFLICT_SUBJECT.into(), body_html: text_to_html("Тестовое письмо AIOWA: большое вложение и немедленная отправка (п. 62)."), ..OutgoingMessage::default() };
+    let file = |name: &str, len: usize, seed: u64| OutgoingAttachment { content_id: None, name: name.into(), content_type: None, bytes: noise(len, seed) };
+    let files = [file("AIOWA проба большая.xlsx", big_kib * 1024 + 7, 11), file("AIOWA проба 30.xlsx", 30_281, 22), file("AIOWA проба 80.xlsx", 79_654, 33)];
+    let kind = if reply {
+        let inbox = FolderRef::Distinguished(aiowa_core::DistinguishedFolder::Inbox);
+        let metas = t.find_recent_items(&inbox, 30).await.map_err(|e| anyhow!("FindItem: {}", send_code(&e)))?;
+        let found = metas.into_iter().find(|m| m.subject.as_deref() == Some(SEND_CONFLICT_SUBJECT)).ok_or_else(|| anyhow!("во «Входящих» нет письма этой пробы — сначала прогон без --reply"))?;
+        ComposeKind::Reply { reference: found.item_id }
+    } else {
+        ComposeKind::New
+    };
+    let draft = t.create_draft(&kind, &msg).await.map_err(|e| anyhow!("CreateItem: {}", send_code(&e)))?;
+    println!("CreateItem: Ok, {}", if reply { "ответ" } else { "новое" });
+    let outcome = async {
+        if age_s > 0 {
+            println!("Черновик лежит {age_s} с");
+            tokio::time::sleep(std::time::Duration::from_secs(age_s)).await;
+        }
+        let updated = t.update_draft(&draft, &msg).await.map_err(|e| anyhow!("UpdateItem: {}", send_code(&e)))?;
+        let started = std::time::Instant::now();
+        let current = t.add_attachments(&updated, &files, None).await.map_err(|e| anyhow!("CreateAttachment: {}", send_code(&e)))?;
+        println!("CreateAttachment: файлов {} за {} мс", files.len(), started.elapsed().as_millis());
+        if compare {
+            say_draft_files(t, &current, &files).await?;
+        }
+        let started = std::time::Instant::now();
+        t.send_draft(&current).await.map_err(|e| anyhow!("SendItem: {} за {} мс", send_code(&e), started.elapsed().as_millis()))?;
+        println!("SendItem: Ok за {} мс", started.elapsed().as_millis());
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    if outcome.is_err() {
+        let id = ItemId { id: draft.id.clone(), change_key: None };
+        match t.delete_items(std::slice::from_ref(&id), DeleteMode::ToDeletedItems).await {
+            Ok(_) => println!("Не ушло; черновик убран в «Удалённые»"),
+            Err(e) => println!("Не ушло; черновик остался в «Черновиках»: {}", send_code(&e)),
+        }
+    }
+    outcome
+}
+
 async fn draft_check_flow(t: &OwaTransport, store: &Arc<Store>, account: AccountId, owner: &str, sync_drafts: bool) -> Result<()> {
     let msg1 = OutgoingMessage { subject: DRAFT_CHECK_SUBJECT.into(), body_html: text_to_html(&format!("{DRAFT_CHECK_MARK_1}\n\nПервая версия тела.")), ..OutgoingMessage::default() };
     let file = OutgoingAttachment { content_id: None, name: DRAFT_CHECK_ATTACHMENT.into(), content_type: Some("text/plain".into()), bytes: format!("AIOWA draft-check {}\n", jiff::Timestamp::now()).into_bytes() };
@@ -4191,6 +4312,26 @@ async fn real_main() -> Result<()> {
             }
             let t = connect(&cli).await?;
             let result = item_attachment_check(&t, &owner, *send).await;
+            t.logoff().await.ok();
+            result?;
+        }
+        Cmd::SendConflictCheck { big_kib, age_s, reply, compare, cleanup, yes_i_know } => {
+            let store = Store::open(&db_path)?;
+            let account = store.account(&cli.host, &cli.user)?;
+            let owner = store.own_addresses(account)?.into_iter().next().ok_or_else(|| anyhow!("в локальной базе нет писем в «Отправленных»: собственный адрес неизвестен"))?;
+            if *cleanup && *yes_i_know {
+                let t = connect(&cli).await?;
+                let result = send_conflict_cleanup(&t).await;
+                t.logoff().await.ok();
+                return result;
+            }
+            println!("План одной сессией: CreateItem «{SEND_CONFLICT_SUBJECT}» на свой адрес → UpdateItem → 3 CreateAttachment (большой {big_kib} КиБ) → SendItem сразу; отказы по конфликту повторяет сам транспорт.");
+            if !yes_i_know {
+                println!("Письмо уйдёт из настоящего ящика на свой же адрес. Повторите с --yes-i-know, чтобы выполнить.");
+                return Ok(());
+            }
+            let t = connect(&cli).await?;
+            let result = send_conflict_check(&t, &owner, *big_kib, *age_s, *reply, *compare).await;
             t.logoff().await.ok();
             result?;
         }

@@ -629,6 +629,8 @@ export interface SendReport {
   draft?: DraftRef | null;
   /** Файловые вложения черновика на сервере, если этот вызов их менял (null — не менял или не перечитаны). */
   attachments?: DraftAttachment[] | null;
+  /** Файлы запроса (пути), которые уже лежат в черновике на сервере: локальными они больше не считаются. */
+  placed?: string[];
 }
 
 export interface RecipientSuggestion {
