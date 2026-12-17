@@ -959,7 +959,7 @@ pub(crate) async fn agent_open_target(kind: String, id: i64, app: AppHandle, sta
         "message" | "conversation" => {
             let conversation = if kind == "message" { state.store.item_conversation(state.account, id).map_err(err)?.ok_or_else(|| "Письма уже нет в базе".to_string())? } else { id };
             let title = state.store.conversation_messages(state.account, conversation).map_err(err)?.into_iter().next_back().ok_or_else(|| "Беседы уже нет в базе".to_string())?.subject;
-            crate::child_windows::message_window(conversation, title, app, state).await
+            crate::child_windows::message_window(conversation, title, None, app, state).await
         }
         "attachment" => {
             let row = state.store.attachment_of_account(state.account, id).map_err(err)?.ok_or_else(|| "Вложения уже нет в базе".to_string())?;

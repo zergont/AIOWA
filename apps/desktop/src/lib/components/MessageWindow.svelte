@@ -17,14 +17,18 @@
 
   interface Props {
     conversationPk: number;
+    /** Окно открыто из «Удалённых»: удалённые письма беседы видны сразу (п. 64). */
+    trash?: boolean;
   }
-  let { conversationPk }: Props = $props();
+  let { conversationPk, trash = false }: Props = $props();
 
   const win = getCurrentWebviewWindow();
 
   let messages = $state<Message[]>([]);
   let loading = $state(true);
   let folders = $state<Folder[]>([]);
+  /** Дерево папок прочитано (или не прочиталось): до этого не видно, какие письма лежат в «Удалённых». */
+  let foldersReady = $state(false);
   let error = $state<string | null>(null);
   let notice = $state<string | null>(null);
   let noticeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -67,6 +71,8 @@
       folders = await api.folders();
     } catch (e) {
       console.warn("folders:", errorMessage(e));
+    } finally {
+      foldersReady = true;
     }
   }
 
@@ -244,6 +250,8 @@
       if (failed) throw failed;
     } catch (e) {
       await reread();
+      // Карточка удаляемого письма уже скрыта (п. 64) и свою ошибку не покажет — её показывает окно.
+      if (a.kind === "delete") error = errorMessage(e);
       throw errorMessage(e);
     }
   }
@@ -366,7 +374,7 @@
         <button class="btn" onclick={() => void onCloseRequest()}>Закрыть</button>
       </div>
     {:else}
-      <ReadingPane {conversation} {messages} {loading} onfetch={fetchMessage} {folders} {deletedFolderPk} archiveFolderPk={archiveFolder?.folder_pk ?? null} {draftsFolderPk} {onaction} {oncompose} onopendraft={(pk) => void openDraft(pk)} draftOpening={composeLoading} composer={compose ? composerSnippet : undefined} bind:topExpandedPk onmeeting={() => scheduleReread(100, true)} />
+      <ReadingPane {conversation} messages={foldersReady ? messages : []} showTrash={trash} loading={loading || !foldersReady} onfetch={fetchMessage} {folders} {deletedFolderPk} archiveFolderPk={archiveFolder?.folder_pk ?? null} {draftsFolderPk} {onaction} {oncompose} onopendraft={(pk) => void openDraft(pk)} draftOpening={composeLoading} composer={compose ? composerSnippet : undefined} bind:topExpandedPk onmeeting={() => scheduleReread(100, true)} />
     {/if}
   </main>
   {#if staged || notice || (error && messages.length)}

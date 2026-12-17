@@ -31,7 +31,7 @@ if (view === "attachments" && itemPk != null && attachmentPk != null) {
   // parent — окно листает файлы вложенного письма (п. 55), а не вложения самого письма.
   mount(AttachmentWindow, { target, props: { itemPk, attachmentPk, parentPk: num("parent") } });
 } else if (view === "message" && conversationPk != null) {
-  mount(MessageWindow, { target, props: { conversationPk } });
+  mount(MessageWindow, { target, props: { conversationPk, trash: query.get("trash") === "1" } });
 } else if (view === "compose" && localId) {
   mount(ComposeWindow, { target, props: { localId, draftPk: num("draft") } });
 } else if (view === "agent") {

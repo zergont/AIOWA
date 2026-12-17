@@ -167,6 +167,20 @@ export function isInsideDeleted(f: Folder, folders: Folder[]): boolean {
   return false;
 }
 
+/** «Удалённые» и все папки внутри них: письма оттуда в беседах других папок не показываются (п. 64). */
+export function trashFolderPks(folders: Folder[]): Set<number> {
+  const kids = new Map<number, number[]>();
+  for (const f of folders) if (f.parent_pk != null) kids.set(f.parent_pk, [...(kids.get(f.parent_pk) ?? []), f.folder_pk]);
+  const out = new Set<number>();
+  const queue = folders.filter(isDeletedFolder).map((f) => f.folder_pk);
+  for (let pk = queue.pop(); pk != null; pk = queue.pop()) {
+    if (out.has(pk)) continue;
+    out.add(pk);
+    queue.push(...(kids.get(pk) ?? []));
+  }
+  return out;
+}
+
 /**
  * Папка верхнего уровня: родителя нет, он не среди известных папок (корень ящика в базе не хранится,
  * у его детей parent_pk = null) или это сам корень. Та же семантика, что у `find_archive_folder`

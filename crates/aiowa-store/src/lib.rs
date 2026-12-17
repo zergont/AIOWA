@@ -180,6 +180,8 @@ pub struct SearchHit {
     pub from_name: Option<String>,
     pub from_email: Option<String>,
     pub received_at: Option<Timestamp>,
+    /// Папка письма: найденное в «Удалённых» окно открывает вместе с удалёнными письмами беседы (п. 64).
+    pub folder_pk: i64,
     pub folder_name: Option<String>,
     /// Фрагмент с совпадениями в квадратных скобках.
     pub snippet: String,
@@ -2174,10 +2176,10 @@ impl Store {
             }
             let list = format!("[{}]", ids.iter().map(i64::to_string).collect::<Vec<_>>().join(","));
 
-            type Row = (i64, Option<String>, Option<String>, Option<String>, Option<i64>, Option<String>, String, Option<i64>, Option<String>, bool);
+            type Row = (i64, Option<String>, Option<String>, Option<String>, Option<i64>, Option<String>, String, Option<i64>, Option<String>, bool, i64);
             let raw: Vec<Row> = c
                 .prepare_cached(SEARCH_ROWS_SQL)?
-                .query_map(params![list], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)))?
+                .query_map(params![list], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?)))?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             let rows_ms = started.elapsed().as_millis() - ids_ms;
             let mut by_pk: HashMap<i64, Row> = raw.into_iter().map(|r| (r.0, r)).collect();
@@ -2206,7 +2208,7 @@ impl Store {
 
             let words = !needles.is_empty();
             let mut hits = Vec::with_capacity(found.len());
-            for ((item_pk, subject, from_name, from_email, received_at, folder_name, _, conversation_pk, preview, has_attachments), body_snippet) in found {
+            for ((item_pk, subject, from_name, from_email, received_at, folder_name, _, conversation_pk, preview, has_attachments, folder_pk), body_snippet) in found {
                 let preview = preview.filter(|p| !p.trim().is_empty());
                 let (snippet, attachment_name) = match body_snippet {
                     Some(snippet) => (snippet, None),
@@ -2215,7 +2217,7 @@ impl Store {
                     None if !words => (preview.clone().unwrap_or_default(), None),
                     None => (String::new(), None),
                 };
-                hits.push(SearchHit { item_pk, subject, from_name, from_email, received_at: ms_ts(received_at), folder_name, snippet, attachment_name, conversation_pk, preview, has_attachments });
+                hits.push(SearchHit { item_pk, subject, from_name, from_email, received_at: ms_ts(received_at), folder_pk, folder_name, snippet, attachment_name, conversation_pk, preview, has_attachments });
             }
             debug!(hits = hits.len(), words = fts.is_some(), ids_ms, rows_ms, total_ms = started.elapsed().as_millis(), "поиск");
             Ok(hits)
@@ -2278,8 +2280,10 @@ impl Store {
                     })
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
+            let hidden = ui::hidden_folders(c, account, folder_pk)?;
+            ui::drop_hidden(c, &hidden, &mut rows)?;
             ui::fill_previews(c, folder_pk, &mut rows)?;
-            ui::fill_participants(c, account, folder_pk, &[], 50, &mut rows)?;
+            ui::fill_participants(c, account, folder_pk, &hidden, &[], 50, &mut rows)?;
             Ok(rows)
         })
     }
@@ -2499,7 +2503,7 @@ const FOLDER_SUBTREE_SQL: &str = "WITH RECURSIVE sub(folder_pk, server_id) AS (
 /// Строки результата поиска. Номера писем — JSON-массивом; текст письма — тот же, что в индексе
 /// (`items_fts_src`): загруженный текст или начало письма.
 const SEARCH_ROWS_SQL: &str = "SELECT i.item_pk, i.subject, i.from_name, i.from_email, i.received_at, f.display_name,
-        COALESCE(NULLIF(b.unique_text, ''), i.preview, ''), i.conversation_pk, i.preview, i.has_attachments
+        COALESCE(NULLIF(b.unique_text, ''), i.preview, ''), i.conversation_pk, i.preview, i.has_attachments, i.folder_pk
    FROM items i LEFT JOIN folders f ON f.folder_pk = i.folder_pk LEFT JOIN bodies b ON b.item_pk = i.item_pk
   WHERE i.item_pk IN (SELECT value FROM json_each(?1))";
 

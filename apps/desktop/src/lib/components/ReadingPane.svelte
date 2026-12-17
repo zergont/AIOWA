@@ -1,12 +1,15 @@
 <script lang="ts">
   import { untrack, type Snippet } from "svelte";
   import { conversationsText, plural, type ComposeKind, type Conversation, type Folder, type Message } from "../api";
-  import { ICON, type ItemAction } from "../actions";
+  import { ICON, trashFolderPks, type ItemAction } from "../actions";
   import MessageCard from "./MessageCard.svelte";
 
   interface Props {
     conversation: Conversation | null;
+    /** Все письма беседы; из «Удалённых» показываются не всегда, см. `showTrash`. */
     messages: Message[];
+    /** Беседа открыта из «Удалённых» (или найденное письмо лежит там): удалённые письма видны сразу. */
+    showTrash?: boolean;
     loading: boolean;
     /** Догрузить письмо с сервера; ошибку пробрасывает, карточка покажет её у себя. */
     onfetch: (itemPk: number) => Promise<void>;
@@ -42,7 +45,23 @@
     /** Подпись этой кнопки; в «Черновиках» она сразу открывает окно черновика (п. 36). */
     popoutTitle?: string;
   }
-  let { conversation, messages, loading, onfetch, folders, deletedFolderPk, archiveFolderPk = null, draftsFolderPk = null, multiCount = 0, onaction, oncompose, onopendraft, draftOpening = false, composer, composerAlone = false, topExpandedPk = $bindable(null), onmeeting, onfindsent, onpopout, popoutTitle = "Открыть в отдельном окне" }: Props = $props();
+  let { conversation, messages, showTrash = false, loading, onfetch, folders, deletedFolderPk, archiveFolderPk = null, draftsFolderPk = null, multiCount = 0, onaction, oncompose, onopendraft, draftOpening = false, composer, composerAlone = false, topExpandedPk = $bindable(null), onmeeting, onfindsent, onpopout, popoutTitle = "Открыть в отдельном окне" }: Props = $props();
+
+  // Письма из «Удалённых» в беседах других папок скрыты (п. 64 обкатки): их показывает ссылка в шапке.
+  // Если кроме них в беседе ничего нет, они видны: пустая беседа ничего бы не объяснила.
+  const trash = $derived(trashFolderPks(folders));
+  const live = $derived(messages.filter((m) => !trash.has(m.folder_pk)));
+  const trashed = $derived(live.length ? messages.length - live.length : 0);
+  /** Удалённые письма показаны ссылкой в шапке; смена беседы (и возврат к ней) скрывает их снова. */
+  let revealed = $state(false);
+  let revealedFor: number | null = null;
+  $effect.pre(() => {
+    const pk = conversation?.conversation_pk ?? null;
+    if (pk === revealedFor) return;
+    revealedFor = pk;
+    revealed = false;
+  });
+  const shown = $derived(showTrash || revealed || !live.length ? messages : live);
 
   // Письма идут от новых к старым; самое свежее развёрнуто, остальные свёрнуты до заголовка.
   // Раскрытие пересчитывается только при смене беседы: точечная замена письма (догрузка тела)
@@ -50,9 +69,12 @@
   let expanded = $state<Set<number>>(new Set());
   let expandedFor: number | null = null;
   let knownPks = new Set<number>();
+  let shownPks = new Set<number>();
   $effect(() => {
     const pk = conversation?.conversation_pk ?? null;
-    const newest = messages[0];
+    const newest = shown[0];
+    const was = shownPks;
+    shownPks = new Set(shown.map((m) => m.item_pk));
     if (pk === null) {
       expandedFor = null;
       knownPks = new Set();
@@ -66,7 +88,14 @@
       expanded = new Set([newest.item_pk]);
       return;
     }
-    // Та же беседа: пришедшее по синхронизации новое письмо сверху раскрываем, остальное не трогаем.
+    // Та же беседа: раскрытое письмо удалили (оно ушло в «Удалённые» и скрылось), и раскрытых не
+    // осталось — раскрываем самое свежее из оставшихся, чтобы читать дальше. Удалённое остаётся в
+    // раскрытых: после «Отменить» оно вернётся таким же.
+    untrack(() => {
+      const gone = [...was].some((p) => !shownPks.has(p) && expanded.has(p));
+      if (gone && newest && !shown.some((m) => expanded.has(m.item_pk))) expanded = new Set([...expanded, newest.item_pk]);
+    });
+    // Пришедшее по синхронизации новое письмо сверху раскрываем, остальное не трогаем.
     const fresh = messages.filter((m) => !knownPks.has(m.item_pk));
     if (!fresh.length) return;
     knownPks = new Set(messages.map((m) => m.item_pk));
@@ -76,9 +105,9 @@
       });
     }
   });
-  const allExpanded = $derived(messages.length > 0 && messages.every((m) => expanded.has(m.item_pk)));
+  const allExpanded = $derived(shown.length > 0 && shown.every((m) => expanded.has(m.item_pk)));
   $effect(() => {
-    topExpandedPk = composerAlone ? null : (messages.find((m) => expanded.has(m.item_pk))?.item_pk ?? null);
+    topExpandedPk = composerAlone ? null : (shown.find((m) => expanded.has(m.item_pk))?.item_pk ?? null);
   });
   function toggle(pk: number) {
     const next = new Set(expanded);
@@ -87,7 +116,10 @@
     expanded = next;
   }
   function toggleAll() {
-    expanded = allExpanded ? new Set() : new Set(messages.map((m) => m.item_pk));
+    expanded = allExpanded ? new Set() : new Set(shown.map((m) => m.item_pk));
+  }
+  function toggleTrash() {
+    revealed = !revealed;
   }
 </script>
 
@@ -115,11 +147,14 @@
         <div class="head-text">
           <h1 class="topic">{conversation.topic || messages[0]?.subject || "(без темы)"}</h1>
           <div class="meta caption">
-            {#if messages.length > 1}
-              {messages.length} {plural(messages.length, "письмо", "письма", "писем")} в беседе
+            {#if shown.length > 1}
+              {shown.length} {plural(shown.length, "письмо", "письма", "писем")} в беседе
               <button class="link" onclick={toggleAll}>{allExpanded ? "свернуть все" : "развернуть все"}</button>
-            {:else if messages.length === 1}
+            {:else if shown.length === 1}
               одно письмо
+            {/if}
+            {#if trashed && !showTrash}
+              <button class="link" onclick={toggleTrash} title="Письма этой беседы из папки «Удалённые»">{revealed ? "скрыть удалённые" : `показать удалённые: ${trashed}`}</button>
             {/if}
           </div>
         </div>
@@ -138,7 +173,7 @@
         {#if loading && messages.length === 0}
           <div class="caption loading">Загрузка…</div>
         {/if}
-        {#each messages as m (m.item_pk)}
+        {#each shown as m (m.item_pk)}
           <MessageCard message={m} expanded={expanded.has(m.item_pk)} ontoggle={() => toggle(m.item_pk)} {onfetch} {folders} {deletedFolderPk} {archiveFolderPk} {draftsFolderPk} onaction={(a, el) => onaction(m.item_pk, a, el)} oncompose={(kind) => oncompose(m.item_pk, kind)} onopendraft={onopendraft ? () => onopendraft(m.item_pk) : undefined} {draftOpening} {onmeeting} onfindsent={onfindsent ? () => onfindsent(m.item_pk) : undefined} />
         {/each}
       {/if}

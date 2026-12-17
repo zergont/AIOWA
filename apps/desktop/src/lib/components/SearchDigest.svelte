@@ -13,7 +13,7 @@
     hits: SearchHit[];
     status: AiAdviceStatus;
     /** Чип письма: открыть его беседу. */
-    onopen: (conversationPk: number) => void;
+    onopen: (conversationPk: number, folderPk?: number) => void;
     onclose: () => void;
   }
   let { query, hits, status, onopen, onclose }: Props = $props();
@@ -113,7 +113,7 @@
 
   function showMessage(id: number) {
     const hit = hits.find((h) => h.item_pk === id);
-    if (hit?.conversation_pk != null) onopen(hit.conversation_pk);
+    if (hit?.conversation_pk != null) onopen(hit.conversation_pk, hit.folder_pk);
   }
 
   const day = (ms: number) => new Date(ms).toLocaleDateString("ru-RU", { day: "numeric", month: "short", year: "numeric" });

@@ -1,7 +1,7 @@
 //! Запросы только на чтение для интерфейса: страницы бесед, письма беседы, тело, получатели.
 //! Пагинация keyset: `(last_received_at, conversation_pk)` строго убывают, OFFSET не используется.
 
-use crate::{decompress, ms_ts, ConversationRow, Result, Store, HAS_FLAGGED_SQL};
+use crate::{decompress, ms_ts, ConversationRow, Result, Store, FOLDER_SUBTREE_SQL, HAS_FLAGGED_SQL};
 use aiowa_core::{AccountId, BodyType, ItemKind, Participant, RecipientKind};
 use jiff::Timestamp;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -158,6 +158,53 @@ pub(crate) fn fill_previews(c: &Connection, folder_pk: i64, rows: &mut [Conversa
     Ok(())
 }
 
+/// «Удалённые» ящика `?1`.
+const TRASH_ROOT_SQL: &str = "SELECT folder_pk FROM folders WHERE account_id = ?1 AND distinguished = 'deleteditems' AND deleted = 0";
+
+/// Письма беседы `?1` в папках `?2` (JSON-массив номеров).
+const TRASHED_SQL: &str = "SELECT COALESCE(SUM(item_count), 0) FROM conversation_folders WHERE conversation_pk = ?1 AND folder_pk IN (SELECT value FROM json_each(?2))";
+
+/// Есть ли вложения и флаги у писем беседы `?1` вне папок `?2`.
+const LIVE_MARKS_SQL: &str = "SELECT COALESCE(MAX(has_attachments), 0), COALESCE(MAX(flag_status = 'Flagged'), 0)
+ FROM items WHERE conversation_pk = ?1 AND deleted = 0 AND folder_pk NOT IN (SELECT value FROM json_each(?2))";
+
+/// Папки, чьи письма беседы в папке `folder_pk` не показывают (п. 64): «Удалённые» со всеми
+/// вложенными. Сама папка — внутри «Удалённых», или их в ящике нет, — показывается всё. Ответ —
+/// JSON-массив номеров для `json_each`.
+pub(crate) fn hidden_folders(c: &Connection, account: AccountId, folder_pk: i64) -> rusqlite::Result<String> {
+    let root: Option<i64> = c.prepare_cached(TRASH_ROOT_SQL)?.query_row(params![account.0], |r| r.get(0)).optional()?;
+    let trash: Vec<i64> = match root {
+        Some(root) => c.prepare_cached(FOLDER_SUBTREE_SQL)?.query_map(params![account.0, root], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?,
+        None => Vec::new(),
+    };
+    if trash.contains(&folder_pk) {
+        return Ok("[]".into());
+    }
+    Ok(format!("[{}]", trash.iter().map(i64::to_string).collect::<Vec<_>>().join(",")))
+}
+
+/// Убирает из строк бесед то, что пришло из скрытых папок `hidden` (`hidden_folders`): число писем,
+/// скрепку и флаг. Область чтения этих писем не показывает, и строка не должна их обещать. Счётчики
+/// беседы в базе общие на все папки, поэтому поправка — запросом на строку страницы.
+pub(crate) fn drop_hidden(c: &Connection, hidden: &str, rows: &mut [ConversationRow]) -> rusqlite::Result<()> {
+    if hidden == "[]" {
+        return Ok(());
+    }
+    let mut trashed = c.prepare_cached(TRASHED_SQL)?;
+    let mut marks = c.prepare_cached(LIVE_MARKS_SQL)?;
+    for row in rows {
+        let n: i64 = trashed.query_row(params![row.conversation_pk, hidden], |r| r.get(0))?;
+        if n == 0 {
+            continue;
+        }
+        row.total_count -= n;
+        if row.has_attachments || row.has_flagged {
+            (row.has_attachments, row.has_flagged) = marks.query_row(params![row.conversation_pk, hidden], |r| Ok((r.get::<_, i64>(0)? != 0, r.get::<_, i64>(1)? != 0)))?;
+        }
+    }
+    Ok(())
+}
+
 /// Папки своих писем и их вид: письма в них считаются письмами владельца ящика.
 const OWN_FOLDERS_SQL: &str = "SELECT folder_pk, distinguished FROM folders WHERE account_id = ?1 AND distinguished IN ('sentitems', 'drafts', 'outbox')";
 
@@ -183,12 +230,15 @@ fn addressee_names<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<String> 
     to
 }
 
-/// Отправители писем беседы `?1` во всех папках, свежие первыми: имя, адрес в нижнем регистре, папка.
+/// Отправители писем беседы `?1` во всех папках, кроме скрытых `?3` (`hidden_folders`), свежие
+/// первыми: имя, адрес в нижнем регистре, папка.
 const PEOPLE_SQL: &str = "SELECT COALESCE(from_name, from_email, CASE WHEN is_draft = 1 THEN display_to END), lower(COALESCE(from_email, '')), folder_pk
- FROM items WHERE conversation_pk = ?1 AND deleted = 0 ORDER BY COALESCE(received_at, sent_at) DESC LIMIT ?2";
+ FROM items WHERE conversation_pk = ?1 AND deleted = 0 AND folder_pk NOT IN (SELECT value FROM json_each(?3))
+ ORDER BY COALESCE(received_at, sent_at) DESC LIMIT ?2";
 
 /// Дописывает строкам бесед участников (первая строка списка): имена отправителей писем беседы во
-/// всех папках, свежие первыми, без повторов; на беседу читается не больше `per_row` писем.
+/// всех папках, кроме скрытых `hidden` (`hidden_folders`), свежие первыми, без повторов; на беседу
+/// читается не больше `per_row` писем.
 ///
 /// В папке чужих писем владелец ящика в список не входит (п. 49): во «Входящих» ищут, от кого
 /// письмо, а после своего ответа первым вставало своё имя. Свой ответ там отмечен стрелкой. Своими
@@ -200,7 +250,7 @@ const PEOPLE_SQL: &str = "SELECT COALESCE(from_name, from_email, CASE WHEN is_dr
 /// письма — свои. Берутся строки «Кому» писем беседы в этой папке, свежие первыми, без повторов и
 /// без самого владельца; письмо только себе называет его. Если строки «Кому» у писем нет — те, кто
 /// писал в беседе, как во «Входящих». В «Черновиках» список прежний, с владельцем.
-pub(crate) fn fill_participants(c: &Connection, account: AccountId, folder_pk: i64, own: &[String], per_row: usize, rows: &mut [ConversationRow]) -> rusqlite::Result<()> {
+pub(crate) fn fill_participants(c: &Connection, account: AccountId, folder_pk: i64, hidden: &str, own: &[String], per_row: usize, rows: &mut [ConversationRow]) -> rusqlite::Result<()> {
     let own_folders: Vec<(i64, String)> = c.prepare_cached(OWN_FOLDERS_SQL)?.query_map(params![account.0], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
     let here = own_folders.iter().find(|(pk, _)| *pk == folder_pk).map(|(_, kind)| kind.as_str());
     let keep_owner = here == Some("drafts");
@@ -209,7 +259,7 @@ pub(crate) fn fill_participants(c: &Connection, account: AccountId, folder_pk: i
     let mut addressees = c.prepare_cached(ADDRESSEES_SQL)?;
     for row in rows {
         let senders: Vec<(String, String, i64)> = people
-            .query_map(params![row.conversation_pk, per_row as i64], |r| Ok((r.get::<_, Option<String>>(0)?.unwrap_or_default(), r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?
+            .query_map(params![row.conversation_pk, per_row as i64, hidden], |r| Ok((r.get::<_, Option<String>>(0)?.unwrap_or_default(), r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
         let is_own = |email: &str, folder: i64| own_folders.iter().any(|(pk, _)| *pk == folder) || (!email.is_empty() && own.iter().any(|a| a == email));
         let own_names: Vec<&str> = senders.iter().filter(|(_, email, folder)| is_own(email, *folder)).map(|(name, ..)| name.as_str()).collect();
@@ -292,8 +342,10 @@ impl Store {
                     })
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
+            let hidden = hidden_folders(c, account, folder_pk)?;
+            drop_hidden(c, &hidden, &mut rows)?;
             fill_previews(c, folder_pk, &mut rows)?;
-            fill_participants(c, account, folder_pk, own, 30, &mut rows)?;
+            fill_participants(c, account, folder_pk, &hidden, own, 30, &mut rows)?;
             Ok(rows)
         })
     }
@@ -328,7 +380,8 @@ impl Store {
     }
 
     /// Письма беседы во всех папках, новые первыми (как в OWA: свежий ответ сверху).
-    /// Запрос — `conversation_messages_sql`: по индексу беседы, а не перебором ящика.
+    /// Запрос — `conversation_messages_sql`: по индексу беседы, а не перебором ящика. Письма из
+    /// «Удалённых» — тоже: скрывает их область чтения (п. 64), она же может их показать.
     pub fn conversation_messages(&self, account: AccountId, conversation_pk: i64) -> Result<Vec<MessageHead>> {
         self.with_conn(|c| {
             let mut st = c.prepare_cached(&conversation_messages_sql())?;
@@ -743,6 +796,61 @@ mod tests {
                 .join("\n");
             assert!(plan.contains("items_conv_folder (conversation_pk=?)"), "беседа читается по своему индексу, а не перебором ящика: {plan}");
         }
+        // Запросы на каждую строку страницы списка: участники и поправка на «Удалённые» (п. 64).
+        for (sql, lookup) in [(PEOPLE_SQL, "items_conv_folder (conversation_pk=?"), (LIVE_MARKS_SQL, "items_conv_folder (conversation_pk=?"), (TRASHED_SQL, "SEARCH conversation_folders USING PRIMARY KEY (conversation_pk=?")] {
+            let plan = s
+                .with_conn(|c| {
+                    let mut st = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                    let args: Vec<rusqlite::types::Value> = (0..st.parameter_count()).map(|i| if i == 0 { 1.into() } else { "[2,3]".to_string().into() }).collect();
+                    let rows = st.query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>("detail"))?;
+                    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+                })
+                .unwrap()
+                .join("\n");
+            assert!(plan.contains(lookup), "строка списка считается по индексу беседы: {plan}");
+        }
+    }
+
+    /// Письма из «Удалённых» в строке беседы других папок не считаются (п. 64): ни числом, ни скрепкой,
+    /// ни флагом, ни отправителем. В самих «Удалённых» и вложенных в них папках строка прежняя.
+    #[test]
+    fn trashed_messages_do_not_count_in_other_folders() {
+        let s = tmp_store("trash-rows");
+        let acc = s.account("h", "u").unwrap();
+        let old = Folder { parent_id: Some(FolderId { id: "F-Удалённые".into(), change_key: None }), ..folder("Старый проект", None) };
+        s.upsert_folders(acc, &[folder("Входящие", Some("inbox")), folder("Удалённые", Some("deleteditems")), old]).unwrap();
+        let pk_of = |name: &str| s.list_folders(acc).unwrap().into_iter().find(|(_, f)| f.display_name == name).unwrap().0;
+        let (inbox, trash, nested) = (pk_of("Входящие"), pk_of("Удалённые"), pk_of("Старый проект"));
+        let mail = |id: &str, at: &str, from: &str| MessageMeta { from: Some(Participant { name: Some(from.into()), email: Some(format!("{id}@x.ru")), routing_type: None }), ..meta(id, at, "c1", None) };
+        let put = |folder_pk: i64, m: MessageMeta| s.apply_item_changes(acc, folder_pk, &[ItemChange::Create(m)]).unwrap();
+        put(inbox, mail("A", "2026-12-10T10:00:00Z", "Анна"));
+        put(inbox, mail("B", "2026-12-11T10:00:00Z", "Борис"));
+        put(trash, MessageMeta { has_attachments: true, ..mail("C", "2026-12-12T10:00:00Z", "Вера") });
+        put(nested, mail("D", "2026-12-13T10:00:00Z", "Глеб"));
+        let trashed = s.item_pk_by_server_id(acc, "C").unwrap().unwrap().0;
+        s.set_flag_local(&[trashed], true).unwrap();
+
+        let row = |folder_pk: i64| s.conversations_page(acc, folder_pk, None, 10).unwrap().remove(0);
+        let r = row(inbox);
+        assert_eq!((r.item_count, r.total_count, r.has_attachments, r.has_flagged), (2, 2, false, false));
+        assert_eq!(r.participants, vec!["Борис", "Анна"]);
+        let listed = s.list_conversations(acc, inbox, 10).unwrap().remove(0);
+        assert_eq!((listed.total_count, listed.participants), (2, vec!["Борис".to_string(), "Анна".into()]));
+        for folder_pk in [trash, nested] {
+            let r = row(folder_pk);
+            assert_eq!((r.item_count, r.total_count, r.has_attachments, r.has_flagged), (1, 4, true, true));
+            assert_eq!(r.participants, vec!["Глеб", "Вера", "Борис", "Анна"]);
+        }
+        // Скрепка и флаг живого письма остаются, даже когда такие же есть у удалённого.
+        put(inbox, MessageMeta { has_attachments: true, ..mail("E", "2026-12-09T10:00:00Z", "Анна") });
+        let live = s.item_pk_by_server_id(acc, "E").unwrap().unwrap().0;
+        s.set_flag_local(&[live], true).unwrap();
+        let r = row(inbox);
+        assert_eq!((r.total_count, r.has_attachments, r.has_flagged), (3, true, true));
+        // Область чтения получает все письма беседы и сама решает, какие показать.
+        assert_eq!(s.conversation_messages(acc, r.conversation_pk).unwrap().len(), 5);
+        // Найденное поиском письмо называет свою папку.
+        assert!(s.search(acc, "договор", 10).unwrap().iter().any(|h| h.item_pk == trashed && h.folder_pk == trash));
     }
 
     #[test]

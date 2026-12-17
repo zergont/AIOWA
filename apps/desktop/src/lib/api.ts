@@ -24,10 +24,11 @@ export interface Conversation {
   participants: string[];
   item_count: number;
   unread_count: number;
+  /** Писем беседы во всех папках; письма из «Удалённых» считаются только в самих «Удалённых» (п. 64). */
   total_count: number;
   last_received_ms: number | null;
   has_attachments: boolean;
-  /** В беседе есть письмо с флагом (в любой папке). */
+  /** В беседе есть письмо с флагом (в любой папке, кроме «Удалённых», — как и `total_count`). */
   has_flagged: boolean;
   /** Начало текста самого свежего письма беседы в этой папке (третья строка); нет у заглушки беседы, открытой из поиска. */
   preview?: string | null;
@@ -187,6 +188,7 @@ export interface SearchHit {
   from_name: string | null;
   from_email: string | null;
   received_ms: number | null;
+  folder_pk?: number;
   folder_name: string | null;
   snippet: string;
   attachment_name: string | null;
@@ -1192,7 +1194,7 @@ export const api = {
   /** Вложения письма для окна просмотра (вместе с картинками текста — их окно отбрасывает само). */
   itemAttachments: (itemPk: number) => invoke<Attachment[]>("item_attachments", { itemPk }),
   /** Открыть беседу отдельным окном (п. 32) или поднять уже открытое; title — заголовок окна до загрузки. */
-  messageWindow: (conversationPk: number, title: string | null) => invoke<void>("message_window", { conversationPk, title }),
+  messageWindow: (conversationPk: number, title: string | null, trash = false) => invoke<void>("message_window", { conversationPk, title, trash }),
   /**
    * Письмо в работе отдельным окном (п. 32): localId — локальный черновик, который окно поднимет
    * (перенос из композера), draftItemPk — черновик из «Черновиков». Окно с тем же письмом поднимается.

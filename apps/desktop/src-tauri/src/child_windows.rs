@@ -230,16 +230,18 @@ fn part_prefix(parent_pk: i64) -> String {
 }
 
 /// Открыть (или поднять уже открытое) окно беседы `conversation_pk` (п. 32): кнопка в области чтения
-/// и двойной щелчок по беседе.
+/// и двойной щелчок по беседе. `trash` — беседа открыта из «Удалённых»: окно показывает и её
+/// удалённые письма (п. 64).
 #[tauri::command]
-pub(crate) async fn message_window(conversation_pk: i64, title: Option<String>, app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
+pub(crate) async fn message_window(conversation_pk: i64, title: Option<String>, trash: Option<bool>, app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
     let prefix = format!("{}{conversation_pk}-", Kind::Message.prefix());
     if raise(&app, &prefix).is_some() {
         return Ok(());
     }
     let label = format!("{prefix}{}", NEXT.fetch_add(1, Ordering::Relaxed));
     let title = title.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| "Письмо".into());
-    open(&app, &state, Kind::Message, &label, &format!("view=message&conv={conversation_pk}"), &title)?;
+    let trash = if trash == Some(true) { "&trash=1" } else { "" };
+    open(&app, &state, Kind::Message, &label, &format!("view=message&conv={conversation_pk}{trash}"), &title)?;
     info!(conversation_pk, "окно беседы открыто");
     Ok(())
 }

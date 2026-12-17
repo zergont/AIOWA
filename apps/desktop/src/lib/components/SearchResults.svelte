@@ -23,9 +23,9 @@
     /** Что из ИИ доступно поиску; null — ещё не известно или ИИ не настроен. */
     ai: SearchAiStatus | null;
     selectedPk: number | null;
-    onopen: (conversationPk: number) => void;
+    onopen: (conversationPk: number, folderPk?: number) => void;
     /** Двойной щелчок по найденному письму: его беседа отдельным окном (п. 32). */
-    onopenwindow?: (conversationPk: number, subject: string | null) => void;
+    onopenwindow?: (conversationPk: number, subject: string | null, folderPk?: number) => void;
     onclear: () => void;
     /** Правка условия: заменить текст запроса с `start` по `end` на `text` (пусто — убрать) и искать заново. */
     onedit: (start: number, end: number, text: string) => void;
@@ -189,7 +189,7 @@
     {#if info?.relaxedNote && i === info.strict}
       <div class="relaxed caption">{info.strict ? `По условию найдено: ${info.strict}.` : "По условию ничего не найдено."} Ниже {info.relaxedNote}.</div>
     {/if}
-    <div class="row" class:selected={h.conversation_pk != null && h.conversation_pk === selectedPk} role="option" aria-selected={h.conversation_pk === selectedPk} tabindex="-1" onclick={() => h.conversation_pk != null && onopen(h.conversation_pk)} ondblclick={() => h.conversation_pk != null && onopenwindow?.(h.conversation_pk, h.subject)} onkeydown={(e) => e.key === "Enter" && h.conversation_pk != null && onopen(h.conversation_pk)}>
+    <div class="row" class:selected={h.conversation_pk != null && h.conversation_pk === selectedPk} role="option" aria-selected={h.conversation_pk === selectedPk} tabindex="-1" onclick={() => h.conversation_pk != null && onopen(h.conversation_pk, h.folder_pk)} ondblclick={() => h.conversation_pk != null && onopenwindow?.(h.conversation_pk, h.subject, h.folder_pk)} onkeydown={(e) => e.key === "Enter" && h.conversation_pk != null && onopen(h.conversation_pk, h.folder_pk)}>
       <div class="line1">
         <!-- Своё письмо называет адресатов, а не владельца ящика (п. 54). -->
         {#if h.to?.length}

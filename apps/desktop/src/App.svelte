@@ -3,7 +3,7 @@
   import { api, contextFromLocal, conversationKeyOf, conversationsText, draftAgent, draftAgentEdited, errorMessage, itemKindOf, messageNeedsFetch, messagesKey, newMailSender, onCalendarChanged, onCloseRequested, onComposeFinished, onFoldersChanged, onItemsChanged, onLocalDraftsChanged, onNewMail, onNotifyStatus, onReminder, onSyncProgress, onToastOpen, onWriteFailed, type AccountInfo, type ComposeContext, type ComposeKind, type ComposeRecipient, type ContactForm, type Conversation, type Folder, type ItemsChanged, type Message, type NewMail, type NotifyStatus, type ReminderDto, type SearchAiStatus, type SearchHit, type SearchInfo, type SearchRefineState, type SearchResult, type StageAction, type StagedDto, type SyncStatus, type ToastOpen, type WriteReport } from "./lib/api";
   import { onSyncLive, type SyncLive } from "./lib/api";
   import { BUILTIN_AGENT, onAgentSettingsChanged, type AgentMark } from "./lib/api";
-  import { ICON, failureText, findArchiveFolder, type DragPayload, type ItemAction } from "./lib/actions";
+  import { ICON, failureText, findArchiveFolder, trashFolderPks, type DragPayload, type ItemAction } from "./lib/actions";
   import { focusBack, type Anchor } from "./lib/popover";
   import { hint, keysOf, matchHotkey, preventBrowserKeys } from "./lib/hotkeys";
   import { printMessage } from "./lib/print";
@@ -206,6 +206,11 @@
   }
 
   const deletedFolderPk = $derived(folders.find((f) => f.distinguished === "deleteditems")?.folder_pk ?? null);
+  const trashPks = $derived(trashFolderPks(folders));
+  /** Открытый результат поиска лежит в «Удалённых». */
+  let hitInTrash = $state(false);
+  /** Беседа открыта из «Удалённых»: её удалённые письма видны; в остальных папках они скрыты (п. 64). */
+  const trashContext = $derived(searchHits !== null ? hitInTrash : selectedFolder != null && trashPks.has(selectedFolder.folder_pk));
   const sentFolderPk = $derived(folders.find((f) => f.distinguished === "sentitems")?.folder_pk ?? null);
   const draftsFolderPk = $derived(folders.find((f) => f.distinguished === "drafts")?.folder_pk ?? null);
   /** Папка архива: служебная archive или «Архив» верхнего уровня; null — предложим создать при первом «В архив». */
@@ -335,9 +340,9 @@
   // --- отдельные окна (п. 32) --------------------------------------------------------------
 
   /** Беседа отдельным окном: кнопка в шапке области чтения, двойной щелчок в списке и в поиске. */
-  async function openMessageWindow(conversationPk: number, title: string | null) {
+  async function openMessageWindow(conversationPk: number, title: string | null, trash: boolean) {
     try {
-      await api.messageWindow(conversationPk, title);
+      await api.messageWindow(conversationPk, title, trash);
     } catch (e) {
       error = errorMessage(e);
     }
@@ -365,7 +370,7 @@
     const c = selected;
     if (!c) return;
     const folder = selectedFolder;
-    if (folder?.distinguished !== "drafts") return openMessageWindow(c.conversation_pk, c.topic ?? messages[0]?.subject ?? null);
+    if (folder?.distinguished !== "drafts") return openMessageWindow(c.conversation_pk, c.topic ?? messages[0]?.subject ?? null, trashContext);
     try {
       const pks = await api.conversationItemPks(c.conversation_pk, folder.folder_pk);
       if (!pks.length) {
@@ -381,7 +386,7 @@
 
   /** Двойной щелчок по беседе: в «Черновиках» — окно её черновика, иначе — окно беседы. */
   async function openConversationWindow(c: Conversation, drafts: boolean) {
-    if (!drafts) return openMessageWindow(c.conversation_pk, c.topic);
+    if (!drafts) return openMessageWindow(c.conversation_pk, c.topic, trashContext);
     if (!selectedFolder) return;
     try {
       const pks = await api.conversationItemPks(c.conversation_pk, selectedFolder.folder_pk);
@@ -685,6 +690,14 @@
     } finally {
       if (req === conversationRequest) loadingMessages = false;
     }
+  }
+
+  const inTrash = (folderPk: number | undefined) => folderPk != null && trashPks.has(folderPk);
+
+  /** Результат поиска: найденное в «Удалённых» открывается вместе с удалёнными письмами беседы (п. 64). */
+  function openHit(pk: number, folderPk?: number) {
+    hitInTrash = inTrash(folderPk);
+    return openConversationByPk(pk);
   }
 
   async function openConversationByPk(pk: number) {
@@ -1039,7 +1052,13 @@
     const action = stageActionOf(a);
     if (!action) return runWrite([itemPk], a);
     const restore: Restore = { folderPk: selectedFolder?.folder_pk ?? null, pks: selected ? [selected.conversation_pk] : [], focusPk: selected?.conversation_pk ?? null };
-    return stageWrite([itemPk], a, action, "письмо", restore);
+    try {
+      await stageWrite([itemPk], a, action, "письмо", restore);
+    } catch (e) {
+      // Карточка удаляемого письма уже скрыта (п. 64) и свою ошибку не покажет — её показывает окно.
+      if (a.kind === "delete") error = errorMessage(e);
+      throw e;
+    }
   }
 
   /**
@@ -2322,7 +2341,7 @@
 
   <section class="list" class:off={section !== "mail"} aria-label="Список бесед">
     {#if searchHits !== null}
-      <SearchResults hits={searchHits} {searching} {query} info={searchInfo} scope={searchScope} onscopeclear={searchEverywhere} refine={searchRefine} ai={searchAi} onopen={openConversationByPk} onopenwindow={(pk, subject) => void openMessageWindow(pk, subject)} onclear={clearSearch} onedit={editSearchQuery} onoperators={searchByOperators} onrefineclose={() => (searchRefine = null)} selectedPk={selected?.conversation_pk ?? null} />
+      <SearchResults hits={searchHits} {searching} {query} info={searchInfo} scope={searchScope} onscopeclear={searchEverywhere} refine={searchRefine} ai={searchAi} onopen={openHit} onopenwindow={(pk, subject, folderPk) => void openMessageWindow(pk, subject, inTrash(folderPk))} onclear={clearSearch} onedit={editSearchQuery} onoperators={searchByOperators} onrefineclose={() => (searchRefine = null)} selectedPk={selected?.conversation_pk ?? null} />
     {:else}
       <ConversationList folder={selectedFolder} {conversations} {selected} {selectedPks} loading={loadingList} {hasMore} onselect={openConversation} onselection={onMultiSelection} onmore={loadMore} {folders} archiveFolderPk={archiveFolder?.folder_pk ?? null} onaction={onListAction} oncompose={composeFromConversation} onopendraft={openDraftFromConversation} onopenwindow={(c, drafts) => void openConversationWindow(c, drafts)} />
     {/if}
@@ -2331,7 +2350,7 @@
   <div class="splitter" class:off={section !== "mail"} role="separator" aria-orientation="vertical" aria-label="Ширина списка" onpointerdown={startDrag}></div>
 
   <section class="reader" class:off={section !== "mail"} aria-label="Чтение" bind:this={readerEl}>
-    <ReadingPane conversation={multiCount ? null : selected} messages={multiCount ? [] : messages} loading={loadingMessages} onfetch={fetchMessage} {folders} {deletedFolderPk} archiveFolderPk={archiveFolder?.folder_pk ?? null} {draftsFolderPk} {multiCount} onaction={onMessageAction} oncompose={composeFromMessage} onopendraft={(itemPk) => openDraft(itemPk, selected?.conversation_pk ?? null)} onfindsent={findSentOfSelected} draftOpening={composeLoading === "draft"} composer={compose ? composerSnippet : undefined} {composerAlone} bind:topExpandedPk onmeeting={() => void rereadConversation()} onpopout={selected && !compose ? () => void popOutSelected() : undefined} popoutTitle={selectedFolder?.distinguished === "drafts" ? "Редактировать в отдельном окне" : undefined} />
+    <ReadingPane conversation={multiCount ? null : selected} messages={multiCount ? [] : messages} showTrash={trashContext} loading={loadingMessages} onfetch={fetchMessage} {folders} {deletedFolderPk} archiveFolderPk={archiveFolder?.folder_pk ?? null} {draftsFolderPk} {multiCount} onaction={onMessageAction} oncompose={composeFromMessage} onopendraft={(itemPk) => openDraft(itemPk, selected?.conversation_pk ?? null)} onfindsent={findSentOfSelected} draftOpening={composeLoading === "draft"} composer={compose ? composerSnippet : undefined} {composerAlone} bind:topExpandedPk onmeeting={() => void rereadConversation()} onpopout={selected && !compose ? () => void popOutSelected() : undefined} popoutTitle={selectedFolder?.distinguished === "drafts" ? "Редактировать в отдельном окне" : undefined} />
   </section>
 
   {#if calendarMounted}
