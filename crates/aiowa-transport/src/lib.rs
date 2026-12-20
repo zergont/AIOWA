@@ -16,6 +16,8 @@ use std::time::Duration;
 pub use async_trait::async_trait;
 
 mod load;
+mod image;
+pub use image::{image_kind, image_size};
 pub use load::LoadMeter;
 
 /// Ошибка транспорта. Предикаты подсказывают движку синхронизации, что делать.
@@ -223,6 +225,40 @@ pub struct ResolvedPerson {
     /// Байты картинки (обычно JPEG), если у записи есть фото.
     pub photo: Option<Vec<u8>>,
 }
+
+/// Адресный список сервера — то, что браузерная OWA показывает в разделе «Люди» под «Каталогом»:
+/// глобальный список адресов, «Все пользователи», списки подразделений.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddressList {
+    /// Идентификатор списка на сервере.
+    pub id: String,
+    pub name: String,
+    /// Группа сортировки сервера (`SortGroupPriority`): у общих списков свои числа
+    /// (`AddressList::ALL_USERS`, `AddressList::GLOBAL`), у остальных — одно на всех.
+    pub priority: i64,
+}
+
+impl AddressList {
+    /// Группа сортировки глобального списка адресов.
+    pub const GLOBAL: i64 = 1000;
+    /// Группа сортировки списка «Все пользователи».
+    pub const ALL_USERS: i64 = 1002;
+}
+
+/// Страница адресного списка (`MailTransport::address_list_page`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PeoplePage {
+    /// Разобранные записи страницы в порядке сервера.
+    pub people: Vec<DirectoryPerson>,
+    /// Сколько записей было в ответе, вместе с неразобранными: на столько сдвигается смещение.
+    pub entries: usize,
+    /// Сколько записей в списке всего, если сервер назвал.
+    pub total: Option<usize>,
+}
+
+/// Стороны квадрата, в которых сервер отдаёт фото человека (`MailTransport::user_photo`), от
+/// большей к меньшей.
+pub const PHOTO_SIDES: [u32; 9] = [648, 504, 432, 360, 240, 120, 96, 64, 48];
 
 /// Содержимое вложения, скачанное с сервера.
 #[derive(Clone, PartialEq, Eq)]
@@ -592,6 +628,28 @@ pub trait MailTransport: Send + Sync {
     /// Внимание: Exchange 2019 через OWA JSON отвечает на форму EWS HTTP 500 (`Protocol`,
     /// docs/protocol-owa-json.md § 5l) — вызывающий показывает ошибку.
     async fn expand_dl(&self, email: &str) -> Result<Vec<DirectoryPerson>>;
+
+    /// Адресные списки сервера (`GetPeopleFilters`), в порядке сервера; папки личных контактов из
+    /// того же ответа сюда не попадают. По умолчанию — транспорт этого не умеет.
+    async fn address_lists(&self) -> Result<Vec<AddressList>> {
+        Err(TransportError::Protocol { op: "GetPeopleFilters".into(), status: 0, raw: "транспорт не отдаёт адресные списки".into() })
+    }
+
+    /// Страница адресного списка `list_id` (`FindPeople` без строки поиска): до `max` записей со
+    /// смещения `offset`, по имени. У записей есть то же, что у `find_people`: имя, адрес, вид,
+    /// должность, офис, телефоны; отдела нет. Пустая страница — список кончился.
+    async fn address_list_page(&self, list_id: &str, offset: usize, max: usize) -> Result<PeoplePage> {
+        let _ = (list_id, offset, max);
+        Err(TransportError::Protocol { op: "FindPeople".into(), status: 0, raw: "транспорт не листает адресные списки".into() })
+    }
+
+    /// Фото человека по адресу в квадрате со стороной `side` пикселей (одна из `PHOTO_SIDES`):
+    /// байты картинки, как их отдал сервер, или `None` — фото у человека нет. Сервер отдаёт фото
+    /// не крупнее того, что в него загрузили: настоящий размер — в самой картинке.
+    async fn user_photo(&self, email: &str, side: u32) -> Result<Option<Vec<u8>>> {
+        let _ = (email, side);
+        Err(TransportError::Protocol { op: "GetUserPhoto".into(), status: 0, raw: "транспорт не отдаёт фото".into() })
+    }
 
     /// Подписаться на уведомления (`SubscribeToNotification`). Результат той же длины и порядка,
     /// что `subs`; отказ по одной подписке — `created: false` с текстом, `Err` — отказ вызова.

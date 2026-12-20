@@ -352,6 +352,31 @@ enum Cmd {
         #[arg(long, default_value_t = 10)]
         limit: usize,
     },
+    /// Раздел «Организация»: люди адресного списка сервера и их фото (только чтение с сервера).
+    /// С --probe — проба форм запросов: перечень списков, листание, размеры фото. С --pull —
+    /// загрузка людей и фото в базу org.db рядом с --db, шагами с паузами, как это делает окно.
+    /// Печатаются только счётчики, длины, коды и размеры картинок
+    Org {
+        /// Проба форм запросов на сервере, в базу ничего не пишется
+        #[arg(long)]
+        probe: bool,
+        /// Проба: у скольких человек с фото проверить все размеры
+        #[arg(long, default_value_t = 3)]
+        probe_photos: usize,
+        /// Проба: спросить у сервера число записей в каждом адресном списке
+        #[arg(long)]
+        probe_counts: bool,
+        /// Загрузить людей выбранного списка и их фото в org.db рядом с --db
+        #[arg(long)]
+        pull: bool,
+        /// Загрузка: не больше стольких шагов за запуск (шаг — страница людей или порция фото)
+        #[arg(long, default_value_t = 200)]
+        pull_steps: usize,
+        /// Загрузка: взять список с этой группой сортировки (1002 — все пользователи, 1000 —
+        /// глобальный список адресов); без ключа — выбранный раньше или список по умолчанию
+        #[arg(long)]
+        pull_group: Option<i64>,
+    },
     /// Справочник организации (только чтение): FindPeople по запросу, с --resolve ещё ResolveNames,
     /// с --expand — ExpandDL. Печатает только счётчики, ключи полей, коды и длительности, без
     /// значений; найденное пишется в кэш справочника локальной базы
@@ -3517,6 +3542,281 @@ async fn directory_probe_photo(t: &OwaTransport, store: &Store, account: Account
     Ok(())
 }
 
+/// Проба раздела «Организация» (`aiowa org --probe`): перечень адресных списков, листание списка
+/// страницами, свойства записи и лестница размеров фото. Только чтение; в вывод идут счётчики,
+/// длины, коды и размеры картинок — без имён, адресов и названий списков.
+/// `aiowa org --pull`: загрузка людей организации и их фото шагами с паузами — тем же кодом, что
+/// у фоновой очереди окна (`aiowa_sync::org`). База `org.db` и папка `org` — рядом с `--db`.
+/// Печатаются только счётчики и размеры.
+async fn org_pull(t: Arc<OwaTransport>, db_path: &std::path::Path, max_steps: usize, group: Option<i64>) -> Result<()> {
+    use aiowa_store::OrgStore;
+    use aiowa_sync::org::{choose_list, pause_after, OrgStep, OrgSync};
+    use std::collections::BTreeMap;
+
+    let store = Arc::new(OrgStore::open(OrgStore::path_beside(db_path))?);
+    let sync = OrgSync::new(t, store.clone());
+    let pick = |store: &OrgStore| -> Result<()> {
+        let Some(group) = group else { return Ok(()) };
+        match store.lists()?.into_iter().find(|l| l.priority == group) {
+            Some(l) => {
+                choose_list(store, &l.id).map_err(|e| anyhow!("{e}"))?;
+            }
+            None => println!("Списка с группой сортировки {group} нет: остаётся выбранный"),
+        }
+        Ok(())
+    };
+    pick(&store)?;
+    let started = std::time::Instant::now();
+    let (mut steps, mut paused) = (0usize, std::time::Duration::ZERO);
+    loop {
+        if steps >= max_steps {
+            println!("Остановка: {max_steps} шагов за запуск, продолжение — следующим запуском");
+            break;
+        }
+        let step_started = std::time::Instant::now();
+        let step = sync.step(jiff::Timestamp::now().as_millisecond()).await.map_err(|e| anyhow!("шаг {}: {e}", steps + 1))?;
+        let worked = step_started.elapsed();
+        steps += 1;
+        match &step {
+            OrgStep::Lists { lists } => {
+                println!("Шаг {steps}: адресных списков {lists} за {} мс", worked.as_millis());
+                pick(&store)?;
+            }
+            OrgStep::People { taken, loaded, total, finished, left } => println!("Шаг {steps}: страница списка — записей {taken}, в базе {loaded}, всего по словам сервера {total:?}, конец прохода {finished}, выбыло {left}; {} мс", worked.as_millis()),
+            OrgStep::Photos { asked, stored, absent, failed } => println!("Шаг {steps}: фото — спрошено {asked}, записано {stored}, нет фото {absent}, без ответа {failed}; {} мс", worked.as_millis()),
+            OrgStep::Totals { asked } => println!("Шаг {steps}: число записей спрошено у {asked} списков; {} мс", worked.as_millis()),
+            OrgStep::Catalog { people, with_photo } => println!("Шаг {steps}: каталог записан — людей {people}, с фото {with_photo}"),
+            OrgStep::Idle => {
+                println!("Шаг {steps}: делать нечего");
+                break;
+            }
+        }
+        if step.used_server() {
+            let pause = pause_after(worked).max(sync.load_pause());
+            paused += pause;
+            tokio::time::sleep(pause).await;
+        }
+    }
+    println!("Итого шагов {steps} за {} с, из них пауз {} с", started.elapsed().as_secs(), paused.as_secs());
+
+    let Some(list) = sync.current_list().map_err(|e| anyhow!("{e}"))? else {
+        println!("Список не выбран");
+        return Ok(());
+    };
+    let totals: Vec<String> = store.lists()?.iter().map(|l| format!("{}: {}", l.priority, l.total.map(|t| t.to_string()).unwrap_or_else(|| "?".into()))).collect();
+    println!("Записей по спискам (группа: число): {}", totals.join(", "));
+    let counts = store.counts(&list.id)?;
+    println!("Список: группа {}, имя {} зн.; людей {}, с фото {}, без фото {}, фото не спрошено {}", list.priority, list.name.chars().count(), counts.people, counts.with_photo, counts.no_photo, counts.pending);
+    let people = store.people(&list.id, "", false, 0, 1_000_000)?;
+    let filled = |f: fn(&aiowa_store::OrgPerson) -> bool| people.iter().filter(|p| f(p)).count();
+    println!(
+        "Поля: имя {}, должность {}, отдел {}, компания {}, офис {}, рабочий тел. {}, мобильный {}; уменьшенных копий {}",
+        filled(|p| p.name.is_some()),
+        filled(|p| p.title.is_some()),
+        filled(|p| p.department.is_some()),
+        filled(|p| p.company.is_some()),
+        filled(|p| p.office.is_some()),
+        filled(|p| p.business_phone.is_some()),
+        filled(|p| p.mobile_phone.is_some()),
+        filled(|p| p.has_thumb),
+    );
+    let mut sizes: BTreeMap<(i64, i64), (usize, i64)> = BTreeMap::new();
+    for p in people.iter().filter(|p| p.photo == aiowa_store::PhotoState::Present) {
+        let e = sizes.entry((p.photo_width.unwrap_or(0), p.photo_height.unwrap_or(0))).or_default();
+        e.0 += 1;
+        e.1 += p.photo_bytes.unwrap_or(0);
+    }
+    let sizes: Vec<String> = sizes.iter().rev().map(|((w, h), (n, bytes))| format!("{w}×{h} — {n} шт., {} КБ", bytes / 1024)).collect();
+    println!("Размеры фото: {}", if sizes.is_empty() { "нет".into() } else { sizes.join("; ") });
+    let files = std::fs::read_dir(store.photos_dir()).map(|d| d.count()).unwrap_or(0);
+    let catalog = std::fs::metadata(store.catalog_path()).map(|m| m.len()).ok();
+    println!("Файлов фото в папке {files}; catalog.json: {}", catalog.map(|n| format!("{n} байт")).unwrap_or_else(|| "нет".into()));
+    Ok(())
+}
+
+async fn org_probe(t: &OwaTransport, photo_people: usize, count_lists: bool) -> Result<()> {
+    use aiowa_transport::AddressList;
+    use aiowa_transport_owa::protocol;
+    use std::collections::{BTreeMap, BTreeSet};
+    let pause = || tokio::time::sleep(std::time::Duration::from_millis(250));
+
+    let started = std::time::Instant::now();
+    let v = match t.people_filters_value().await {
+        Ok(v) => v,
+        Err(e) => {
+            println!("GetPeopleFilters: отказ {} за {} мс", transport_error_code(&e), started.elapsed().as_millis());
+            return Ok(());
+        }
+    };
+    let filters = v.as_array().cloned().unwrap_or_default();
+    let mut types: BTreeMap<String, usize> = BTreeMap::new();
+    for f in &filters {
+        *types.entry(f.pointer("/FolderId/__type").and_then(serde_json::Value::as_str).unwrap_or("?").to_string()).or_default() += 1;
+    }
+    println!("GetPeopleFilters: {} мс, массив {}, фильтров {}, виды {types:?}", started.elapsed().as_millis(), v.is_array(), filters.len());
+    if !v.is_array() {
+        println!("  форма ответа: {}", protocol::json_shape(&v, 3));
+    }
+    let lists = protocol::parse_people_filters(&v);
+    let mut by_priority: BTreeMap<i64, usize> = BTreeMap::new();
+    for l in &lists {
+        *by_priority.entry(l.priority).or_default() += 1;
+    }
+    let counts: Vec<i64> = filters.iter().filter_map(|f| f.get("TotalCount").and_then(serde_json::Value::as_i64)).collect();
+    println!("  адресных списков {}, по группам сортировки {by_priority:?}, TotalCount больше нуля у {}", lists.len(), counts.iter().filter(|n| **n > 0).count());
+    let Some(list) = lists.iter().find(|l| l.priority == AddressList::ALL_USERS).or_else(|| lists.iter().find(|l| l.priority == AddressList::GLOBAL)).or(lists.first()) else {
+        println!("Адресных списков нет: листать нечего");
+        return Ok(());
+    };
+    println!("Список для пробы: группа {}, имя {} зн., идентификатор {} зн.", list.priority, list.name.chars().count(), list.id.len());
+
+    // Листание: страницы, сортировка, предел размера страницы.
+    let emails = |v: &serde_json::Value| -> Vec<String> { protocol::find_people_array(v).map(|a| a.iter().filter_map(protocol::parse_persona).filter_map(|p| p.email_key()).collect()).unwrap_or_default() };
+    type Page<'a> = (&'a str, usize, usize, &'a [&'a str], bool);
+    let more: &[&str] = &["persona:Title", "persona:OfficeLocations", "persona:BusinessPhoneNumbers", "persona:MobilePhones", "persona:Departments", "persona:CompanyNames"];
+    let pages: Vec<Page> = vec![
+        ("смещение 0, по 100", 0, 100, protocol::PERSONA_EXTRA_FIELDS, false),
+        ("смещение 100, по 100", 100, 100, protocol::PERSONA_EXTRA_FIELDS, false),
+        ("с сортировкой по имени, смещение 0, по 100", 0, 100, protocol::PERSONA_EXTRA_FIELDS, true),
+        ("форма Default, смещение 0, по 100", 0, 100, &[], false),
+        ("с отделом и компанией, смещение 0, по 100", 0, 100, more, false),
+        ("смещение 0, по 500", 0, 500, protocol::PERSONA_EXTRA_FIELDS, false),
+        ("смещение за концом списка, по 100", 100_000, 100, protocol::PERSONA_EXTRA_FIELDS, false),
+    ];
+    let mut first: Vec<DirectoryPerson> = Vec::new();
+    let mut first_emails: Vec<String> = Vec::new();
+    let mut base_keys: BTreeSet<String> = BTreeSet::new();
+    let mut list_total: Option<usize> = None;
+    for (i, (label, offset, max, fields, sorted)) in pages.into_iter().enumerate() {
+        pause().await;
+        let started = std::time::Instant::now();
+        let v = match t.address_list_value(&list.id, offset, max, fields, sorted).await {
+            Ok(v) => v,
+            Err(e) => {
+                println!("FindPeople ({label}): отказ {} за {} мс", transport_error_code(&e), started.elapsed().as_millis());
+                continue;
+            }
+        };
+        let ms = started.elapsed().as_millis();
+        if let Some((code, _)) = protocol::body_error(&v) {
+            println!("FindPeople ({label}): отказ в ответе {code} за {ms} мс");
+            continue;
+        }
+        let arr = protocol::find_people_array(&v).cloned().unwrap_or_default();
+        let people: Vec<DirectoryPerson> = arr.iter().filter_map(protocol::parse_persona).collect();
+        let got = emails(&v);
+        let body = v.get("Body").cloned().unwrap_or_default();
+        println!(
+            "FindPeople ({label}): {ms} мс, записей в ответе {}, всего в списке {:?}, первая строка {:?}, {}",
+            arr.len(),
+            body.get("TotalNumberOfPeopleInView").and_then(serde_json::Value::as_i64),
+            body.get("FirstLoadedRowIndex").and_then(serde_json::Value::as_i64),
+            describe_people(&people)
+        );
+        match i {
+            0 => {
+                base_keys = protocol::key_union(&arr).into_iter().map(|(k, _)| k).collect();
+                println!("  ключи записи: {}", base_keys.iter().cloned().collect::<Vec<_>>().join(", "));
+                // Порядок сервера: по имени ли он (сравнение строк в нижнем регистре).
+                let names: Vec<String> = people.iter().filter_map(|p| p.display_name.as_deref()).map(str::to_lowercase).collect();
+                println!("  имена идут по возрастанию: {} пар из {}", names.windows(2).filter(|w| w[0] <= w[1]).count(), names.len().saturating_sub(1));
+                list_total = protocol::people_total(&v);
+                first = people;
+                first_emails = got;
+            }
+            1 => println!("  совпало адресов с первой страницей: {} из {}", got.iter().filter(|e| first_emails.contains(e)).count(), got.len()),
+            2 => println!("  порядок как без сортировки: {} первых адресов из {}", got.iter().zip(&first_emails).take_while(|(a, b)| a == b).count(), got.len().min(first_emails.len())),
+            3 => println!("  адреса те же, что с дополнительными свойствами: {} из {}", got.iter().zip(&first_emails).take_while(|(a, b)| a == b).count(), first_emails.len()),
+            4 => {
+                let added: Vec<String> = protocol::key_union(&arr)
+                    .into_iter()
+                    .filter(|(k, _)| !base_keys.contains(k))
+                    .map(|(k, n)| format!("{k}×{n} (непусто {})", arr.iter().filter(|p| p.get(&k).is_some_and(|x| !x.is_null() && x != "" && x.as_array().is_none_or(|a| !a.is_empty()))).count()))
+                    .collect();
+                println!("  новые ключи: [{}]", added.join(", "));
+            }
+            5 => println!("  первые адреса те же, что у страницы по 100: {} из {}", got.iter().zip(&first_emails).take_while(|(a, b)| a == b).count(), first_emails.len()),
+            _ => {}
+        }
+    }
+    println!("Всего в списке по словам сервера: {list_total:?}");
+
+    // Сколько людей в каждом списке: по одной записи со списка.
+    if count_lists {
+        let mut totals: Vec<(i64, usize)> = Vec::new();
+        let mut unknown = 0;
+        for l in &lists {
+            pause().await;
+            match t.address_list_value(&l.id, 0, 1, &[], false).await {
+                Ok(v) => match protocol::people_total(&v) {
+                    Some(n) => totals.push((l.priority, n)),
+                    None => unknown += 1,
+                },
+                Err(e) => {
+                    println!("  список группы {}: отказ {}", l.priority, transport_error_code(&e));
+                    unknown += 1;
+                }
+            }
+        }
+        totals.sort_unstable();
+        println!("Записей по спискам (группа, число): {totals:?}; число не названо у {unknown}");
+    }
+
+    // Фото: кто из первой страницы с фото и какой размер сервер отдаёт на самом деле.
+    let candidates: Vec<String> = first.iter().filter(|p| p.kind == PersonKind::Mailbox).filter_map(|p| p.email_key()).take(40).collect();
+    let big = protocol::photo_size(aiowa_transport::PHOTO_SIDES[0]);
+    let mut with_photo: Vec<String> = Vec::new();
+    let mut without: Option<String> = None;
+    let (mut asked, mut statuses): (usize, BTreeMap<u16, usize>) = (0, BTreeMap::new());
+    for e in &candidates {
+        if with_photo.len() >= photo_people {
+            break;
+        }
+        pause().await;
+        asked += 1;
+        match t.service_get_probe("GetUserPhoto", &[("email", e.as_str()), ("size", big.as_str())], 4 * 1024 * 1024).await {
+            Ok(r) => {
+                *statuses.entry(r.status).or_default() += 1;
+                if protocol::image_kind(&r.bytes).is_some_and(|k| k != "gif") {
+                    with_photo.push(e.clone());
+                } else if without.is_none() {
+                    without = Some(e.clone());
+                }
+            }
+            Err(err) => println!("GET фото {big}: отказ {}", transport_error_code(&err)),
+        }
+    }
+    println!("Фото {big}: спрошено {asked} человек, ответы по кодам {statuses:?}, с фото {}", with_photo.len());
+    for (n, e) in with_photo.iter().enumerate() {
+        let mut line: Vec<String> = Vec::new();
+        for side in aiowa_transport::PHOTO_SIDES {
+            pause().await;
+            let size = protocol::photo_size(side);
+            line.push(match t.service_get_probe("GetUserPhoto", &[("email", e.as_str()), ("size", size.as_str())], 4 * 1024 * 1024).await {
+                Ok(r) => match protocol::image_size(&r.bytes) {
+                    Some((w, h)) => format!("{side} → {w}×{h}, {} байт, {}", r.bytes.len(), protocol::image_kind(&r.bytes).unwrap_or("?")),
+                    None => format!("{side} → код {}, {} байт", r.status, r.bytes.len()),
+                },
+                Err(err) => format!("{side} → отказ {}", transport_error_code(&err)),
+            });
+        }
+        println!("  человек {}: {}", n + 1, line.join("; "));
+    }
+    if let Some(e) = without {
+        let mut line: Vec<String> = Vec::new();
+        for side in [96u32, 48] {
+            pause().await;
+            let size = protocol::photo_size(side);
+            line.push(match t.service_get_probe("GetUserPhoto", &[("email", e.as_str()), ("size", size.as_str())], 4 * 1024 * 1024).await {
+                Ok(r) => format!("{side} → код {}, {} байт, {}", r.status, r.bytes.len(), protocol::image_kind(&r.bytes).unwrap_or("не картинка")),
+                Err(err) => format!("{side} → отказ {}", transport_error_code(&err)),
+            });
+        }
+        println!("  человек без фото в {big}: {}", line.join("; "));
+    }
+    Ok(())
+}
+
 /// Один `FindPeople` с `AdditionalProperties` `fields`: принят ли, какие ключи добавились к
 /// базовым `base_keys` и их форма (без значений).
 async fn probe_persona_fields(t: &OwaTransport, query: &str, base_keys: &std::collections::BTreeSet<String>, fields: &[&str], label: &str) -> bool {
@@ -4356,6 +4656,21 @@ async fn real_main() -> Result<()> {
             for r in rows {
                 println!("{:>6}  {}  {}", r.weight, pad(r.name.as_deref().unwrap_or(""), 30), r.email);
             }
+        }
+        Cmd::Org { probe, probe_photos, probe_counts, pull, pull_steps, pull_group } => {
+            if !*probe && !*pull {
+                bail!("укажите --probe или --pull");
+            }
+            let t = Arc::new(connect(&cli).await?);
+            let mut result = Ok(());
+            if *probe {
+                result = org_probe(&t, *probe_photos, *probe_counts).await;
+            }
+            if result.is_ok() && *pull {
+                result = org_pull(t.clone(), &db_path, *pull_steps, *pull_group).await;
+            }
+            t.logoff().await.ok();
+            result?;
         }
         Cmd::Directory { query, resolve, expand, prefix3, max, probe_shapes, probe_photo, dl_candidates, dl_query } => {
             let store = Store::open(&db_path)?;

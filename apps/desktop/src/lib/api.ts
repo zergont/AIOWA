@@ -675,6 +675,68 @@ export interface DirectoryPerson {
   notes?: string | null;
 }
 
+// --- Организация: люди адресного списка сервера с фото (org.rs) -----------------------------------
+// Фоновая очередь сама загружает список людей и их фото в базу раздела; окно читает только её.
+
+/** Адресный список сервера: из них пользователь выбирает, кого считать организацией. */
+export interface OrgList {
+  id: string;
+  name: string;
+  /** Группа сортировки сервера: 1000 — глобальный список, 1002 — все пользователи, 1010 — прочие. */
+  group: number;
+  /** Сколько записей в списке по словам сервера; null — ещё не спрошено или сервер не назвал. */
+  total: number | null;
+  /** Сколько человек списка загружено. */
+  loaded: number;
+}
+
+export interface OrgStatus {
+  /** Фоновая загрузка включена. */
+  enabled: boolean;
+  lists: OrgList[];
+  /** Выбранный список. */
+  list_id: string | null;
+  people: number;
+  with_photo: number;
+  no_photo: number;
+  /** У скольких фото ещё не спрашивали. */
+  pending: number;
+  /** Сколько записей в выбранном списке по словам сервера. */
+  total: number | null;
+  /** Список людей ещё загружается. */
+  listing: boolean;
+  listed_at: number | null;
+  /** Чем занята очередь. */
+  activity: "starting" | "waiting" | "working" | "idle" | "resting" | "failed" | "off";
+  /** До какого времени очередь молчит после отказа сервера по нагрузке. */
+  rest_until_ms: number | null;
+  /** Когда записан catalog.json. */
+  catalog_at: number | null;
+}
+
+export interface OrgPerson {
+  email: string;
+  name: string | null;
+  kind: DirectoryKind;
+  title: string | null;
+  department: string | null;
+  company: string | null;
+  office: string | null;
+  business_phone: string | null;
+  mobile_phone: string | null;
+  /** present — фото есть, absent — у человека фото нет, unknown — ещё не спрашивали. */
+  photo: "present" | "absent" | "unknown";
+  photo_width: number | null;
+  photo_height: number | null;
+  has_thumb: boolean;
+}
+
+export interface OrgPeople {
+  /** Сколько человек списка подходит под запрос. */
+  total: number;
+  people: OrgPerson[];
+}
+
 /** Человек по ссылке из записи справочника: переход к его карточке. */
 export interface PersonRef {
   name?: string | null;
@@ -1307,6 +1369,20 @@ export const api = {
   contactPhoto: (email: string) => invoke<string | null>("contact_photo", { email }),
   /** Участники списка рассылки (ExpandDL на сервере). */
   directoryExpand: (email: string) => invoke<DirectoryPerson[]>("directory_expand", { email }),
+  /** «Организация»: списки, выбранный список, счётчики и занятие фоновой очереди (без сети). */
+  orgStatus: () => invoke<OrgStatus>("org_status"),
+  /** «Организация»: люди выбранного списка по имени; `query` — слова поиска, `withPhoto` — только с фото. */
+  orgPeople: (query = "", withPhoto = false) => invoke<OrgPeople>("org_people", { query, withPhoto }),
+  /** «Организация»: уменьшенные фото по адресам (до 300 за вызов): адрес в нижнем регистре → data:-адрес. */
+  orgThumbs: (emails: string[]) => invoke<Record<string, string>>("org_thumbs", { emails }),
+  /** «Организация»: фото человека в полном размере; null — фото нет или оно ещё не загружено. */
+  orgPhoto: (email: string) => invoke<string | null>("org_photo", { email }),
+  /** «Организация»: включить или выключить фоновую загрузку. */
+  orgSetEnabled: (enabled: boolean) => invoke<void>("org_set_enabled", { enabled }),
+  /** «Организация»: выбрать адресный список. */
+  orgSetList: (listId: string) => invoke<void>("org_set_list", { listId }),
+  /** «Организация»: открыть в Проводнике папку с фото и catalog.json. */
+  orgOpenFolder: () => invoke<void>("org_open_folder"),
   /** Личные контакты из базы по словам запроса (пустой — все), группы после контактов. */
   contactsList: (query = "", limit?: number) => invoke<PersonalContact[]>("contacts_list", { query, limit: limit ?? null }),
   /** Личный контакт с таким адресом (для карточки); null — в своих контактах его нет. */
@@ -2181,6 +2257,11 @@ export function onCalendarChanged(cb: () => void): Promise<UnlistenFn> {
 /** Личные контакты изменились после синхронизации (сколько добавлено, изменено, ушло). */
 export function onContactsChanged(cb: (ev: { created: number; updated: number; deleted: number }) => void): Promise<UnlistenFn> {
   return listen<{ created: number; updated: number; deleted: number }>("contacts-changed", (e) => cb(e.payload));
+}
+
+/** В базе раздела «Организация» что-то изменилось: страница людей, порция фото, выбор списка. */
+export function onOrgChanged(cb: () => void): Promise<UnlistenFn> {
+  return listen("org-changed", () => cb());
 }
 
 /** Подписка на напоминания планировщика: пора показать события из списка. Возвращает функцию отписки. */

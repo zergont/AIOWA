@@ -94,6 +94,7 @@ mod attlist_queue;
 mod ocr_queue;
 mod notify;
 mod ondemand;
+mod org;
 mod people;
 mod preview;
 mod reminders;
@@ -801,6 +802,7 @@ pub fn run() {
         .manage(calendar::CalendarState::default())
         .manage(calendar_write::CalendarWriteState::default())
         .manage(directory::DirectoryState::default())
+        .manage(org::OrgState::default())
         .manage(updates::UpdatesState::default())
         .manage(Arc::new(agent_window::AgentService::default()))
         .manage(CloseState::default());
@@ -844,6 +846,8 @@ pub fn run() {
                     ocr_queue::start(app.handle().clone());
                     // Списки вложений писем без загруженного текста: поиск по вложениям по всему ящику.
                     attlist_queue::start(app.handle().clone());
+                    // Раздел «Люди» → «Организация»: люди адресного списка и их фото.
+                    org::start(app.handle().clone());
                     // Напоминания агента: часы смотрят на сроки, пока программа открыта.
                     agent_window::schedules::start(app.handle().clone());
                 }
@@ -1052,6 +1056,13 @@ pub fn run() {
             external_images::external_images,
             settings::settings_forget_account,
             settings::settings_open_data_dir,
+            org::org_status,
+            org::org_people,
+            org::org_thumbs,
+            org::org_photo,
+            org::org_set_enabled,
+            org::org_set_list,
+            org::org_open_folder,
             // обновление приложения (updates.rs)
             updates::updates_status,
             updates::updates_check,

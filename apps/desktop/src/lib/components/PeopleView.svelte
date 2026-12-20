@@ -1,9 +1,9 @@
 <script lang="ts">
   import { onMount, tick, untrack } from "svelte";
-  import { api, contactFormOf, errorMessage, isDirectoryList, listDate, onContactsChanged, plural, type ComposeRecipient, type ContactForm, type DirectoryPerson, type PersonalContact } from "../api";
+  import { api, contactFormOf, errorMessage, isDirectoryList, listDate, onContactsChanged, onOrgChanged, plural, type ComposeRecipient, type ContactForm, type DirectoryPerson, type OrgList, type OrgPerson, type OrgStatus, type PersonalContact } from "../api";
   import { ICON } from "../actions";
   import { CONTACT_ICON, addressLabel, contactCardOpener, copyText, directoryLine, emailKey, emailLabel, phoneLabel, rememberKinds, telHref } from "../contact";
-  import { primePhotos } from "../photos.svelte";
+  import { primeOrgPhotos, primePhotos } from "../photos.svelte";
   import Avatar from "./Avatar.svelte";
   import ConfirmPopover from "./ConfirmPopover.svelte";
   import ContactEditor from "./ContactEditor.svelte";
@@ -15,6 +15,10 @@
    * справочника организации с тем же поиском. Контакты приходят синхронизацией
    * вместе с почтой; событие `contacts-changed` перечитывает список. Карточка справочника у
    * человека — та же, что в письме (через контекст App).
+   *
+   * Вкладка «Организация» — люди адресного списка сервера с фото: их и фото в полном размере
+   * фоновая очередь сама загружает в базу раздела (`org.rs`), вкладка читает только её и сервер
+   * не спрашивает; событие `org-changed` перечитывает список по ходу загрузки.
    */
   interface Props {
     /** Раздел на экране: спрятанный не обновляется и не ловит клавиши. */
@@ -29,7 +33,7 @@
   /** Карточка справочника — одна на окно (App); берётся при создании компонента. */
   const openCard = contactCardOpener();
 
-  type Tab = "contacts" | "directory";
+  type Tab = "contacts" | "directory" | "org";
   let tab = $state<Tab>("contacts");
   let query = $state("");
   let contacts = $state<PersonalContact[]>([]);
@@ -51,6 +55,23 @@
   let dirRequest = 0;
   let dirTimer: ReturnType<typeof setTimeout> | undefined;
 
+  /** «Организация»: состояние загрузки и люди выбранного списка. */
+  let org = $state<OrgStatus | null>(null);
+  let orgPeople = $state<OrgPerson[]>([]);
+  /** Сколько человек подходит под запрос (в списке — они все). */
+  let orgFound = $state(0);
+  let orgLoaded = $state(false);
+  let orgError = $state<string | null>(null);
+  let orgPhotoOnly = $state(false);
+  let orgSelectedEmail = $state<string | null>(null);
+  /** Фото выбранного человека в полном размере. */
+  let orgPhoto = $state<string | null>(null);
+  /** Идёт смена списка или переключение загрузки. */
+  let orgBusy = $state(false);
+  let orgRequest = 0;
+  let orgTimer: ReturnType<typeof setTimeout> | undefined;
+  let orgRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+
   /** Форма контакта: новый (`pk` null) или правка выбранного. */
   let editor = $state<{ pk: number | null; form: ContactForm } | null>(null);
   let confirmDelete = $state(false);
@@ -64,6 +85,9 @@
   const selected = $derived(contacts.find((c) => c.contact_pk === selectedPk) ?? null);
   const people = $derived(contacts.filter((c) => !c.is_group));
   const groups = $derived(contacts.filter((c) => c.is_group));
+  const orgSelected = $derived(orgPeople.find((p) => p.email === orgSelectedEmail) ?? null);
+  /** Чьё полное фото показывать: адрес выбранного, если фото у него есть. */
+  const orgPhotoOf = $derived(orgSelected?.photo === "present" ? orgSelected.email : null);
 
   let request = 0;
   async function load() {
@@ -99,11 +123,118 @@
   function onQueryInput() {
     clearTimeout(queryTimer);
     clearTimeout(dirTimer);
+    clearTimeout(orgTimer);
     if (tab === "contacts") {
       queryTimer = setTimeout(() => void load(), 120);
-    } else {
+    } else if (tab === "directory") {
       dirTimer = setTimeout(() => void searchDirectory(), 300);
+    } else {
+      orgTimer = setTimeout(() => void loadOrg(), 150);
     }
+  }
+
+  /** «Организация»: состояние и люди из базы раздела (сервер не спрашивается). */
+  async function loadOrg() {
+    const n = ++orgRequest;
+    try {
+      const [st, got] = await Promise.all([api.orgStatus(), api.orgPeople(query.trim(), orgPhotoOnly)]);
+      if (n !== orgRequest) return;
+      org = st;
+      orgPeople = got.people;
+      orgFound = got.total;
+      orgLoaded = true;
+      orgError = null;
+      if (orgSelectedEmail && !got.people.some((p) => p.email === orgSelectedEmail)) orgSelectedEmail = null;
+      void primeOrgPhotos(got.people.filter((p) => p.has_thumb).map((p) => p.email));
+    } catch (e) {
+      if (n === orgRequest) orgError = errorMessage(e);
+    }
+  }
+
+  /** Очередь что-то загрузила: перечитать список, но не чаще раза в секунду с небольшим. */
+  function refreshOrgSoon() {
+    if (orgRefreshTimer) return;
+    orgRefreshTimer = setTimeout(() => {
+      orgRefreshTimer = undefined;
+      if (visible && tab === "org") void loadOrg();
+    }, 1200);
+  }
+
+  async function chooseOrgList(id: string) {
+    if (!id || id === org?.list_id) return;
+    orgBusy = true;
+    try {
+      await api.orgSetList(id);
+      orgSelectedEmail = null;
+      await loadOrg();
+    } catch (e) {
+      orgError = errorMessage(e);
+    } finally {
+      orgBusy = false;
+    }
+  }
+
+  async function setOrgEnabled(enabled: boolean) {
+    orgBusy = true;
+    try {
+      await api.orgSetEnabled(enabled);
+      await loadOrg();
+    } catch (e) {
+      orgError = errorMessage(e);
+    } finally {
+      orgBusy = false;
+    }
+  }
+
+  async function openOrgFolder() {
+    try {
+      await api.orgOpenFolder();
+    } catch (e) {
+      flash(errorMessage(e));
+    }
+  }
+
+  function orgListLabel(l: OrgList): string {
+    const n = l.total ?? (l.loaded > 0 ? l.loaded : null);
+    return n == null ? l.name : `${l.name} · ${n.toLocaleString("ru-RU")}`;
+  }
+
+  function orgPersonLine(p: OrgPerson): string {
+    return [p.title, p.department, p.company]
+      .map((s) => s?.trim())
+      .filter(Boolean)
+      .join(" · ");
+  }
+
+  /** Строка под поиском: сколько людей и фото, что сейчас делает загрузка. */
+  const orgSummary = $derived.by(() => {
+    const st = org;
+    if (!st) return "Загружаю…";
+    const n = (x: number) => x.toLocaleString("ru-RU");
+    if (!st.lists.length || (!st.people && st.listing)) {
+      if (!st.enabled) return "Загрузка выключена: список людей не загружен";
+      if (st.activity === "failed") return "Сервер не ответил — повторю через несколько минут";
+      if (st.activity === "resting") return "Сервер попросил паузу — продолжу позже";
+      // «Жду» — идёт синхронизация почты или окно только что запущено; иначе очередь уже за работой.
+      if (st.activity === "waiting" || st.activity === "starting") return "Список людей загрузится после синхронизации почты";
+      return "Загружаю список людей с сервера…";
+    }
+    const parts: string[] = [];
+    if (query.trim() || orgPhotoOnly) parts.push(`Найдено: ${n(orgFound)} из ${n(st.people)}`);
+    else parts.push(`${n(st.people)} ${plural(st.people, "человек", "человека", "человек")}, с фото ${n(st.with_photo)}`);
+    if (st.listing && st.enabled) parts.push(st.total ? `список загружается: ${n(st.people)} из ${n(st.total)}` : "список загружается");
+    else if (st.pending > 0 && st.enabled) parts.push(`фото загружаются, осталось ${n(st.pending)}`);
+    if (!st.enabled) parts.push("загрузка выключена");
+    else if (st.activity === "resting") parts.push("сервер попросил паузу");
+    else if (st.activity === "failed") parts.push("сервер не ответил, повторю позже");
+    else if (st.activity === "waiting" && (st.listing || st.pending > 0)) parts.push("жду синхронизации почты");
+    return parts.join(" · ");
+  });
+
+  function orgPhotoNote(p: OrgPerson): string {
+    if (p.photo === "present") return p.photo_width && p.photo_height ? `Фото ${p.photo_width}×${p.photo_height}` : "Фото есть";
+    if (p.photo === "absent") return "Фото на сервере нет";
+    return p.kind === "list" || p.kind === "room" ? "" : "Фото ещё не загружено";
   }
 
   async function searchDirectory() {
@@ -144,8 +275,10 @@
     tab = t;
     clearTimeout(queryTimer);
     clearTimeout(dirTimer);
+    clearTimeout(orgTimer);
+    // «Организацию» перечитывает эффект ниже: он следит и за вкладкой, и за показом раздела.
     if (t === "contacts") void load();
-    else void searchDirectory();
+    else if (t === "directory") void searchDirectory();
     void tick().then(() => searchEl?.focus());
   }
 
@@ -245,8 +378,17 @@
   }
 
   function onListKey(e: KeyboardEvent) {
-    if (!contacts.length) return;
     if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    if (tab === "org") {
+      if (!orgPeople.length) return;
+      e.preventDefault();
+      const i = orgPeople.findIndex((p) => p.email === orgSelectedEmail);
+      const next = e.key === "ArrowDown" ? Math.min(orgPeople.length - 1, i + 1) : Math.max(0, i - 1);
+      orgSelectedEmail = orgPeople[next]?.email ?? null;
+      void tick().then(() => document.querySelector(".people .row.on")?.scrollIntoView({ block: "nearest" }));
+      return;
+    }
+    if (!contacts.length) return;
     e.preventDefault();
     const i = contacts.findIndex((c) => c.contact_pk === selectedPk);
     const next = e.key === "ArrowDown" ? Math.min(contacts.length - 1, i + 1) : Math.max(0, i - 1);
@@ -257,6 +399,28 @@
   $effect(() => {
     const members = selected?.item.members;
     if (members?.length) void primePhotos(members.map((m) => m.email));
+  });
+
+  // «Организация» перечитывается из базы раздела при каждом показе вкладки.
+  $effect(() => {
+    if (visible && tab === "org") untrack(() => void loadOrg());
+  });
+
+  // Полное фото выбранного человека — файлом из папки раздела.
+  $effect(() => {
+    const email = orgPhotoOf;
+    orgPhoto = null;
+    if (!email) return;
+    let stale = false;
+    void api
+      .orgPhoto(email)
+      .then((url) => {
+        if (!stale) orgPhoto = url;
+      })
+      .catch(() => {});
+    return () => {
+      stale = true;
+    };
   });
 
   // Первый показ — загрузка; дальше список обновляет событие синхронизации.
@@ -270,13 +434,20 @@
 
   onMount(() => {
     let off: (() => void) | undefined;
+    let offOrg: (() => void) | undefined;
     void onContactsChanged(() => {
       if (tab === "contacts") void load();
     }).then((u) => (off = u));
+    void onOrgChanged(() => {
+      if (visible && tab === "org") refreshOrgSoon();
+    }).then((u) => (offOrg = u));
     return () => {
       off?.();
+      offOrg?.();
       clearTimeout(queryTimer);
       clearTimeout(dirTimer);
+      clearTimeout(orgTimer);
+      clearTimeout(orgRefreshTimer);
       clearTimeout(statusTimer);
     };
   });
@@ -287,10 +458,11 @@
     <div class="segmented tabs" role="tablist" aria-label="Люди">
       <button role="tab" aria-selected={tab === "contacts"} class:on={tab === "contacts"} onclick={() => switchTab("contacts")}>Мои контакты</button>
       <button role="tab" aria-selected={tab === "directory"} class:on={tab === "directory"} onclick={() => switchTab("directory")}>Справочник</button>
+      <button role="tab" aria-selected={tab === "org"} class:on={tab === "org"} onclick={() => switchTab("org")}>Организация</button>
     </div>
     <div class="search" class:active={query.length > 0}>
       <svg class="search-icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" stroke-width="1.4" /><path d="M10.5 10.5 14 14" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" /></svg>
-      <input type="search" placeholder={tab === "contacts" ? "Имя, адрес, компания, телефон" : "Имя или адрес в справочнике"} bind:value={query} bind:this={searchEl} oninput={onQueryInput} onkeydown={onListKey} autocomplete="off" spellcheck="false" aria-label={tab === "contacts" ? "Поиск по моим контактам" : "Поиск по справочнику"} />
+      <input type="search" placeholder={tab === "contacts" ? "Имя, адрес, компания, телефон" : tab === "org" ? "Имя, должность, компания, адрес" : "Имя или адрес в справочнике"} bind:value={query} bind:this={searchEl} oninput={onQueryInput} onkeydown={onListKey} autocomplete="off" spellcheck="false" aria-label={tab === "contacts" ? "Поиск по моим контактам" : tab === "org" ? "Поиск по людям организации" : "Поиск по справочнику"} />
       {#if query.length > 0}
         <button type="button" class="search-clear" onmousedown={(e) => e.preventDefault()} onclick={clearQuery} aria-label="Очистить поиск" title="Очистить поиск"><svg width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" /></svg></button>
       {/if}
@@ -346,6 +518,46 @@
             </button>
           {/each}
         {/if}
+      </div>
+    {:else if tab === "org"}
+      <div class="org-bar">
+        <select class="org-select" value={org?.list_id ?? ""} onchange={(e) => void chooseOrgList(e.currentTarget.value)} disabled={orgBusy || !org || org.lists.length < 2} aria-label="Адресный список сервера" title="Кого считать организацией: адресный список сервера и сколько в нём записей">
+          {#each org?.lists ?? [] as l (l.id)}
+            <option value={l.id}>{orgListLabel(l)}</option>
+          {/each}
+        </select>
+        <label class="org-check" title="Показывать только тех, у кого на сервере есть фото"><input type="checkbox" bind:checked={orgPhotoOnly} onchange={() => void loadOrg()} /> С фото</label>
+      </div>
+      <div class="summary caption" role="status">
+        {#if orgError}
+          <span class="error">{orgError}</span>
+        {:else}
+          {orgSummary}
+        {/if}
+      </div>
+      <div class="list" role="listbox" aria-label="Люди организации" tabindex="-1">
+        {#if orgLoaded && !orgPeople.length && !orgError && org && org.people > 0}
+          <div class="empty caption">Ничего не найдено</div>
+        {/if}
+        {#each orgPeople as p (p.email)}
+          <button type="button" class="row" class:on={p.email === orgSelectedEmail} role="option" aria-selected={p.email === orgSelectedEmail} onclick={() => (orgSelectedEmail = p.email)}>
+            {#if p.kind === "list"}
+              <span class="group-avatar" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 16 16"><path d={CONTACT_ICON.people} fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" /></svg>
+              </span>
+            {:else}
+              <Avatar name={p.name} email={p.email} size={32} />
+            {/if}
+            <span class="who">
+              <span class="name">{p.name?.trim() || p.email}</span>
+              <span class="line caption">{orgPersonLine(p) || p.email}</span>
+            </span>
+          </button>
+        {/each}
+      </div>
+      <div class="org-foot caption">
+        <label class="org-check" title="Пока AIOWA открыта, она сама загружает людей и их фото с сервера и раз в неделю обновляет их"><input type="checkbox" checked={org?.enabled ?? true} onchange={(e) => void setOrgEnabled(e.currentTarget.checked)} disabled={orgBusy || !org} /> Загружать в фоне</label>
+        <button type="button" class="link-btn" onclick={() => void openOrgFolder()} title="Фото в полном размере и catalog.json — каталог «ФИО, должность, фото» для других программ">Папка с фото</button>
       </div>
     {:else}
       <div class="summary caption" role="status">
@@ -513,6 +725,71 @@
         <div class="foot caption">Изменён {listDate(c.modified_ms)}{#if c.item.has_photo} · в OWA есть фото{/if}</div>
       {/if}
       {#if status}<div class="status caption" role="status">{status}</div>{/if}
+    {:else if tab === "org" && orgSelected}
+      {@const p = orgSelected}
+      <div class="head">
+        {#if orgPhoto}
+          <img class="org-photo" src={orgPhoto} alt="" draggable="false" />
+        {:else if p.kind === "list"}
+          <span class="group-avatar big" aria-hidden="true">
+            <svg width="28" height="28" viewBox="0 0 16 16"><path d={CONTACT_ICON.people} fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" /></svg>
+          </span>
+        {:else}
+          <Avatar name={p.name} email={p.email} size={96} />
+        {/if}
+        <div class="who">
+          <h2 class="title">{p.name?.trim() || p.email}</h2>
+          {#if orgPersonLine(p)}<div class="sub">{orgPersonLine(p)}</div>{/if}
+          {#if orgPhotoNote(p)}<span class="badge">{orgPhotoNote(p)}</span>{/if}
+        </div>
+        <div class="head-actions">
+          <button class="btn primary" onclick={() => oncompose([{ name: p.name?.trim() || null, email: p.email }])}>
+            <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d={ICON.compose} fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" /></svg>
+            Написать письмо
+          </button>
+          <button class="btn" onclick={() => onsearch(p.email)} title="Письма от этого адреса в почте на компьютере">
+            <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d={CONTACT_ICON.search} fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" /></svg>
+            Найти письма
+          </button>
+          <button class="btn" onclick={(e) => openDirectoryCard({ name: p.name, email: p.email }, e.currentTarget)} title="Запись справочника организации по этому адресу" aria-haspopup="dialog">В справочнике</button>
+        </div>
+      </div>
+
+      <dl class="facts">
+        <div class="fact">
+          <dt>Адрес</dt>
+          <dd class="addr">
+            <button class="link-btn" onclick={() => oncompose([{ name: p.name?.trim() || null, email: p.email }])} title="Написать на этот адрес">{p.email}</button>
+            <button class="icon-btn small" onclick={() => void copy(p.email, "Адрес")} aria-label="Копировать адрес" title="Копировать адрес">
+              <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d={CONTACT_ICON.copy} fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" /></svg>
+            </button>
+          </dd>
+        </div>
+        {#if p.business_phone}
+          <div class="fact"><dt>Рабочий телефон</dt><dd><a class="link" href={telHref(p.business_phone)} onclick={(e) => void call(e, p.business_phone ?? "")} title="Позвонить">{p.business_phone}</a></dd></div>
+        {/if}
+        {#if p.mobile_phone}
+          <div class="fact"><dt>Мобильный</dt><dd><a class="link" href={telHref(p.mobile_phone)} onclick={(e) => void call(e, p.mobile_phone ?? "")} title="Позвонить">{p.mobile_phone}</a></dd></div>
+        {/if}
+        {#if p.title}
+          <div class="fact"><dt>Должность</dt><dd>{p.title}</dd></div>
+        {/if}
+        {#if p.department}
+          <div class="fact"><dt>Отдел</dt><dd>{p.department}</dd></div>
+        {/if}
+        {#if p.company}
+          <div class="fact"><dt>Компания</dt><dd>{p.company}</dd></div>
+        {/if}
+        {#if p.office}
+          <div class="fact"><dt>Офис</dt><dd>{p.office}</dd></div>
+        {/if}
+      </dl>
+      {#if status}<div class="status caption" role="status">{status}</div>{/if}
+    {:else if tab === "org"}
+      <div class="placeholder caption">
+        Люди из адресного списка сервера с фото. Пока AIOWA открыта, она сама загружает их с сервера и раз в неделю обновляет; фото в полном размере и каталог для других программ лежат в папке — кнопка «Папка с фото» внизу списка.
+        {#if status}<div class="status" role="status">{status}</div>{/if}
+      </div>
     {:else if tab === "contacts"}
       <div class="placeholder caption">
         {#if loaded && !total && synced}
@@ -607,6 +884,57 @@
     color: var(--fg-3);
     padding: 0 var(--space-1);
     min-height: 16px;
+  }
+  .org-bar {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+  }
+  .org-select {
+    flex: 1;
+    min-width: 0;
+    height: var(--control-height);
+    padding: 0 var(--space-2);
+    border: 1px solid var(--stroke-1);
+    border-bottom-color: var(--stroke-2);
+    border-radius: var(--radius-control);
+    background: var(--bg-layer-alt);
+    color: var(--fg-1);
+    font: inherit;
+  }
+  .org-select:disabled {
+    color: var(--fg-disabled);
+  }
+  .org-check {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+    color: var(--fg-2);
+  }
+  .org-check input {
+    margin: 0;
+    accent-color: var(--accent);
+  }
+  .org-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
+    padding: var(--space-2) var(--space-1);
+    margin: 0 calc(-1 * var(--space-3));
+    padding-left: calc(var(--space-3) + var(--space-1));
+    padding-right: calc(var(--space-3) + var(--space-1));
+    border-top: 1px solid var(--stroke-1);
+  }
+  .org-photo {
+    flex: none;
+    width: 200px;
+    height: 200px;
+    object-fit: cover;
+    border-radius: var(--radius-control);
+    background: var(--bg-layer-alt);
+    user-select: none;
   }
   .error {
     color: var(--danger, var(--fg-2));

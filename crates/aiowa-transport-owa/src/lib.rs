@@ -16,7 +16,7 @@ use aiowa_core::{
 use aiowa_transport::{
     async_trait, budget_backoff, AttachmentContent, Credentials, DeleteMode, FolderCounts, ItemFetchShape, ItemResult, MailTransport, NotificationEvent, NotificationKind, Result, ServerInfo, StreamEnd, SubscriptionRequest,
     SubscriptionResult, LoadMeter, TransportError, UploadProgress, WriteResult,
- ResolvedPerson,};
+ ResolvedPerson, AddressList, PeoplePage,};
 use base64::prelude::*;
 use jiff::Timestamp;
 use notify::SubscribeForm;
@@ -834,8 +834,13 @@ impl OwaTransport {
     /// есть, без повторного входа и разбора — для снятия формы (фото и т. п.). Тело не больше
     /// `max_bytes`, лишнее отбрасывается.
     pub async fn service_get_probe(&self, op: &str, params: &[(&str, &str)], max_bytes: usize) -> Result<ServiceGetReply> {
+        let _permit = self.inner.permits.acquire().await.map_err(|_| TransportError::Cancelled)?;
+        self.service_get_unpermitted(op, params, max_bytes).await
+    }
+
+    /// Как `service_get_probe`, но без захвата семафора: вызывающий уже держит разрешение.
+    async fn service_get_unpermitted(&self, op: &str, params: &[(&str, &str)], max_bytes: usize) -> Result<ServiceGetReply> {
         let inner = &self.inner;
-        let _permit = inner.permits.acquire().await.map_err(|_| TransportError::Cancelled)?;
         let canary = inner.canary.read().expect("canary lock").clone().ok_or(TransportError::SessionExpired)?;
         let mut url = inner.base.join(&format!("owa/service.svc/s/{op}")).map_err(|e| TransportError::Protocol { op: op.into(), status: 0, raw: e.to_string() })?;
         {
@@ -1725,6 +1730,96 @@ impl OwaTransport {
         Ok(v)
     }
 
+    /// Ответ `GetPeopleFilters` целиком: массив фильтров раздела «Люди» — папки личных контактов и
+    /// адресные списки. Тело запроса пустое (`{}`), как у браузерной OWA.
+    pub async fn people_filters_value(&self) -> Result<Value> {
+        self.call_raw("GetPeopleFilters", serde_json::json!({})).await
+    }
+
+    /// Ответ `FindPeople` по адресному списку целиком: страница со смещения `offset`. Свойства
+    /// записи и сортировка — как просит вызывающий (`protocol::find_address_list_body`).
+    pub async fn address_list_value(&self, list_id: &str, offset: usize, max: usize, additional: &[&str], sorted: bool) -> Result<Value> {
+        self.directory_call("FindPeople", protocol::find_address_list_body(list_id, offset, max, additional, sorted)).await
+    }
+
+    /// Страница адресного списка: сначала с дополнительными свойствами записи (должность, офис,
+    /// телефоны), при отказе по ним — формой `Default`; отказ запоминается, как у поиска
+    /// (`find_people_value`). Сортировка не передаётся: с ней сервер отвечает
+    /// `ErrorInvalidArgument`, а список и так отдаёт по имени (§ 5w).
+    async fn address_list_page_value(&self, list_id: &str, offset: usize, max: usize) -> Result<Value> {
+        if !self.inner.persona_extra_rejected.load(Ordering::Relaxed) {
+            match self.address_list_value(list_id, offset, max, protocol::PERSONA_EXTRA_FIELDS, false).await {
+                Ok(v) => match protocol::body_error(&v) {
+                    Some((code, _)) if code == "ErrorInvalidArgument" || protocol::is_property_code(&code) => {
+                        debug!(code, "FindPeople по адресному списку: дополнительные свойства записи отвергнуты, повтор формой Default");
+                    }
+                    _ => return Ok(v),
+                },
+                Err(e) if is_shape_rejection(&e) => debug!(kind = error_kind(&e), "FindPeople по адресному списку: форма с дополнительными свойствами отвергнута, повтор формой Default"),
+                Err(e) => return Err(e),
+            }
+        }
+        let v = self.address_list_value(list_id, offset, max, &[], false).await?;
+        if protocol::body_error(&v).is_none() {
+            self.inner.persona_extra_rejected.store(true, Ordering::Relaxed);
+        }
+        Ok(v)
+    }
+
+    /// Фото человека с одной попыткой повторного входа.
+    async fn user_photo_with_relogin(&self, email: &str, side: u32) -> Result<Option<Vec<u8>>> {
+        let _permit = self.inner.permits.acquire().await.map_err(|_| TransportError::Cancelled)?;
+        for attempt in 0..2 {
+            let generation = self.inner.generation.load(Ordering::SeqCst);
+            self.check_budget("GetUserPhoto")?;
+            let started = Instant::now();
+            let r = self.user_photo_once(email, side).await;
+            // Запрос, не дошедший до сервера, его времени не занял.
+            if !matches!(r, Err(TransportError::Network(_) | TransportError::Connect(_))) {
+                self.inner.meter.spend(started.elapsed());
+            }
+            match r {
+                Err(e) if e.needs_reauth() && attempt == 0 => self.relogin_once(generation).await?,
+                other => return other,
+            }
+        }
+        Err(TransportError::SessionExpired)
+    }
+
+    /// `GET /owa/service.svc/s/GetUserPhoto?email=<адрес>&size=HR<сторона>x<сторона>`: картинка
+    /// (JPEG) — фото, HTTP 404 с пустым телом — фото у человека нет (§ 5l'). В журнал — только
+    /// код, длина и длительность.
+    async fn user_photo_once(&self, email: &str, side: u32) -> Result<Option<Vec<u8>>> {
+        /// Больше фото не бывает: сторона до 648 пикселей.
+        const MAX_BYTES: usize = 4 * 1024 * 1024;
+        let op = "GetUserPhoto";
+        let started = Instant::now();
+        let r = self.service_get_unpermitted(op, &[("email", email), ("size", &protocol::photo_size(side))], MAX_BYTES).await?;
+        debug!(op, status = r.status, ms = started.elapsed().as_millis() as u64, bytes = r.bytes.len(), side, "service.svc/s");
+        match r.status {
+            440 | 401 => Err(TransportError::SessionExpired),
+            300..=399 => Err(classify_redirect(r.location.as_deref().unwrap_or(""))),
+            404 => Ok(None),
+            200..=299 => match protocol::image_kind(&r.bytes) {
+                // GIF — заглушка «фото нет» (так отвечает `GetPersonaPhoto`): фото сервер хранит в JPEG.
+                Some("gif") => Ok(None),
+                Some(_) => Ok(Some(r.bytes)),
+                None if r.bytes.is_empty() => Ok(None),
+                None => Err(TransportError::Protocol { op: op.into(), status: r.status, raw: format!("не картинка, {} байт, тип {}", r.bytes.len(), r.content_type.as_deref().unwrap_or("нет")) }),
+            },
+            status => {
+                let text = String::from_utf8_lossy(&r.bytes);
+                if status == 500
+                    && let Some(asked) = budget_backoff(fault_message(&text).as_deref().unwrap_or(&text))
+                {
+                    return Err(self.over_budget(op, asked));
+                }
+                // Текст отказа может повторять адрес из запроса: в ошибку идёт только его длина.
+                Err(TransportError::Protocol { op: op.into(), status, raw: format!("отказ, {} байт", r.bytes.len()) })
+            }
+        }
+    }
+
     /// Операция персон (`CreatePersona`, `UpdatePersona`, `GetPersona`) в конверте браузерной OWA
     /// (`protocol::persona_envelope`, пояс пользователя из настроек транспорта). Ответ — как прислал
     /// сервер: у записи — сама персона, у `GetPersona` — `{ ResponseCode, Persona }`.
@@ -2491,6 +2586,35 @@ impl MailTransport for OwaTransport {
         let people = Self::expand_dl_result(&v)?;
         debug!(members = people.len(), ms = started.elapsed().as_millis(), "ExpandDL");
         Ok(people)
+    }
+
+    async fn address_lists(&self) -> Result<Vec<AddressList>> {
+        let started = Instant::now();
+        let v = self.people_filters_value().await?;
+        let lists = protocol::parse_people_filters(&v);
+        debug!(filters = v.as_array().map(Vec::len).unwrap_or(0), lists = lists.len(), ms = started.elapsed().as_millis() as u64, "GetPeopleFilters");
+        Ok(lists)
+    }
+
+    async fn address_list_page(&self, list_id: &str, offset: usize, max: usize) -> Result<PeoplePage> {
+        if list_id.trim().is_empty() || max == 0 {
+            return Ok(PeoplePage::default());
+        }
+        let started = Instant::now();
+        let v = self.address_list_page_value(list_id, offset, max).await?;
+        let entries = protocol::find_people_array(&v).map(Vec::len).unwrap_or(0);
+        let people = Self::find_people_result(&v, max)?;
+        let total = protocol::people_total(&v);
+        debug!(offset, entries, parsed = people.len(), ?total, ms = started.elapsed().as_millis() as u64, "FindPeople по адресному списку");
+        Ok(PeoplePage { people, entries, total })
+    }
+
+    async fn user_photo(&self, email: &str, side: u32) -> Result<Option<Vec<u8>>> {
+        let email = email.trim();
+        if email.is_empty() {
+            return Ok(None);
+        }
+        self.user_photo_with_relogin(email, side).await
     }
 
     /// `SubscribeToNotification` через `call_raw` с подбором формы (один раз на сессию): форма

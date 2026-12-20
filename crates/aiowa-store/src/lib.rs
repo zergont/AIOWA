@@ -19,6 +19,7 @@ pub mod morph;
 pub mod names;
 pub mod nldate;
 pub mod nlquery;
+pub mod org;
 pub mod pages;
 pub mod query;
 pub mod schema;
@@ -44,6 +45,7 @@ pub use directory::ContactLocalStats;
 pub use drafts::{LocalDraft, ORIGIN_AGENT_NEW};
 pub use identity::{login_key, read_summary, DbAccount, DbSummary, MailboxIdentity};
 pub use mcp_log::{McpCall, McpExport, McpUsage};
+pub use org::{ListPage, OrgCounts, OrgList, OrgPerson, OrgStore, PhotoDue, PhotoFile, PhotoState};
 pub use pages::{AttachmentPage, PAGE_EXTRACTED, PAGE_OCR};
 pub use schema::{FETCH_FAILED, TEXT_FAILED, TEXT_OK, TEXT_PENDING, TEXT_UNSUPPORTED};
 

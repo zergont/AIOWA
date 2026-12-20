@@ -1272,6 +1272,70 @@ EffectiveRights, UnreadCount`; `ShapeName: "Folder"` отдаёт размер �
 поэтому занимает сервер четверть времени, а после отказа молчит полчаса
 (`docs/attachment-lists.md`).
 
+## 5w. Адресные списки: `GetPeopleFilters`, `FindPeople` по списку, фото в полном размере (клиент `aiowa`, 20.12.2026)
+
+Проба для вкладки «Организация» раздела «Люди» (`aiowa org --probe --probe-photos 4
+--probe-counts`, только чтение, с паузами) и полный проход `aiowa org --pull`.
+
+**Перечень списков.** Операция `GetPeopleFilters`, тело POST — `{}` (без конверта), 130–160 мс.
+Ответ — массив фильтров раздела «Люди» браузерной OWA; у фильтра `DisplayName`, `FolderId`,
+`SortGroupPriority`, `TotalCount`. Вид `FolderId` различает записи: `FolderId:#Exchange` — папки
+личных контактов (3), `AddressListId:#Exchange` — адресные списки сервера (47), идентификатор
+списка — GUID в `FolderId.Id`. `TotalCount` — ноль у всех: число записей здесь не узнать.
+`SortGroupPriority`: 1000, 1001, 1002, 1003, 1004 — по одному списку (встроенные списки сервера:
+1000 — глобальный список адресов, 1002 — все пользователи), 1010 — остальные 42 (на этом сервере
+— списки по подразделениям). Разбор — `protocol::parse_people_filters`
+(`MailTransport::address_lists`).
+
+**Люди списка.** `FindPeople` с папкой вида `AddressListId` и без строки поиска:
+
+```json
+{ "__type": "FindPeopleRequest:#Exchange",
+  "IndexedPageItemView": { "__type": "IndexedPageView:#Exchange", "BasePoint": "Beginning", "Offset": 0, "MaxEntriesReturned": 200 },
+  "QueryString": null,
+  "ParentFolderId": { "__type": "TargetFolderId:#Exchange",
+    "BaseFolderId": { "__type": "AddressListId:#Exchange", "Id": "<GUID списка>" } },
+  "PersonaShape": { "__type": "PersonaResponseShape:#Exchange", "BaseShape": "Default",
+    "AdditionalProperties": [ { "__type": "PropertyUri:#Exchange", "FieldURI": "persona:Title" } ] },
+  "ShouldResolveOneOffEmailAddress": false, "SearchPeopleSuggestionIndex": false }
+```
+
+- `SortOrder` в запросе (как шлёт браузерная OWA в поиске) — `ErrorInvalidArgument` на каждом
+  запросе с ним. Без него сервер отдаёт людей по имени по возрастанию сам (99 из 99 соседних пар
+  страницы).
+- Листание смещением работает: вторая страница не пересекается с первой, страница на 500 записей
+  отдаёт весь список одним ответом, смещение за концом — пустой `ResultSet`.
+- `TotalNumberOfPeopleInView` — настоящее число записей списка (429 у «всех пользователей», 498 у
+  глобального списка, 53 у списка группы 1003, от 1 до 112 у списков подразделений); у 6 списков
+  числа нет — ноль приходит и у пустого списка, поэтому ноль числом не считается
+  (`protocol::people_total`). Узнать число дёшево: страница из одной записи.
+- Свойства сверх формы `Default` — те же, что в поиске по справочнику (`PERSONA_EXTRA_FIELDS`:
+  должность, офис, рабочий и мобильный телефоны); `persona:Departments` и `persona:CompanyNames`
+  дают `ErrorInvalidArgument`. Заполнение у 423 человек списка «все пользователи»: должность —
+  407, компания — 416, офис — 328, рабочий телефон — 299, мобильный — 0, отдел не приходит ни у
+  кого (ни в `Default`, ни дополнительным свойством). Форма `Default` без добавок тоже принимается
+  (без должности, офиса и телефонов) — запасной путь клиента.
+- У 6 из 429 записей нет SMTP-адреса (вид адреса другой); клиент их пропускает, но в смещении
+  страницы считает (`PeoplePage::entries`).
+
+Форма — `protocol::find_address_list_body`, запрос — `MailTransport::address_list_page`.
+
+**Фото в полном размере.** `GET /owa/service.svc/s/GetUserPhoto?email=<адрес>&size=HR648x648`
+(§ 5l') отдаёт фото в том размере, в каком оно хранится, но не крупнее запрошенного: просить надо
+самый большой, `HR648x648`. У 202 человек с фото пришло: 648×648 — 86, 504×504 — 15, 432×432 —
+10, 360×360 — 12, 240×240 — 37, 120×120 — 30, 96×96 — 3, 64×64 — 9 (размер разбирается по
+заголовку файла, `aiowa_transport::image_size`). Нет фото — `404` на любом размере. Отказ по
+бюджету нагрузки (§ 5v) у этого GET тот же HTTP 500 с числом миллисекунд. Запрос —
+`MailTransport::user_photo`.
+
+**Нагрузка.** Полный проход 20.12.2026: перечень списков, три страницы по 200 записей, 423
+запроса фото порциями по 20 с паузой втрое дольше работы после каждой порции (`OrgSync::step`,
+`aiowa_sync::org::pause_after`) — 28 шагов, 216 с, из них 165 с пауз (на сами запросы — 51 с);
+отказов сервера нет.
+
+Этими запросами с 20.12.2026 работает фоновая очередь вкладки «Организация»
+(`apps/desktop/src-tauri/src/org.rs`, `docs/org-catalog.md`).
+
 ## 6. Что это значит для клиента
 
 1. Вход: POST формы, затем `sessiondata.ashx` даёт профиль, дерево папок и первую страницу входящих.

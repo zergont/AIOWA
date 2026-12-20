@@ -7,7 +7,8 @@ use aiowa_core::{
     DirectoryPerson, DraftContent, FlagStatus, Folder, FolderChange, FolderId, FolderRef, FreeBusy, Importance, ItemChange, ItemId, MeetingMessageKind, MeetingRequestInfo, MeetingResponse, MessageBody, MessageFull,
     MessageMeta, NewCalendarItem, OutgoingAttachment, OutgoingMessage, Participant, PersonKind, ResponseType, Signature, SyncState, LastVerb,
     ContactAddress, ContactChange, ContactEmail, ContactItem, ContactPhone};
-use aiowa_transport::WriteResult;
+use aiowa_transport::{AddressList, WriteResult};
+pub use aiowa_transport::{image_kind, image_size};
 use base64::prelude::*;
 use jiff::Timestamp;
 use serde_json::{json, Value};
@@ -1462,6 +1463,66 @@ pub fn find_people_body(query: &str, max: usize) -> Value {
 }
 
 // ---------------------------------------------------------------------------
+// Адресные списки: раздел «Люди» → «Организация» (docs/protocol-owa-json.md § 5w)
+
+/// Адресные списки из ответа `GetPeopleFilters` — массива фильтров раздела «Люди» браузерной OWA.
+/// Фильтр с `FolderId` вида `AddressListId` — адресный список; папки личных контактов
+/// (`FolderId:#Exchange`) пропускаются. Порядок — как у сервера.
+pub fn parse_people_filters(v: &Value) -> Vec<AddressList> {
+    let filters = v.as_array().or_else(|| v.get("Body").and_then(Value::as_array));
+    let Some(filters) = filters else { return Vec::new() };
+    filters
+        .iter()
+        .filter_map(|f| {
+            let folder = f.get("FolderId")?;
+            if !str_of(folder, "__type").is_some_and(|t| t.starts_with("AddressListId")) {
+                return None;
+            }
+            let id = str_of(folder, "Id")?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            Some(AddressList { id: id.to_string(), name: str_of(f, "DisplayName").unwrap_or("").trim().to_string(), priority: f.get("SortGroupPriority").and_then(Value::as_i64).unwrap_or(0) })
+        })
+        .collect()
+}
+
+/// `FindPeople` по адресному списку `list_id` без строки поиска: страница `IndexedPageView` со
+/// смещением `offset`, до `max` записей. `additional` — дополнительные свойства записи
+/// (`PERSONA_EXTRA_FIELDS`). `sorted` — передать сортировку по имени: Exchange 2019 отвечает на
+/// неё `ErrorInvalidArgument` (адресный список он отдаёт по имени сам), рабочая форма — без неё;
+/// признак оставлен для пробы (`aiowa org --probe`).
+pub fn find_address_list_body(list_id: &str, offset: usize, max: usize, additional: &[&str], sorted: bool) -> Value {
+    let mut v = json!({
+        "__type": "FindPeopleRequest:#Exchange",
+        "IndexedPageItemView": { "__type": "IndexedPageView:#Exchange", "BasePoint": "Beginning", "Offset": offset, "MaxEntriesReturned": max },
+        "QueryString": null,
+        "ParentFolderId": { "__type": "TargetFolderId:#Exchange", "BaseFolderId": { "__type": "AddressListId:#Exchange", "Id": list_id } },
+        "PersonaShape": { "__type": "PersonaResponseShape:#Exchange", "BaseShape": "Default" },
+        "ShouldResolveOneOffEmailAddress": false,
+        "SearchPeopleSuggestionIndex": false
+    });
+    if !additional.is_empty() {
+        v["PersonaShape"]["AdditionalProperties"] = Value::Array(additional.iter().map(|f| property_uri(f)).collect());
+    }
+    if sorted {
+        v["SortOrder"] = json!([{ "__type": "SortResults:#Exchange", "Order": "Ascending", "Path": property_uri("PersonaDisplayName") }]);
+    }
+    v
+}
+
+/// Сколько записей в адресном списке всего, если сервер назвал (`TotalNumberOfPeopleInView`
+/// больше нуля: у поиска по справочнику сервер отдаёт здесь ноль, § 5l).
+pub fn people_total(v: &Value) -> Option<usize> {
+    v.pointer("/Body/TotalNumberOfPeopleInView").and_then(Value::as_u64).filter(|n| *n > 0).map(|n| n as usize)
+}
+
+/// Имя размера фото в запросе `GetUserPhoto`: квадрат со стороной `side`.
+pub fn photo_size(side: u32) -> String {
+    format!("HR{side}x{side}")
+}
+
+// ---------------------------------------------------------------------------
 // Личные контакты: операции персон браузерной OWA (снято HAR автора, § 5r)
 
 /// Вид персоны в `PersonTypeString`: человек.
@@ -1770,17 +1831,6 @@ fn business_address(v: Option<&Value>) -> Option<String> {
         (!parts.is_empty()).then(|| parts.join(", "))
     };
     entries.iter().find(|(k, _)| k.as_deref().is_some_and(|k| k.eq_ignore_ascii_case("Business"))).and_then(|(_, e)| line(e)).or_else(|| entries.iter().find_map(|(_, e)| line(e)))
-}
-
-/// Вид картинки по первым байтам: `jpeg`, `png`, `gif`, `bmp`, иначе `None`.
-pub fn image_kind(bytes: &[u8]) -> Option<&'static str> {
-    match bytes {
-        [0xFF, 0xD8, 0xFF, ..] => Some("jpeg"),
-        [0x89, b'P', b'N', b'G', ..] => Some("png"),
-        [b'G', b'I', b'F', b'8', ..] => Some("gif"),
-        [b'B', b'M', ..] => Some("bmp"),
-        _ => None,
-    }
 }
 
 /// Фото из разрешения `ResolveNames` с полными данными: `Contact.Photo` — base64 картинки
@@ -3512,6 +3562,43 @@ mod tests {
         );
         assert_eq!(find_people_body_with("x", 5, &[]), find_people_body("x", 5));
         assert!(serde_json::to_string(&resolve_names_body_shaped("x", Some("Default"))).unwrap().ends_with(r#""ReturnFullContactData":true,"SearchScope":"ActiveDirectory","ContactDataShape":"Default"}"#));
+    }
+
+    #[test]
+    fn address_list_body_exact_and_people_filters() {
+        // Рабочая форма листания адресного списка — без сортировки (с ней сервер отвечает отказом).
+        assert_eq!(
+            serde_json::to_string(&find_address_list_body("0a1b", 200, 100, &[], false)).unwrap(),
+            r#"{"__type":"FindPeopleRequest:#Exchange","IndexedPageItemView":{"__type":"IndexedPageView:#Exchange","BasePoint":"Beginning","Offset":200,"MaxEntriesReturned":100},"QueryString":null,"ParentFolderId":{"__type":"TargetFolderId:#Exchange","BaseFolderId":{"__type":"AddressListId:#Exchange","Id":"0a1b"}},"PersonaShape":{"__type":"PersonaResponseShape:#Exchange","BaseShape":"Default"},"ShouldResolveOneOffEmailAddress":false,"SearchPeopleSuggestionIndex":false}"#
+        );
+        let s = serde_json::to_string(&find_address_list_body("0a1b", 0, 1, &["persona:Title"], true)).unwrap();
+        assert!(s.contains(r#""BaseShape":"Default","AdditionalProperties":[{"__type":"PropertyUri:#Exchange","FieldURI":"persona:Title"}]"#), "{s}");
+        assert!(s.ends_with(r#""SortOrder":[{"__type":"SortResults:#Exchange","Order":"Ascending","Path":{"__type":"PropertyUri:#Exchange","FieldURI":"PersonaDisplayName"}}]}"#), "{s}");
+
+        // Ответ GetPeopleFilters — массив: папки личных контактов пропускаются, списки — в порядке сервера.
+        let filters = json!([
+            { "DisplayName": "Контакты", "FolderId": { "__type": "FolderId:#Exchange", "Id": "AAMk", "ChangeKey": "AQ" }, "SortGroupPriority": 0, "TotalCount": 12 },
+            { "DisplayName": " Default Global Address List ", "FolderId": { "__type": "AddressListId:#Exchange", "Id": "11111111-aaaa-bbbb-cccc-000000000001" }, "SortGroupPriority": 1000, "TotalCount": 0, "IsReadOnly": true },
+            { "DisplayName": "Все пользователи", "FolderId": { "__type": "AddressListId:#Exchange", "Id": "11111111-aaaa-bbbb-cccc-000000000002" }, "SortGroupPriority": 1002 },
+            { "DisplayName": "Без идентификатора", "FolderId": { "__type": "AddressListId:#Exchange", "Id": " " }, "SortGroupPriority": 1010 },
+            { "DisplayName": "Без папки" }
+        ]);
+        let lists = parse_people_filters(&filters);
+        assert_eq!(
+            lists,
+            [
+                AddressList { id: "11111111-aaaa-bbbb-cccc-000000000001".into(), name: "Default Global Address List".into(), priority: AddressList::GLOBAL },
+                AddressList { id: "11111111-aaaa-bbbb-cccc-000000000002".into(), name: "Все пользователи".into(), priority: AddressList::ALL_USERS },
+            ]
+        );
+        assert_eq!(parse_people_filters(&json!({ "Body": filters })), lists);
+        assert!(parse_people_filters(&json!({ "Body": { "ResponseClass": "Error" } })).is_empty());
+
+        assert_eq!(people_total(&json!({ "Body": { "TotalNumberOfPeopleInView": 429, "ResultSet": [] } })), Some(429));
+        // Ноль сервер отдаёт и у пустого списка, и у поиска по справочнику: числом не считается.
+        assert_eq!(people_total(&json!({ "Body": { "TotalNumberOfPeopleInView": 0 } })), None);
+        assert_eq!(people_total(&json!({ "Body": {} })), None);
+        assert_eq!(photo_size(648), "HR648x648");
     }
 
     #[test]

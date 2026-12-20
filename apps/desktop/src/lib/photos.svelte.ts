@@ -55,6 +55,25 @@ export async function primePhotos(emails: (string | null | undefined)[]) {
   }
 }
 
+/** Адресов в одном запросе уменьшенных фото раздела «Организация». */
+const ORG_CHUNK = 100;
+
+/**
+ * Подгрузить уменьшенные фото людей организации из базы раздела, без сети. Ложатся те, которых в
+ * кэше окна ещё нет (в том числе на место «фото нет» из справочника: в «Организации» оно есть).
+ */
+export async function primeOrgPhotos(emails: (string | null | undefined)[]) {
+  const keys = [...new Set(emails.map(keyOf).filter((k) => k && cache[k] == null))];
+  for (let i = 0; i < keys.length; i += ORG_CHUNK) {
+    try {
+      const found = await api.orgThumbs(keys.slice(i, i + ORG_CHUNK));
+      for (const [k, url] of Object.entries(found)) if (cache[k] == null) cache[k] = url;
+    } catch {
+      return; // Без фото — инициалы.
+    }
+  }
+}
+
 /** Запросить фото у бэкенда (кэш или сервер) для одного адреса; результат ложится в кэш окна. */
 export function requestPhoto(email: string | null | undefined) {
   const k = keyOf(email);
