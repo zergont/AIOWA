@@ -1126,6 +1126,45 @@ mod tests {
         assert!(log.iter().all(|c| c.client == "Claude Code 2.1"));
     }
 
+    /// П. 65 обкатки: агент пересылает письмо с вложением и видит этот файл — в ответе инструмента
+    /// и когда читает подготовленное письмо.
+    #[tokio::test]
+    async fn forwarded_letter_names_the_files_of_the_original() {
+        let (s, store, acc) = server("draft-forward");
+        enable(&store, acc);
+        store.set_state(acc, GROUPS_KEY, Some(r#"["mail","drafts"]"#)).unwrap();
+        rpc(&s, "initialize", json!({ "protocolVersion": "2025-06-18", "clientInfo": { "name": "Claude Code", "version": "2.1" } })).await;
+        let found = ok(&s, "search_mail", json!({ "query": "насосы" })).await;
+        let messages = found["messages"].as_array().unwrap();
+        let with_file = messages.iter().find(|m| m["has_attachments"] == true).unwrap()["message_id"].as_i64().unwrap();
+        let bare = messages.iter().find(|m| m["has_attachments"] != true).unwrap()["message_id"].as_i64().unwrap();
+        let id = store.attachments_of_item(with_file).unwrap()[0].attachment_pk;
+        let carried = json!([{ "attachment_id": id, "name": "смета.pdf", "size": 2048, "forwarded": true }]);
+
+        let made = ok(&s, "create_draft", json!({ "kind": "forward", "message_id": with_file, "to": ["anna@y.ru"], "body": "На проверку." })).await;
+        assert_eq!((made["kind"].as_str(), &made["attachments"]), (Some("forward"), &carried));
+        assert!(made["attachments_note"].as_str().unwrap().contains("(forwarded: true) — 1"), "{made}");
+        // В черновике файла нет: его приложит сервер при отправке.
+        assert_eq!(store.local_drafts(acc).unwrap()[0].attachments_json, "[]");
+        // Чтение подготовленного письма показывает тот же файл.
+        let listed = ok(&s, "list_drafts", json!({})).await;
+        assert_eq!((&listed["drafts"][0]["attachments"], listed["drafts"][0]["message_id"].as_i64()), (&carried, Some(with_file)));
+        assert!(listed["drafts"][0]["attachments_note"].as_str().unwrap().contains("приложит сервер"));
+        // Правка его не теряет; убрать вложение исходного письма отсюда нельзя.
+        let draft_id = made["draft_id"].as_str().unwrap();
+        let fixed = ok(&s, "update_draft", json!({ "draft_id": draft_id, "subject": "На проверку" })).await;
+        assert_eq!(fixed["attachments"], carried);
+        let (is_error, text) = call(&s, "update_draft", json!({ "draft_id": draft_id, "remove_attachments": ["смета.pdf"] })).await;
+        assert!(is_error && text.contains("вложение исходного письма"), "{text}");
+
+        // Пересылка письма без вложений и ответ: список пуст, но в ответе он есть.
+        let empty = ok(&s, "create_draft", json!({ "kind": "forward", "message_id": bare, "to": ["anna@y.ru"] })).await;
+        assert_eq!(empty["attachments"], json!([]));
+        assert!(empty["attachments_note"].as_str().unwrap().contains("вложений нет"), "{empty}");
+        let reply = ok(&s, "create_draft", json!({ "message_id": with_file, "body": "Принято." })).await;
+        assert_eq!((&reply["attachments"], reply.get("attachments_note")), (&json!([]), None));
+    }
+
     #[tokio::test]
     async fn scanned_pages_are_recognized_once_and_modes_are_respected() {
         let (s, store, acc) = server("ocr");

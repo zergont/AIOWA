@@ -134,6 +134,14 @@ fn strings(args: &Map<String, Value>, key: &str) -> Vec<String> {
     args.get(key).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(String::from).collect()
 }
 
+/// Имена файлов, приложенных к письму при подготовке, из ответа инструмента. Вложения исходного
+/// письма, которые уйдут с пересылкой (`forwarded`), сюда не входят: пометки ставятся на то, что
+/// приложил агент.
+fn attached_names(reply: &Value) -> HashSet<String> {
+    let listed = reply.get("attachments").and_then(Value::as_array).into_iter().flatten();
+    listed.filter(|a| a.get("forwarded").and_then(Value::as_bool) != Some(true)).filter_map(|a| a.get("name").and_then(Value::as_str)).map(str::to_lowercase).collect()
+}
+
 fn file_name(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path)
 }
@@ -177,7 +185,7 @@ pub(crate) async fn check_draft(tools: &dyn Tools, db: &Db, conversation: i64, t
     }
 
     // Вложения: прежние пометки живут, пока файл ещё в письме; новые — по аргументам вызова.
-    let present: HashSet<String> = reply.get("attachments").and_then(Value::as_array).into_iter().flatten().filter_map(|a| a.get("name").and_then(Value::as_str)).map(str::to_lowercase).collect();
+    let present = attached_names(reply);
     if let Some(old) = known.as_ref().and_then(|d| serde_json::from_value::<Vec<Mark>>(d.marks.clone()).ok()) {
         marks.extend(old.into_iter().filter(|m| m.kind != MarkKind::NewAddress && present.contains(&m.value.to_lowercase())));
     }
@@ -246,6 +254,14 @@ mod tests {
         let v = json!(["Иванов <ivanov@example.com>", "petrov@example.com", ["x@example.com"]]);
         assert_eq!(addresses_of(Some(&v)), vec!["ivanov@example.com", "petrov@example.com", "x@example.com"]);
         assert_eq!(addresses_of(None), Vec::<String>::new());
+    }
+
+    #[test]
+    fn attached_names_skip_the_files_of_the_forwarded_letter() {
+        let reply = json!({ "attachments": [{ "attachment_id": 7, "name": "Заявка.xlsx", "size": 10, "forwarded": true }, { "name": "Расчёт.PDF", "size": 5 }] });
+        assert_eq!(attached_names(&reply), HashSet::from(["расчёт.pdf".to_string()]));
+        assert!(attached_names(&json!({ "attachments": [] })).is_empty());
+        assert!(attached_names(&json!({ "draft_id": "d" })).is_empty());
     }
 
     #[test]

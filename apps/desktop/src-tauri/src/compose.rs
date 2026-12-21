@@ -1597,6 +1597,8 @@ pub(crate) struct AgentDraftSaved {
     pub cc: Vec<String>,
     /// Вложения: имя и размер.
     pub files: Vec<(String, u64)>,
+    /// Что пересылка несёт из исходного письма (у других видов писем — пусто).
+    pub forwarded: Forwarded,
     /// Из конца текста убрано прощание, которое повторила бы подпись автора.
     pub closing_trimmed: bool,
 }
@@ -1649,12 +1651,58 @@ pub(crate) struct AgentDraftView {
     pub to: Vec<String>,
     pub cc: Vec<String>,
     pub files: Vec<(String, u64)>,
+    /// Что пересылка несёт из исходного письма (у других видов писем — пусто).
+    pub forwarded: Forwarded,
     /// Текст письма, как его дал агент: без подписи и цитаты.
     pub body: String,
     /// Какой клиент MCP подготовил письмо.
     pub client: String,
     pub created_ms: i64,
     pub updated_ms: i64,
+}
+
+/// Вложение исходного письма, которое уйдёт с пересылкой. В локальном черновике его нет: при
+/// отправке сервер сам копирует вложения исходного письма в пересылку.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ForwardedFile {
+    /// Номер вложения исходного письма в базе.
+    pub attachment_pk: i64,
+    pub name: Option<String>,
+    pub size: Option<i64>,
+    /// Картинка в тексте исходного письма: уходит с цитатой, в полосе файлов окна её нет.
+    pub inline: bool,
+}
+
+/// Что пересылка несёт из исходного письма (п. 65 обкатки).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Forwarded {
+    pub files: Vec<ForwardedFile>,
+    /// У исходного письма стоит отметка «с вложениями», а их списка в базе ещё нет.
+    pub unknown: bool,
+}
+
+/// Вложения исходного письма, которые уйдут с пересылкой: те, что окно показывает в полосе файлов
+/// пересылки (без убранных автором, `removed`), и картинки текста исходного письма. У других видов
+/// писем — пусто: ответ файлов исходного письма не несёт. Ошибка базы ответ инструмента не
+/// срывает: список остаётся неизвестным.
+fn forwarded_of(store: &Store, kind: ComposeKindDto, reference: Option<i64>, removed: &[i64]) -> Forwarded {
+    let (ComposeKindDto::Forward, Some(pk)) = (kind, reference) else { return Forwarded::default() };
+    let rows = match store.attachments_of_item(pk) {
+        Ok(rows) => rows,
+        Err(e) => {
+            warn!(error = %e, "вложения исходного письма пересылки не прочитаны из базы");
+            return Forwarded { files: vec![], unknown: true };
+        }
+    };
+    // Пока у письма с отметкой «с вложениями» нет ни одной строки, что в нём вложено — неизвестно.
+    let unknown = rows.is_empty() && matches!(store.message_head(pk), Ok(Some(h)) if h.has_attachments);
+    // Картинка, вынутая из текста письма (`data:`), — не вложение на сервере, а часть самого текста.
+    let files = rows
+        .into_iter()
+        .filter(|a| !a.is_embedded() && !removed.contains(&a.attachment_pk))
+        .map(|a| ForwardedFile { attachment_pk: a.attachment_pk, inline: a.is_inline && a.is_image(), name: a.name, size: a.size })
+        .collect();
+    Forwarded { files, unknown }
 }
 
 impl PickedFile {
@@ -1859,7 +1907,7 @@ pub(crate) fn save_agent_draft(store: &Store, account: AccountId, user: &str, d:
     if let Some(given) = d.subject.as_deref().map(agent_subject).filter(|s| !s.is_empty()) {
         subject = given;
     }
-    let saved = AgentDraftSaved { draft_id: uuid::Uuid::new_v4().to_string(), subject: subject.clone(), to: shown_recipients(&to), cc: shown_recipients(&cc), files: d.files.iter().map(|f| (f.name.clone(), f.size)).collect(), closing_trimmed };
+    let saved = AgentDraftSaved { draft_id: uuid::Uuid::new_v4().to_string(), subject: subject.clone(), to: shown_recipients(&to), cc: shown_recipients(&cc), files: d.files.iter().map(|f| (f.name.clone(), f.size)).collect(), forwarded: forwarded_of(store, d.kind, reference, &[]), closing_trimmed };
     let dto = LocalDraftDto {
         draft_id: saved.draft_id.clone(),
         kind: d.kind,
@@ -1898,6 +1946,7 @@ pub(crate) fn waiting_agent_drafts(store: &Store, account: AccountId) -> CmdResu
                 to: shown_recipients(&d.to),
                 cc: shown_recipients(&d.cc),
                 files: d.attachments.iter().map(|f| (f.name.clone(), f.size)).collect(),
+                forwarded: forwarded_of(store, d.kind, d.reference_item_pk, &d.removed_original),
                 body: editor_html_to_text(&d.body_html),
                 client,
                 created_ms: d.created_ms,
@@ -1992,8 +2041,13 @@ pub(crate) fn update_agent_draft(store: &Store, account: AccountId, draft_id: &s
         for name in patch.remove_files.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
             let at = d.attachments.iter().position(|f| f.name == name).or_else(|| d.attachments.iter().position(|f| f.name.to_lowercase() == name.to_lowercase()));
             let Some(at) = at else {
-                let have = d.attachments.iter().chain(&removed).map(|f| format!("«{}»", f.name)).collect::<Vec<_>>().join(", ");
                 let shown: String = name.chars().take(120).collect();
+                // Файл исходного письма у пересылки: в черновике его нет, его приложит сервер.
+                let carried = forwarded_of(store, d.kind, d.reference_item_pk, &d.removed_original);
+                if carried.files.iter().any(|f| f.name.as_deref().is_some_and(|n| n.to_lowercase() == name.to_lowercase())) {
+                    return Err(Invalid(format!("«{shown}» — вложение исходного письма: оно уходит с пересылкой, убрать его отсюда нельзя. Если в письме оно не нужно, скажи пользователю: он уберёт его сам в окне письма")));
+                }
+                let have = d.attachments.iter().chain(&removed).map(|f| format!("«{}»", f.name)).collect::<Vec<_>>().join(", ");
                 return Err(Invalid(if have.is_empty() { format!("Вложения «{shown}» в письме нет: у письма нет вложений") } else { format!("Вложения «{shown}» в письме нет. В письме: {have}") }));
             };
             removed.push(d.attachments.remove(at));
@@ -2010,7 +2064,8 @@ pub(crate) fn update_agent_draft(store: &Store, account: AccountId, draft_id: &s
         }
         forget_staged(store, &removed);
         info!(kind = ?d.kind, changed = ?changed, files = d.attachments.len(), added = patch.add_files.len(), removed = removed.len(), closing_trimmed, "письмо агента исправлено");
-        let saved = AgentDraftSaved { draft_id: d.draft_id, subject: d.subject, to: shown_recipients(&d.to), cc: shown_recipients(&d.cc), files: d.attachments.iter().map(|f| (f.name.clone(), f.size)).collect(), closing_trimmed };
+        let forwarded = forwarded_of(store, d.kind, d.reference_item_pk, &d.removed_original);
+        let saved = AgentDraftSaved { draft_id: d.draft_id, subject: d.subject, to: shown_recipients(&d.to), cc: shown_recipients(&d.cc), files: d.attachments.iter().map(|f| (f.name.clone(), f.size)).collect(), forwarded, closing_trimmed };
         return Ok(AgentDraftUpdated { kind: d.kind, saved, changed });
     }
     Err(Failed("Письмо меняется прямо сейчас: повтори правку".into()))
@@ -3722,6 +3777,52 @@ mod tests {
 
         fn att(id: &str, name: &str, inline: bool) -> AttachmentMeta {
             AttachmentMeta { id: id.into(), name: Some(name.into()), content_type: Some("application/pdf".into()), size: Some(100), is_inline: inline, content_id: inline.then(|| format!("{id}@cid")) }
+        }
+
+        /// П. 65 обкатки: агент видит, какие вложения исходного письма уйдут с пересылкой.
+        #[test]
+        fn agent_forward_reports_the_files_of_the_original() {
+            let picture = AttachmentMeta { content_type: Some("image/png".into()), ..att("img", "схема.png", true) };
+            let messages = [full("M1", false, "<p>см. таблицу</p>", None, vec![att("f1", "заявка.xlsx", false), picture]), full("M2", false, "<p>без файлов</p>", None, vec![])];
+            let (store, dir, pks) = setup("agent-forward", &messages);
+            let acc = store.account("h", "u").unwrap();
+            let letter = |kind: ComposeKindDto, pk: i64, files: Vec<PickedFile>| AgentDraft { kind, reference_item_pk: Some(pk), to: Some(vec!["sb@y.ru".into()]), cc: None, subject: None, body: "На проверку.".into(), files, client: "Claude".into() };
+            let rows = store.attachments_of_item(pks[0]).unwrap();
+            let carried = vec![
+                ForwardedFile { attachment_pk: rows[0].attachment_pk, name: Some("заявка.xlsx".into()), size: Some(100), inline: false },
+                ForwardedFile { attachment_pk: rows[1].attachment_pk, name: Some("схема.png".into()), size: Some(100), inline: true },
+            ];
+
+            // Пересылка: файл и картинка текста исходного письма уйдут оба, хотя в черновике их нет.
+            let own = PickedFile { path: "C:/нет/расчёт.pdf".into(), name: "расчёт.pdf".into(), size: 7, cid: None };
+            let made = save_agent_draft(&store, acc, "u", letter(ComposeKindDto::Forward, pks[0], vec![own])).unwrap();
+            assert_eq!((made.forwarded.clone(), made.files.clone()), (Forwarded { files: carried.clone(), unknown: false }, vec![("расчёт.pdf".to_string(), 7)]));
+            let stored = store.local_draft(&made.draft_id).unwrap().unwrap().attachments_json;
+            assert!(stored.contains("расчёт.pdf") && !stored.contains("заявка.xlsx"), "в черновике — только приложенное агентом");
+            // То же отдаёт список ждущих писем.
+            let (waiting, _) = waiting_agent_drafts(&store, acc).unwrap();
+            assert_eq!((waiting.len(), &waiting[0].forwarded.files, waiting[0].files.len()), (1, &carried, 1));
+            // Убрать вложение исходного письма агент не может — отказ с объяснением; своё — может,
+            // и правка списка пересылки не теряет.
+            let fix = |patch: AgentDraftPatch| update_agent_draft(&store, acc, &made.draft_id, &patch, 10);
+            assert!(matches!(fix(AgentDraftPatch { remove_files: vec!["Заявка.XLSX".into()], ..Default::default() }), Err(AgentDraftRefusal::Invalid(m)) if m.contains("вложение исходного письма")));
+            assert!(matches!(fix(AgentDraftPatch { remove_files: vec!["нет такого.txt".into()], ..Default::default() }), Err(AgentDraftRefusal::Invalid(m)) if m.contains("В письме: «расчёт.pdf»")));
+            let fixed = fix(AgentDraftPatch { remove_files: vec!["расчёт.pdf".into()], ..Default::default() }).unwrap();
+            assert_eq!((fixed.saved.forwarded.files, fixed.saved.files.len()), (carried.clone(), 0));
+
+            // Ответ файлов исходного письма не несёт; у пересылки письма без вложений список пуст.
+            assert_eq!(save_agent_draft(&store, acc, "u", letter(ComposeKindDto::Reply, pks[0], vec![])).unwrap().forwarded, Forwarded::default());
+            assert_eq!(save_agent_draft(&store, acc, "u", letter(ComposeKindDto::Forward, pks[1], vec![])).unwrap().forwarded, Forwarded::default());
+            // Отметка «с вложениями» без списка в базе: что уйдёт — неизвестно.
+            let mut bare = full("M3", false, "", None, vec![]).meta;
+            bare.has_attachments = true;
+            let (fpk, _) = store.folder_by_distinguished(acc, "drafts").unwrap().unwrap();
+            store.apply_item_changes(acc, fpk, &[aiowa_core::ItemChange::Create(bare)]).unwrap();
+            let bare_pk = store.item_pk_by_server_id(acc, "M3").unwrap().unwrap().0;
+            assert_eq!(save_agent_draft(&store, acc, "u", letter(ComposeKindDto::Forward, bare_pk, vec![])).unwrap().forwarded, Forwarded { files: vec![], unknown: true });
+            // Вложение, которое автор убрал из пересылки в окне, в списке не значится.
+            assert_eq!(forwarded_of(&store, ComposeKindDto::Forward, Some(pks[0]), &[rows[0].attachment_pk]).files, carried[1..].to_vec());
+            let _ = std::fs::remove_dir_all(dir);
         }
 
         #[test]
