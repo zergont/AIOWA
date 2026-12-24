@@ -1528,6 +1528,8 @@ export const api = {
   // --- агент (docs/agent-design.md § 12) -----------------------------------------------------
   /** Открыть окно «Агент» или поднять уже открытое; `conversation` — разговор, который оно покажет сразу. */
   agentWindow: (conversation: number | null = null) => invoke<void>("agent_window", { conversation }),
+  /** Открыть окно «Справка» (или поднять уже открытое). */
+  helpWindow: () => invoke<void>("help_window"),
   /** Напоминания агента: ждущие срока первыми. */
   agentSchedules: () => invoke<AgentSchedule[]>("agent_schedules"),
   /** Поставить напоминание (без номера) или поправить его. */

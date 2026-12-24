@@ -9,6 +9,8 @@ export default defineConfig({
     port: 5173,
     strictPort: true,
     watch: { ignored: ["**/src-tauri/**"] },
+    // Текст справки — docs/help.md, выше корня приложения (lib/help.ts): dev-серверу можно его отдать.
+    fs: { allow: [".", "../../docs"] },
   },
   envPrefix: ["VITE_", "TAURI_ENV_*"],
   build: {

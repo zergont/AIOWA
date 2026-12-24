@@ -6,7 +6,9 @@ import AttachmentWindow from "./lib/components/AttachmentWindow.svelte";
 import MessageWindow from "./lib/components/MessageWindow.svelte";
 import ComposeWindow from "./lib/components/ComposeWindow.svelte";
 import AgentWindow from "./lib/components/AgentWindow.svelte";
+import HelpWindow from "./lib/components/HelpWindow.svelte";
 import { api, errorMessage, type AppMode } from "./lib/api";
+import { isHelpKey } from "./lib/hotkeys";
 import { restoreTheme } from "./lib/settings.svelte";
 
 // Тема прошлого запуска — до первой отрисовки: настройки из базы придут позже, окно не должно мигнуть.
@@ -14,8 +16,21 @@ restoreTheme();
 
 const target = document.getElementById("app")!;
 
+// F1 — справка из любого окна: главного (и под открытыми настройками или вопросом), беседы, письма,
+// агента, мастера подключения. Фаза захвата — до компонентов, которые останавливают всплытие.
+window.addEventListener(
+  "keydown",
+  (e) => {
+    if (!isHelpKey(e)) return;
+    e.preventDefault();
+    void api.helpWindow().catch((err) => console.warn("help_window:", errorMessage(err)));
+  },
+  true,
+);
+
 // Отдельные окна — та же страница с `?view=…` (src-tauri/src/child_windows.rs), без почты главного
-// окна: просмотр вложений (п. 31), беседа и письмо в работе (п. 32), агент (docs/agent-design.md § 12).
+// окна: просмотр вложений (п. 31), беседа и письмо в работе (п. 32), агент (docs/agent-design.md § 12),
+// справка (docs/help.md).
 const query = new URLSearchParams(location.search);
 const view = query.get("view");
 const num = (name: string): number | null => {
@@ -36,6 +51,8 @@ if (view === "attachments" && itemPk != null && attachmentPk != null) {
   mount(ComposeWindow, { target, props: { localId, draftPk: num("draft") } });
 } else if (view === "agent") {
   mount(AgentWindow, { target });
+} else if (view === "help") {
+  mount(HelpWindow, { target });
 } else if (view) {
   // Отдельное окно с неверным адресом: почту главного окна (синхронизацию, таймеры) в нём не поднимать.
   target.textContent = "Окно не открылось: неверный адрес";

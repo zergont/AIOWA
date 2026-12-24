@@ -936,6 +936,7 @@ pub fn run() {
             child_windows::compose_window,
             child_windows::item_attachments,
             child_windows::agent_window,
+            child_windows::help_window,
             agent_window::agent_settings,
             agent_window::agent_settings_set,
             agent_window::agent_status,

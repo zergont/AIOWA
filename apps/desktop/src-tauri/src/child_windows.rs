@@ -4,12 +4,13 @@
 //!
 //! Страница — та же, что у главного окна, с `?view=…` (`main.ts`): `attachments` (вложения письма),
 //! `message` (беседа), `compose` (письмо в работе), `agent` (окно «Агент», `docs/agent-design.md`
-//! § 12). Права окон — `capabilities/windows.json`.
+//! § 12), `help` (справка, `docs/help.md`). Права окон — `capabilities/windows.json`.
 //! Окна закрываются вместе с главным (`lib.rs`), размер и место последнего закрытого окна каждого
 //! вида запоминаются (`remember_geometry`) и при открытии вписываются в свой монитор.
 //!
 //! Имена окон: `att-<письмо>-<номер>`, `att-n<письмо-вложение>-<номер>` (файлы вложенного письма,
-//! п. 55), `msg-<беседа>-<номер>`, `cmp-<номер>-<локальный черновик>`, `agent-<номер>`.
+//! п. 55), `msg-<беседа>-<номер>`, `cmp-<номер>-<локальный черновик>`, `agent-<номер>`,
+//! `help-<номер>`.
 //! Проверка навигации помнит окна по имени и повторную загрузку страницы в то же имя отменяет,
 //! поэтому новое окно — всегда новое имя, а уже открытое находится по началу имени и поднимается.
 
@@ -38,10 +39,11 @@ enum Kind {
     Message,
     Compose,
     Agent,
+    Help,
 }
 
 impl Kind {
-    const ALL: [Kind; 4] = [Kind::Attachments, Kind::Message, Kind::Compose, Kind::Agent];
+    const ALL: [Kind; 5] = [Kind::Attachments, Kind::Message, Kind::Compose, Kind::Agent, Kind::Help];
 
     fn prefix(self) -> &'static str {
         match self {
@@ -49,6 +51,7 @@ impl Kind {
             Kind::Message => "msg-",
             Kind::Compose => "cmp-",
             Kind::Agent => crate::agent_window::WINDOW_PREFIX,
+            Kind::Help => "help-",
         }
     }
 
@@ -60,6 +63,7 @@ impl Kind {
             Kind::Message => "message_window_geometry",
             Kind::Compose => "compose_window_geometry",
             Kind::Agent => "agent_window_geometry",
+            Kind::Help => "help_window_geometry",
         }
     }
 
@@ -69,6 +73,7 @@ impl Kind {
             Kind::Message => (900.0, 820.0),
             Kind::Compose => (860.0, 760.0),
             Kind::Agent => (1040.0, 820.0),
+            Kind::Help => (980.0, 800.0),
         }
     }
 
@@ -172,8 +177,17 @@ fn open(app: &AppHandle, state: &AppState, kind: Kind, label: &str, query: &str,
 
 /// То же, но с готовым местом `place` (окно, открытое из другого окна); без него — запомненное.
 fn open_at(app: &AppHandle, state: &AppState, kind: Kind, label: &str, query: &str, title: &str, place: Option<Geometry>) -> CmdResult<()> {
+    build(app, kind, label, query, title, place.or_else(|| saved_geometry(app, state, kind)))
+}
+
+/// Запомненное место окна вида `kind`, если оно ещё попадает на экран.
+fn saved_geometry(app: &AppHandle, state: &AppState, kind: Kind) -> Option<Geometry> {
+    state.store.get_state(state.account, kind.geometry_key()).ok().flatten().as_deref().and_then(Geometry::parse).and_then(|g| on_screen(app, g))
+}
+
+/// Создать окно на месте `saved`; без него — размера по умолчанию, по центру экрана.
+fn build(app: &AppHandle, kind: Kind, label: &str, query: &str, title: &str, saved: Option<Geometry>) -> CmdResult<()> {
     let url = WebviewUrl::App(format!("index.html?{query}").into());
-    let saved = place.or_else(|| state.store.get_state(state.account, kind.geometry_key()).ok().flatten().as_deref().and_then(Geometry::parse).and_then(|g| on_screen(app, g)));
     let (w, h) = saved.map(|g| (g.w, g.h)).unwrap_or(kind.default_size());
     let mut builder = WebviewWindowBuilder::new(app, label, url).title(title).decorations(false).inner_size(w, h).min_inner_size(MIN_SIZE.0, MIN_SIZE.1).disable_drag_drop_handler();
     builder = match saved {
@@ -314,6 +328,22 @@ pub(crate) async fn agent_window(conversation: Option<i64>, app: AppHandle, stat
     Ok(())
 }
 
+/// Открыть окно «Справка» (или поднять уже открытое): оно одно на программу. Текст справки окно
+/// несёт в себе (`docs/help.md` собран в страницу), к базе и серверу не обращается — поэтому
+/// открывается и из мастера подключения, когда учётной записи и базы ещё нет. Место окна тогда
+/// помнить негде: оно встаёт по центру.
+#[tauri::command]
+pub(crate) async fn help_window(app: AppHandle) -> CmdResult<()> {
+    if raise(&app, Kind::Help.prefix()).is_some() {
+        return Ok(());
+    }
+    let label = format!("{}{}", Kind::Help.prefix(), NEXT.fetch_add(1, Ordering::Relaxed));
+    let saved = app.try_state::<AppState>().and_then(|state| saved_geometry(&app, &state, Kind::Help));
+    build(&app, Kind::Help, &label, "view=help", "Справка", saved)?;
+    info!("окно справки открыто");
+    Ok(())
+}
+
 /// Окно черновика (`cmp-…`).
 pub(crate) fn is_compose_window(label: &str) -> bool {
     Kind::of_label(label) == Some(Kind::Compose)
@@ -421,6 +451,7 @@ mod tests {
         assert!(!format!("{}1", part_prefix(5)).starts_with("att-5-") && !format!("{}1", part_prefix(57)).starts_with(&part_prefix(5)));
         assert_eq!(Kind::of_label("msg-77-2"), Some(Kind::Message));
         assert_eq!(Kind::of_label("cmp-3-1b2c-9f"), Some(Kind::Compose));
+        assert_eq!(Kind::of_label("help-4"), Some(Kind::Help));
         assert_eq!(Kind::of_label("main"), None);
         assert!(valid_local_id("8f14e45f-ceea-467a-9575-6e1b1a3bb1c2"));
         assert!(!valid_local_id(""));

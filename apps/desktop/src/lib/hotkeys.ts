@@ -68,6 +68,18 @@ interface LocalSpec extends HotkeyInfo {
 // поиска и Esc в календаре): берётся первая, что действует в этом разделе.
 
 const GLOBAL = [
+  // F1 ловит не App.onKeydown, а main.ts (isHelpKey): справка открывается из любого окна программы
+  // и под открытым слоем. Строка здесь — для таблицы справки и подсказки на кнопке.
+  {
+    id: "help",
+    keys: "F1",
+    where: "everywhere",
+    inInput: true,
+    inEditor: true,
+    match: { code: "F1", key: "f1", ctrl: false, shift: "any" },
+    prevent: "match",
+    description: "Справка (отдельным окном); работает в любом окне программы",
+  },
   {
     id: "settings",
     keys: "Ctrl+,",
@@ -426,6 +438,12 @@ export function focusKind(): "input" | "editor" | null {
   if (el instanceof HTMLIFrameElement || (el instanceof HTMLElement && el.isContentEditable)) return "editor";
   if (el?.closest(COMPOSER)) return "input";
   return null;
+}
+
+/** Клавиша справки (F1): её ловит main.ts в фазе захвата — в каждом окне и под любым слоем. */
+export function isHelpKey(e: KeyboardEvent): boolean {
+  const spec = GLOBAL_HOTKEYS.find((h) => h.id === "help");
+  return spec !== undefined && keyMatches(spec.match, e);
 }
 
 /**

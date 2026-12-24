@@ -2058,6 +2058,11 @@
     }
   }
 
+  /** Кнопка «Справка» в шапке. Клавишу F1 ловит main.ts — одинаково во всех окнах программы. */
+  function openHelp() {
+    void api.helpWindow().catch((e) => (error = errorMessage(e)));
+  }
+
   /**
    * Глобальные клавиши — по таблице lib/hotkeys.ts. matchHotkey не вернёт клавишу, пока на экране
    * слой (модальное окно, вопрос, выбор папки, меню): действия не должны трогать письмо или событие
@@ -2070,6 +2075,9 @@
     const id = matchHotkey(e, section);
     switch (id) {
       case null:
+        return;
+      case "help":
+        // Справку по F1 уже открыл main.ts.
         return;
       case "settings":
         openSettings();
@@ -2314,6 +2322,9 @@
           <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d={ICON.agent} fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" /></svg>
         </button>
       {/if}
+      <button class="settings-btn" onclick={openHelp} aria-label="Справка" title={hint("Справка", "help")}>
+        <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d={ICON.help} fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" /></svg>
+      </button>
       <button class="settings-btn" bind:this={settingsBtn} onclick={openSettings} aria-label="Настройки" aria-haspopup="dialog" aria-expanded={settingsOpen} title={hint("Настройки", "settings")}>
         <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d={ICON.settings} fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" /></svg>
       </button>
