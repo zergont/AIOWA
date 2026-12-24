@@ -266,6 +266,13 @@
   let marksAnswered = false;
   let markAsk = $state<AgentMark[] | null>(null);
   let sendBtn = $state<HTMLButtonElement | null>(null);
+  /**
+   * Письмо без темы (п. 66): пустая тема чаще забыта, чем задумана, — перед отправкой окно
+   * спрашивает. На «отправить без темы» второй раз (повтор после сбоя сети) не спрашиваем.
+   */
+  let subjectAsk = $state(false);
+  let noSubjectOk = false;
+  let subjectInput = $state<HTMLInputElement | null>(null);
   onMount(() => {
     const id = ctx.restore?.draft_id;
     if (agent !== BUILTIN_AGENT || !id) return;
@@ -884,12 +891,31 @@
     focusBack(sendBtn);
   }
 
+  function sendWithoutSubject() {
+    subjectAsk = false;
+    noSubjectOk = true;
+    void send();
+  }
+
+  /** «Вернуться»: курсор сразу в поле темы — её и собирались написать. */
+  function backToSubject() {
+    subjectAsk = false;
+    focusBack(subjectInput);
+  }
+
   async function send() {
     if (busy) return;
     const problem = validate(true);
     if (problem) {
       error = problem;
       lastAction = null;
+      return;
+    }
+    // Тему вписали — согласие «без темы» больше не действует: сотрут снова, спросим снова.
+    if (subject.trim() !== "") {
+      noSubjectOk = false;
+    } else if (!noSubjectOk) {
+      subjectAsk = true;
       return;
     }
     // Помеченное агентом ещё в письме: один вопрос, прежде чем письмо уйдёт.
@@ -1430,7 +1456,7 @@
     // Клавишу уже обработала панель «Совета» (Ctrl+Enter там — «Посоветовать», а не «Отправить»).
     if (e.defaultPrevented) return;
     if (!root || !(e.target instanceof Node) || !root.contains(e.target)) return;
-    if (sigOpen || cancelAsk || markAsk || layerOpen()) return;
+    if (sigOpen || cancelAsk || markAsk || subjectAsk || layerOpen()) return;
     const ctrl = e.ctrlKey || e.metaKey;
     if (ctrl && e.key === "Enter") {
       e.preventDefault();
@@ -1549,7 +1575,7 @@
     {/if}
     <div class="row">
       <label class="lbl" for="{uid}-subject">Тема</label>
-      <input id="{uid}-subject" class="subject" type="text" bind:value={subject} disabled={busy != null} placeholder="Тема письма" autocomplete="off" />
+      <input id="{uid}-subject" class="subject" type="text" bind:value={subject} bind:this={subjectInput} disabled={busy != null} placeholder="Тема письма" autocomplete="off" />
     </div>
   </div>
 
@@ -1650,6 +1676,17 @@
       cancelLabel="Вернуться"
       onpick={pickCancel}
       oncancel={keepWriting}
+    />
+  {/if}
+  {#if subjectAsk && sendBtn}
+    <ChoicePopover
+      anchor={sendBtn}
+      align="start"
+      title="Отправить письмо без темы?"
+      options={[{ id: "send", label: "Отправить без темы", primary: true }]}
+      cancelLabel="Вернуться"
+      onpick={sendWithoutSubject}
+      oncancel={backToSubject}
     />
   {/if}
   {#if markAsk && markAsked && sendBtn}
